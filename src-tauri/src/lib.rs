@@ -960,8 +960,16 @@ async fn fetch_web_snippet(url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn open_notification_app(app_hint: String, title: Option<String>) -> Result<String, String> {
-    actions::open_notification_app(&app_hint, title.as_deref())
+async fn open_notification_app(
+    app_hint: String,
+    title: Option<String>,
+    detail: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        actions::open_notification_app(&app_hint, title.as_deref(), detail.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

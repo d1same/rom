@@ -317,15 +317,217 @@ pub async fn fetch_web_snippet(url: &str) -> Result<String, String> {
     Ok(plain.chars().take(2200).collect())
 }
 
+/// Locates Classic Microsoft Outlook (`OUTLOOK.EXE`) on standard Windows Office install paths.
+fn find_classic_outlook_exe() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files\Microsoft Office\root\Office16\OUTLOOK.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\OUTLOOK.EXE",
+        r"C:\Program Files\Microsoft Office\Office16\OUTLOOK.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\Office16\OUTLOOK.EXE",
+        r"C:\Program Files\Microsoft Office\root\Office15\OUTLOOK.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office15\OUTLOOK.EXE",
+    ];
+    for p in candidates {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+/// Opens the exact email message inside Classic Outlook (`OUTLOOK.EXE`) using local Outlook COM automation
+/// (zero cloud auth, zero passwords — matches the notification's sender & subject across all mounted Inbox
+/// stores, pops open the message inspector with `.Display()`, and brings Classic Outlook to the front!).
+fn open_classic_outlook_message(title: Option<&str>, detail: Option<&str>) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let raw_title = title.unwrap_or("").trim();
+        let raw_detail = detail.unwrap_or("").trim();
+
+        // If Classic Outlook isn't running yet, launch OUTLOOK.EXE directly (never New Outlook!)
+        if !win32::is_process_window_open("outlook.exe") {
+            if let Some(exe) = find_classic_outlook_exe() {
+                let _ = launch_via_shell_start(&exe.to_string_lossy());
+                std::thread::sleep(Duration::from_millis(900));
+            }
+        }
+
+        // First check if the message is already popped out in a Classic Outlook window
+        let subject_hint = raw_detail
+            .split(" — ")
+            .next()
+            .map(|s| s.trim())
+            .filter(|s| s.len() >= 4)
+            .unwrap_or(raw_title);
+        if !subject_hint.is_empty() && win32::focus_window_by_process("outlook.exe", Some(subject_hint)) {
+            return Ok(format!("Switched to Classic Outlook message: {}", subject_hint));
+        }
+
+        // Use local Outlook.Application COM via safe env vars (zero shell injection risk!)
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$title = ($env:ROM_MAIL_TITLE + '').Trim()
+$detail = ($env:ROM_MAIL_DETAIL + '').Trim()
+$parts = @()
+if ($detail) { $parts = $detail -split ' — ' }
+$subjHint = if ($parts.Count -ge 1 -and $parts[0].Trim().Length -ge 3) { $parts[0].Trim() } else { '' }
+$bodyHint = if ($parts.Count -ge 2 -and $parts[1].Trim().Length -ge 6) { $parts[1].Trim() } else { '' }
+$senderHint = $title
+# Strip prefix like "OUTLOOK_CLASSIC · " if present
+if ($senderHint -match '·\s*(.+)$') { $senderHint = $Matches[1].Trim() }
+
+$ol = $null
+try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
+if (-not $ol) {
+  try { $ol = New-Object -ComObject Outlook.Application } catch {}
+}
+if (-not $ol) { Write-Output 'NO_COM'; exit 0 }
+
+$ns = $ol.GetNamespace('MAPI')
+$bestItem = $null
+$bestScore = 0
+
+function Score-Items($folder) {
+  if (-not $folder) { return }
+  $items = $folder.Items
+  if (-not $items -or $items.Count -eq 0) { return }
+  try { $items.Sort('[ReceivedTime]', $true) } catch {}
+  $max = [Math]::Min(45, $items.Count)
+  for ($i = 1; $i -le $max; $i++) {
+    $it = $items.Item($i)
+    if (-not $it) { continue }
+    $subj = ($it.Subject + '').Trim()
+    $from = ($it.SenderName + '').Trim()
+    $score = 0
+    if ($subjHint -and $subj) {
+      if ($subj -ieq $subjHint) { $score += 10 }
+      elseif ($subj.ToLower().Contains($subjHint.ToLower()) -or $subjHint.ToLower().Contains($subj.ToLower())) { $score += 6 }
+    }
+    if ($senderHint -and $from) {
+      if ($from -ieq $senderHint) { $score += 5 }
+      elseif ($from.ToLower().Contains($senderHint.ToLower()) -or $senderHint.ToLower().Contains($from.ToLower())) { $score += 3 }
+    }
+    if ($senderHint -and $subj -and $subj.ToLower().Contains($senderHint.ToLower())) { $score += 4 }
+    if ($bodyHint -and $score -gt 0) {
+      $b = ($it.Body + '')
+      if ($b.Length -gt 0 -and $b.ToLower().Contains($bodyHint.Substring(0, [Math]::Min(24, $bodyHint.Length)).ToLower())) { $score += 2 }
+    }
+    if ($score -gt $script:bestScore) {
+      $script:bestScore = $score
+      $script:bestItem = $it
+    }
+  }
+}
+
+try {
+  foreach ($store in $ns.Stores) {
+    try { Score-Items ($store.GetDefaultFolder(6)) } catch {}
+  }
+} catch {}
+if (-not $bestItem) {
+  try { Score-Items ($ns.GetDefaultFolder(6)) } catch {}
+}
+
+if ($bestItem -and $bestScore -ge 3) {
+  try {
+    $bestItem.Display()
+    $insp = $bestItem.GetInspector
+    if ($insp) { $insp.Activate() }
+    Write-Output ("OPENED:" + ($bestItem.Subject + ''))
+    exit 0
+  } catch {}
+}
+
+try {
+  $exp = $ol.ActiveExplorer()
+  if ($exp) { $exp.Activate() }
+} catch {}
+Write-Output 'FOCUSED_INBOX'
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_MAIL_TITLE", raw_title)
+            .env("ROM_MAIL_DETAIL", raw_detail)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        if let Ok(o) = out {
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if let Some(opened_subj) = stdout.strip_prefix("OPENED:") {
+                let s = opened_subj.trim();
+                let _ = win32::focus_window_by_process("outlook.exe", if s.is_empty() { None } else { Some(s) });
+                return Ok(format!(
+                    "Opened message in Classic Outlook{}",
+                    if s.is_empty() { String::new() } else { format!(": {}", s) }
+                ));
+            }
+        }
+
+        // Always guarantee Classic Outlook comes to foreground
+        if win32::focus_window_by_process("outlook.exe", None) {
+            return Ok("Switched to Classic Outlook".to_string());
+        }
+        if let Some(exe) = find_classic_outlook_exe() {
+            launch_via_shell_start(&exe.to_string_lossy())?;
+            return Ok("Launched Classic Outlook".to_string());
+        }
+        Err("Classic Outlook (OUTLOOK.EXE) was not found.".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, detail);
+        Err("Classic Outlook integration is Windows-only.".to_string())
+    }
+}
+
+/// Focuses New Outlook (`olk.exe`) — preferring a popped-out window matching the email subject if open.
+fn open_new_outlook_message(title: Option<&str>, detail: Option<&str>) -> Result<String, String> {
+    let hint = detail
+        .and_then(|d| d.split(" — ").next())
+        .map(|s| s.trim())
+        .filter(|s| s.len() >= 4)
+        .or(title);
+    if win32::focus_window_by_process("olk.exe", hint) {
+        return Ok("Switched to New Outlook".to_string());
+    }
+    launch_via_shell_start("ms-outlook:")?;
+    Ok("Opened New Outlook".to_string())
+}
+
 /// Focuses the exact app that sent a notification (or launches it if minimized/closed).
-pub fn open_notification_app(app_hint: &str, title: Option<&str>) -> Result<String, String> {
+/// Smartly detects Classic Outlook (`OUTLOOK.EXE`) vs New Outlook (`olk.exe`) and opens the exact email message!
+pub fn open_notification_app(
+    app_hint: &str,
+    title: Option<&str>,
+    detail: Option<&str>,
+) -> Result<String, String> {
     let hint = app_hint.trim();
     let low = hint.to_lowercase();
+
+    // Smart Outlook Classic vs New Outlook routing!
+    if low == "outlook_classic" {
+        return open_classic_outlook_message(title, detail);
+    }
+    if low == "outlook_new" {
+        return open_new_outlook_message(title, detail);
+    }
+    if low == "outlook" || low == "mail" {
+        if win32::is_process_window_open("outlook.exe")
+            || (!win32::is_process_window_open("olk.exe") && find_classic_outlook_exe().is_some())
+        {
+            return open_classic_outlook_message(title, detail);
+        }
+        return open_new_outlook_message(title, detail);
+    }
 
     // 1. Try focusing an already-open window matching the app hint first
     let focus_candidates: Vec<&str> = match low.as_str() {
         "teams" => vec!["microsoft teams", "teams"],
-        "outlook" => vec!["outlook", "mail"],
         "halo" => vec!["halopsa", "halo"],
         "cordon" => vec!["cordon"],
         "rmm" | "n-able" => vec!["n-able", "take control", "rmm"],
@@ -477,10 +679,50 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
         });
     }
 
+    // Smart Outlook Classic vs New Outlook launch (never hijacks Classic Outlook users into New Outlook!)
+    if matches!(
+        low.as_str(),
+        "outlook" | "mail" | "email" | "outlook classic" | "classic outlook" | "outlook new" | "new outlook"
+    ) {
+        if low.contains("new") {
+            let msg = open_new_outlook_message(None, None)?;
+            return Ok(LaunchResult {
+                launched: true,
+                target: "New Outlook".to_string(),
+                message: msg,
+            });
+        }
+        if low.contains("classic")
+            || win32::is_process_window_open("outlook.exe")
+            || (!win32::is_process_window_open("olk.exe") && find_classic_outlook_exe().is_some())
+        {
+            if win32::focus_window_by_process("outlook.exe", None) {
+                return Ok(LaunchResult {
+                    launched: true,
+                    target: "Classic Outlook".to_string(),
+                    message: "Switched to Classic Outlook".to_string(),
+                });
+            }
+            if let Some(exe) = find_classic_outlook_exe() {
+                launch_via_shell_start(&exe.to_string_lossy())?;
+                return Ok(LaunchResult {
+                    launched: true,
+                    target: "Classic Outlook".to_string(),
+                    message: "Opened Classic Outlook".to_string(),
+                });
+            }
+        }
+        let msg = open_new_outlook_message(None, None)?;
+        return Ok(LaunchResult {
+            launched: true,
+            target: "New Outlook".to_string(),
+            message: msg,
+        });
+    }
+
     // Curated MSP & Windows SysAdmin quick-launch dictionary
     let mapped: Option<(&str, &str)> = match low.as_str() {
         "teams" | "microsoft teams" | "ms teams" => Some(("msteams:", "Microsoft Teams")),
-        "outlook" | "mail" | "email" => Some(("outlook:", "Microsoft Outlook")),
         "edge" | "microsoft edge" => Some(("msedge.exe", "Microsoft Edge")),
         "chrome" | "google chrome" => Some(("chrome.exe", "Google Chrome")),
         "brave" => Some(("brave.exe", "Brave Browser")),

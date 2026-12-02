@@ -151,14 +151,15 @@ export const ThoughtCloudApp: React.FC = () => {
                 onClick={async () => {
                   const hint = cloud.appHint ?? "";
                   const t = cloud.title;
+                  const d = cloud.preview || cloud.fullText;
                   setCloud(null);
                   await hideThoughtCloud();
-                  await openNotificationApp(hint, t).catch(() => {});
+                  await openNotificationApp(hint, t, d).catch(() => {});
                 }}
                 className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
               >
                 <ExternalLink className="w-2.5 h-2.5" strokeWidth={2} />
-                Open
+                {cloud.appHint.startsWith("outlook") ? "Open Email" : "Open"}
               </button>
             )}
             <button

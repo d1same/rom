@@ -288,8 +288,19 @@ fn classify_notification_source(primary_id: &str, joined_lower: &str) -> (String
     let pid = primary_id.to_lowercase();
     if pid.contains("teams") || joined_lower.contains("teams") || joined_lower.contains("mentioned you") {
         ("teams".to_string(), "teams".to_string())
+    } else if pid.contains("outlookforwindows") || pid.contains("olk") {
+        ("outlook_new".to_string(), "outlook_new".to_string())
+    } else if pid.contains("outlook.exe") || pid.contains("office.outlook") {
+        ("outlook_classic".to_string(), "outlook_classic".to_string())
     } else if pid.contains("outlook") || pid.contains("mail") || joined_lower.contains("outlook") {
-        ("outlook".to_string(), "outlook".to_string())
+        // Distinguish Classic Outlook (OUTLOOK.EXE) vs New Outlook (olk.exe) live on the desktop!
+        if win32::is_process_window_open("outlook.exe") {
+            ("outlook_classic".to_string(), "outlook_classic".to_string())
+        } else if win32::is_process_window_open("olk.exe") {
+            ("outlook_new".to_string(), "outlook_new".to_string())
+        } else {
+            ("outlook".to_string(), "outlook".to_string())
+        }
     } else if joined_lower.contains("halo") || joined_lower.contains("ticket") || joined_lower.contains("sla") {
         ("halo".to_string(), "halo".to_string())
     } else if pid.contains("cordon") || joined_lower.contains("cordon") {
@@ -660,9 +671,14 @@ pub fn spawn_background_observer(app: AppHandle) {
                         } else {
                             body.chars().take(72).collect()
                         };
+                        let display_src = match src.as_str() {
+                            "outlook_classic" => "OUTLOOK CLASSIC".to_string(),
+                            "outlook_new" => "OUTLOOK NEW".to_string(),
+                            other => other.to_uppercase(),
+                        };
                         latest_cloud = Some(win32::ThoughtCloudPayload {
                             kind: "notification".to_string(),
-                            title: format!("{} · {}", src.to_uppercase(), title.chars().take(48).collect::<String>()),
+                            title: format!("{} · {}", display_src, title.chars().take(44).collect::<String>()),
                             preview,
                             full_text,
                             radar_id,

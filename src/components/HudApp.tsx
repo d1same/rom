@@ -233,7 +233,7 @@ export const HudApp: React.FC = () => {
 
   const handleOpenNotifApp = async (item: FocusRadarItem) => {
     const hint = item.windowHint || item.source || "";
-    await openNotificationApp(hint, item.title).catch(() => {});
+    await openNotificationApp(hint, item.title, item.detail).catch(() => {});
   };
 
   const handleMarkDone = async (id: number) => {
@@ -542,7 +542,11 @@ export const HudApp: React.FC = () => {
                           }}
                           className="rounded-[3px] px-1.5 py-0.5 text-[9px] font-bold uppercase"
                         >
-                          {n.source}
+                          {n.source === "outlook_classic"
+                            ? "Outlook Classic"
+                            : n.source === "outlook_new"
+                              ? "Outlook New"
+                              : n.source}
                         </span>
                         <span style={{ color: "var(--rom-text-muted)" }} className="text-[9px] font-mono">
                           {n.createdAt.slice(11, 16) || n.createdAt}
@@ -569,7 +573,7 @@ export const HudApp: React.FC = () => {
                           className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
                         >
                           <ExternalLink className="w-2.5 h-2.5" strokeWidth={2} />
-                          Open App
+                          {n.source.startsWith("outlook") ? "Open Email" : "Open App"}
                         </button>
                         <button
                           type="button"

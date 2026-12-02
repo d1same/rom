@@ -970,6 +970,139 @@ pub fn focus_window_beacon(query: &str) -> bool {
     }
 }
 
+/// Checks whether a visible desktop window belonging to a given executable (e.g. "outlook.exe" or "olk.exe") is open.
+pub fn is_process_window_open(exe_name: &str) -> bool {
+    let target = exe_name.trim().to_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    enumerate_visible_windows()
+        .into_iter()
+        .any(|(app, _)| app.to_lowercase() == target)
+}
+
+/// Focuses a window belonging to an EXACT process executable (e.g. "outlook.exe" vs "olk.exe"),
+/// preferring a window whose title matches `title_hint` if provided, and otherwise bringing
+/// the app's main window to the foreground. Prevents confusing Classic Outlook, New Outlook, and browser tabs!
+pub fn focus_window_by_process(exe_name: &str, title_hint: Option<&str>) -> bool {
+    let target_exe = exe_name.trim().to_lowercase();
+    if target_exe.is_empty() {
+        return false;
+    }
+    let hint_low = title_hint
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.len() >= 3);
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, FlashWindowEx, GetWindowTextLengthW, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+            FLASHWINFO, FLASHW_ALL, SW_RESTORE,
+        };
+
+        struct ProcSearch {
+            target_exe: String,
+            hint: Option<String>,
+            exact_title_hwnd: Option<HWND>,
+            fallback_hwnd: Option<HWND>,
+        }
+
+        unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return BOOL(1);
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return BOOL(1);
+            }
+
+            let mut app_name = String::new();
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut pbuf = vec![0u16; 512];
+                let mut size = pbuf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(pbuf.as_mut_ptr()),
+                    &mut size,
+                )
+                .is_ok()
+                {
+                    let full = String::from_utf16_lossy(&pbuf[..size as usize]);
+                    if let Some(name) = full.rsplit(['\\', '/']).next() {
+                        app_name = name.to_lowercase();
+                    }
+                }
+                let _ = CloseHandle(handle);
+            }
+
+            let ctx = &mut *(lparam.0 as *mut ProcSearch);
+            if app_name != ctx.target_exe {
+                return BOOL(1);
+            }
+
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            let title = String::from_utf16_lossy(&buf[..copied as usize]).to_lowercase();
+
+            if let Some(ref h) = ctx.hint {
+                if title.contains(h.as_str()) {
+                    ctx.exact_title_hwnd = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            if ctx.fallback_hwnd.is_none() {
+                ctx.fallback_hwnd = Some(hwnd);
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = ProcSearch {
+            target_exe,
+            hint: hint_low,
+            exact_title_hwnd: None,
+            fallback_hwnd: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(find_proc), LPARAM(&mut ctx as *mut _ as isize));
+            if let Some(hwnd) = ctx.exact_title_hwnd.or(ctx.fallback_hwnd) {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                let mut fwi = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_ALL,
+                    uCount: 2,
+                    dwTimeout: 100,
+                };
+                let _ = FlashWindowEx(&mut fwi);
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target_exe, hint_low);
+        false
+    }
+}
+
 /// Global Multi-Monitor Cursor Gaze Tracker (~0% CPU):
 /// Watches your mouse pointer across ALL 3-5 monitors (up/down/left/right) and emits smooth
 /// normalized gaze vectors (-1..+1) relative to Rom's current position so Rom's eyes follow you!

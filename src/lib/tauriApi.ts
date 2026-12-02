@@ -173,9 +173,17 @@ export async function completeAllRadarItems(): Promise<void> {
   await invoke("complete_all_radar_items");
 }
 
-export async function openNotificationApp(appHint: string, title?: string): Promise<string> {
+export async function openNotificationApp(
+  appHint: string,
+  title?: string,
+  detail?: string
+): Promise<string> {
   if (!isTauriRuntime()) return `Opened ${appHint}`;
-  return invoke<string>("open_notification_app", { appHint, title: title ?? null });
+  return invoke<string>("open_notification_app", {
+    appHint,
+    title: title ?? null,
+    detail: detail ?? null,
+  });
 }
 
 export async function fetchWebSnippet(url: string): Promise<string> {
