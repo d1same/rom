@@ -327,7 +327,7 @@ pub fn restore_mascot_anchor(app: &AppHandle) {
     }
 }
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -335,6 +335,11 @@ static HUD_LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static HUD_LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
 static MENU_LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static MENU_LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+static HUD_FULL_VIEW: AtomicBool = AtomicBool::new(false);
+
+pub fn is_hud_full_view() -> bool {
+    HUD_FULL_VIEW.load(Ordering::Relaxed)
+}
 
 fn hud_target_logical_size() -> &'static Mutex<(f64, f64)> {
     static SZ: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
@@ -449,9 +454,54 @@ pub fn mark_menu_hidden() {
     MENU_LAST_HIDDEN_MS.store(now_epoch_ms(), Ordering::Relaxed);
 }
 
+/// Expands the HUD into a spacious, centered Full-View Focus Reader covering ~88% of Rom's current
+/// monitor (so long answers, emails, tickets, and code are effortless to read), or snaps it back
+/// snugly beside Rom in compact mode.
+pub fn set_hud_full_view(app: &AppHandle, full_view: bool) -> Result<bool, String> {
+    HUD_FULL_VIEW.store(full_view, Ordering::SeqCst);
+    let hud = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window missing".to_string())?;
+    let mascot = app.get_webview_window("mascot");
+
+    if full_view {
+        let mon_opt = mascot
+            .as_ref()
+            .and_then(|m| m.current_monitor().ok().flatten())
+            .or_else(|| hud.current_monitor().ok().flatten())
+            .or_else(|| hud.primary_monitor().ok().flatten());
+
+        if let Some(mon) = mon_opt {
+            let scale = mon.scale_factor().max(1.0);
+            let mon_pos = mon.position();
+            let mon_size = mon.size();
+            let taskbar_pad = (48.0 * scale).round() as i32;
+            let usable_w = mon_size.width as i32;
+            let usable_h = (mon_size.height as i32 - taskbar_pad).max(480);
+
+            let phys_w = ((usable_w as f64) * 0.90).round() as i32;
+            let phys_h = ((usable_h as f64) * 0.90).round() as i32;
+            let target_x = mon_pos.x + (usable_w - phys_w) / 2;
+            let target_y = mon_pos.y + (usable_h - phys_h) / 2;
+
+            let _ = hud.set_position(PhysicalPosition::new(target_x, target_y));
+            let _ = hud.set_size(PhysicalSize::new(phys_w.max(640) as u32, phys_h.max(480) as u32));
+            let _ = hud.set_position(PhysicalPosition::new(target_x, target_y));
+        }
+    } else if let Some(ref m) = mascot {
+        anchor_hud_near_mascot(app, m, &hud);
+    }
+
+    let _ = hud.set_focus();
+    Ok(full_view)
+}
+
 /// Positions the compact translucent interaction popup snugly anchored to Rom on Rom's current monitor.
 /// In "whisper" style, floats centered directly above Rom; in "spotlight"/"card" style, hugs beside Rom.
 pub fn anchor_hud_near_mascot(app: &AppHandle, mascot: &WebviewWindow, hud: &WebviewWindow) {
+    if HUD_FULL_VIEW.load(Ordering::Relaxed) {
+        return;
+    }
     let popup_style = app
         .state::<AppState>()
         .settings
@@ -469,14 +519,17 @@ pub fn anchor_hud_near_mascot(app: &AppHandle, mascot: &WebviewWindow, hud: &Web
 
 /// Resizes the compact interaction popup cleanly in logical pixels and keeps it hugged snugly to Rom.
 pub fn resize_hud_window(app: &AppHandle, width: f64, height: f64) -> Result<(), String> {
-    let hud = app
-        .get_webview_window("hud")
-        .ok_or_else(|| "HUD window missing".to_string())?;
     let w = width.clamp(300.0, 440.0);
     let h = height.clamp(84.0, 480.0);
     if let Ok(mut guard) = hud_target_logical_size().lock() {
         *guard = (w, h);
     }
+    if HUD_FULL_VIEW.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let hud = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window missing".to_string())?;
     if let Some(mascot) = app.get_webview_window("mascot") {
         anchor_hud_near_mascot(app, &mascot, &hud);
     } else {

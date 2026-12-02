@@ -117,6 +117,11 @@ export async function resizeHudWindow(width: number, height: number): Promise<vo
   await invoke("resize_hud_window", { width, height });
 }
 
+export async function setHudFullView(fullView: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return fullView;
+  return invoke<boolean>("set_hud_full_view", { fullView });
+}
+
 export async function openSettingsWindow(section?: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("open_settings_window", { section: section ?? null });

@@ -234,6 +234,11 @@ fn resize_hud_window(app: AppHandle, width: f64, height: f64) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn set_hud_full_view(app: AppHandle, full_view: bool) -> Result<bool, String> {
+    win32::set_hud_full_view(&app, full_view)
+}
+
+#[tauri::command]
 fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
     win32::show_settings_window(&app, section.as_deref())
 }
@@ -1168,7 +1173,7 @@ pub fn run() {
                             .state::<AppState>()
                             .hud_pinned
                             .load(Ordering::Relaxed);
-                        if !pinned && !win32::hud_shown_recently_ms(260) {
+                        if !pinned && !win32::is_hud_full_view() && !win32::hud_shown_recently_ms(260) {
                             win32::mark_hud_hidden();
                             let _ = h_clone.hide();
                         }
@@ -1225,6 +1230,7 @@ pub fn run() {
             set_hud_pinned,
             hide_hud,
             resize_hud_window,
+            set_hud_full_view,
             open_settings_window,
             hide_settings_window,
             minimize_settings_window,

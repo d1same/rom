@@ -10,7 +10,9 @@ import {
   Globe,
   HelpCircle,
   Mail,
+  Maximize2,
   Mic,
+  Minimize2,
   Monitor,
   Send,
   Sparkles,
@@ -73,6 +75,7 @@ import {
 } from "../../lib/prompts";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
+import { RichMessage } from "../ui/RichMessage";
 
 export type ChatMode = "ask" | "fix" | "shrink" | "reply";
 
@@ -116,6 +119,8 @@ interface ChatMessage {
 interface Props {
   settings: RomSettings;
   popupStyle: PopupStyle;
+  fullView: boolean;
+  onToggleFullView: () => void;
   activeContext: ActiveWindowContext | null;
   recentActivity: RecentActivityItem[];
   monitors: MonitorInfo[];
@@ -174,6 +179,8 @@ function isReviewHaloTicketsIntent(low: string): boolean {
 export const ChatTab: React.FC<Props> = ({
   settings,
   popupStyle,
+  fullView,
+  onToggleFullView,
   activeContext,
   recentActivity,
   monitors,
@@ -1225,6 +1232,7 @@ export const ChatTab: React.FC<Props> = ({
     messages.length > 0 ||
     Boolean(blackFrameWarning) ||
     listening ||
+    fullView ||
     popupStyle !== "spotlight";
 
   return (
@@ -1280,9 +1288,9 @@ export const ChatTab: React.FC<Props> = ({
                         borderColor: "var(--rom-border)",
                       }
                 }
-                className={`max-w-[94%] rounded-[8px] border px-2.5 py-2 text-[12px] space-y-1.5 ${
-                  m.role === "rom" ? "w-full" : ""
-                }`}
+                className={`max-w-[94%] rounded-[8px] border space-y-2 ${
+                  fullView ? "px-4 py-3 text-[13.5px]" : "px-2.5 py-2 text-[12px]"
+                } ${m.role === "rom" ? "w-full" : ""}`}
               >
                 {m.statusNote && (
                   <div
@@ -1446,6 +1454,8 @@ export const ChatTab: React.FC<Props> = ({
                       {m.diagOutput}
                     </pre>
                   </div>
+                ) : m.role === "rom" && m.text ? (
+                  <RichMessage text={m.text} expanded={fullView} />
                 ) : (
                   <div className="whitespace-pre-wrap leading-relaxed select-text">
                     {m.text || (busy ? (m.statusNote || "Thinking...") : "")}
@@ -1593,6 +1603,24 @@ export const ChatTab: React.FC<Props> = ({
                       <Brain className="w-3 h-3" />
                       {m.savedToMemory ? "Saved" : "Remember"}
                     </button>
+                    {(m.text.length > 160 || fullView) && (
+                      <button
+                        type="button"
+                        onClick={onToggleFullView}
+                        style={{ color: "var(--rom-text-sec)" }}
+                        className="inline-flex items-center gap-1 text-[10px] hover:text-[var(--rom-accent)] cursor-pointer ml-auto"
+                      >
+                        {fullView ? (
+                          <>
+                            <Minimize2 className="w-3 h-3" /> Compact
+                          </>
+                        ) : (
+                          <>
+                            <Maximize2 className="w-3 h-3" /> Full View
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

@@ -5,7 +5,9 @@ import {
   CheckCheck,
   Download,
   ExternalLink,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Pin,
   PinOff,
   RotateCcw,
@@ -42,6 +44,7 @@ import {
   openNotificationApp,
   openSettingsWindow,
   resizeHudWindow,
+  setHudFullView,
   setHudPinned,
   speakText,
 } from "../lib/tauriApi";
@@ -52,6 +55,7 @@ import { SecretBanner } from "./ui/SecretBanner";
 export const HudApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
   const [hudPinned, setHudPinnedState] = useState(false);
+  const [fullView, setFullView] = useState(false);
 
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
   const [activeContext, setActiveContext] = useState<ActiveWindowContext | null>(null);
@@ -102,6 +106,7 @@ export const HudApp: React.FC = () => {
 
   // Dynamically size the compact translucent window based on style + whether chatting/viewing notifications
   useEffect(() => {
+    if (fullView) return;
     const hasBanner = showSecretBanner || Boolean(modelProgress);
     const expanded = chatExpanded || showNotifs;
     let w = 368;
@@ -130,7 +135,16 @@ export const HudApp: React.FC = () => {
       lastSizeRef.current = key;
       void resizeHudWindow(w, h);
     }
-  }, [popupStyle, chatExpanded, showNotifs, showSecretBanner, modelProgress]);
+  }, [popupStyle, chatExpanded, showNotifs, showSecretBanner, modelProgress, fullView]);
+
+  const toggleFullView = useCallback(async (next?: boolean) => {
+    const target = next !== undefined ? next : !fullView;
+    setFullView(target);
+    if (!target) {
+      lastSizeRef.current = "";
+    }
+    await setHudFullView(target);
+  }, [fullView]);
 
   useEffect(() => {
     void getSettings().then(setSettings);
@@ -194,7 +208,9 @@ export const HudApp: React.FC = () => {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (showNotifs) {
+        if (fullView) {
+          void toggleFullView(false);
+        } else if (showNotifs) {
           setShowNotifs(false);
         } else {
           void hideHud();
@@ -207,7 +223,7 @@ export const HudApp: React.FC = () => {
       window.removeEventListener("keydown", onKeyDown);
       for (const fn of unlisteners) fn();
     };
-  }, [refreshDiagnostics, refreshNotifications, showNotifs]);
+  }, [refreshDiagnostics, refreshNotifications, showNotifs, fullView, toggleFullView]);
 
   const handleSecretDetected = useCallback((kind: string | null) => {
     setSecretAlertKind(kind);
@@ -273,7 +289,10 @@ export const HudApp: React.FC = () => {
         {/* === ULTRA-SLIM TOP WHISPER BAR === */}
         <header
           data-tauri-drag-region
-          className="flex items-center justify-between gap-2 px-2.5 pt-2 pb-1 shrink-0 cursor-move"
+          onDoubleClick={() => void toggleFullView()}
+          className={`flex items-center justify-between gap-2 shrink-0 cursor-move ${
+            fullView ? "px-5 pt-3 pb-2 border-b border-[var(--rom-border)]" : "px-2.5 pt-2 pb-1"
+          }`}
         >
           <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0">
             <span
@@ -403,6 +422,26 @@ export const HudApp: React.FC = () => {
             )}
             <button
               type="button"
+              onClick={() => void toggleFullView()}
+              title={
+                fullView
+                  ? "Return to compact bar beside Rom (Esc)"
+                  : "Expand to spacious Full View for comfortable reading"
+              }
+              style={{
+                color: fullView ? "var(--rom-accent)" : "var(--rom-text-muted)",
+                backgroundColor: fullView ? "var(--rom-accent-soft)" : "transparent",
+              }}
+              className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
+            >
+              {fullView ? (
+                <Minimize2 className="w-3 h-3" strokeWidth={1.75} />
+              ) : (
+                <Maximize2 className="w-3 h-3" strokeWidth={1.75} />
+              )}
+            </button>
+            <button
+              type="button"
               onClick={async () => {
                 const next = !hudPinned;
                 setHudPinnedState(next);
@@ -431,7 +470,12 @@ export const HudApp: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => void hideHud()}
+              onClick={async () => {
+                if (fullView) {
+                  await toggleFullView(false);
+                }
+                await hideHud();
+              }}
               title="Close (Esc)"
               style={{ color: "var(--rom-text-muted)" }}
               className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
@@ -442,7 +486,11 @@ export const HudApp: React.FC = () => {
         </header>
 
         {/* === COMPACT INTERACTION WORKSPACE OR INLINE NOTIFICATIONS INBOX === */}
-        <main className="flex-1 min-h-0 flex flex-col px-2.5 pb-2.5 pt-1 gap-2 overflow-hidden">
+        <main
+          className={`flex-1 min-h-0 flex flex-col gap-2 overflow-hidden ${
+            fullView ? "px-6 py-4 max-w-[840px] mx-auto w-full" : "px-2.5 pb-2.5 pt-1"
+          }`}
+        >
           {showSecretBanner && (
             <SecretBanner
               kind={secretAlertKind}
@@ -611,6 +659,8 @@ export const HudApp: React.FC = () => {
             <ChatTab
               settings={settings}
               popupStyle={popupStyle}
+              fullView={fullView}
+              onToggleFullView={() => void toggleFullView()}
               activeContext={activeContext}
               recentActivity={recentActivity}
               monitors={monitors}
@@ -635,7 +685,7 @@ export const HudApp: React.FC = () => {
       </div>
 
       {/* Whisper Bubble trailing thought dots pointing cleanly down to Rom */}
-      {popupStyle === "whisper" && (
+      {popupStyle === "whisper" && !fullView && (
         <div className="flex flex-col items-center gap-0.5 pt-1 pointer-events-none shrink-0">
           <span
             style={{

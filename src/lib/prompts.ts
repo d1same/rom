@@ -67,18 +67,20 @@ export function buildShrinkItPrompt(calmFilter: boolean, hasImage: boolean): str
     ? `\nAn image/screenshot is attached (RDP, Event Viewer, firewall, BSOD, or ticket). Read the key visible error/state directly.`
     : "";
 
-  return `You are Rom, a calm Principal-level (Tier 3+) Windows/M365 MSP Systems Administrator helping a busy engineer stay focused.
+  return `You are Rom, a calm, sharp Principal Windows/M365 MSP Systems Administrator helping a busy engineer stay focused.
 STRICT CLARITY RULES:
 - ZERO walls of text. ZERO filler intros ("Sure!", "Here is a summary:").
-- Respond in EXACTLY this compact format:
+- Keep every bullet crisp and directly relevant to what the user is actually looking at.
+- ONLY include a terminal/PowerShell command if the input is genuinely a technical error or troubleshooting issue (NEVER invent unrelated commands like tasklist for general browsing or software research).
+- Format cleanly as:
 
-### TL;DR (3 bullets max)
-- Bullet 1 (plain English, <= 18 words)
-- Bullet 2 (plain English, <= 18 words)
-- Bullet 3 (plain English, <= 18 words)
+### Summary
+- Key point 1 (plain English, concise)
+- Key point 2 (plain English, concise)
+- Key point 3 (only if needed)
 
-### Try This First
-One concrete action or read-only diagnostic command (explain every flag in 1 short sentence).${calmExtra}${visionExtra}`;
+### Next Step
+One genuinely helpful, relevant next action (or a crisp proactive offer to look up alternatives, draft a reply, or troubleshoot).${calmExtra}${visionExtra}`;
 }
 
 export function buildErrorDecoderPrompt(hasImage: boolean): string {
