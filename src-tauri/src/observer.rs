@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::{ActiveWindowContext, AppState, ContextAnchor};
-use crate::{db, tray, win32};
+use crate::{db, security, tray, win32};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -289,7 +289,7 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
         return results;
     }
 
-    let tmp_dir = std::env::temp_dir().join("rom_wpn_shadow");
+    let tmp_dir = security::private_cache_dir().join("wpn_shadow");
     let _ = fs::create_dir_all(&tmp_dir);
     let dst_db = tmp_dir.join("wpndatabase.db");
     if fs::copy(&src_db, &dst_db).is_err() {
@@ -302,65 +302,68 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
         }
     }
 
-    let Ok(conn) = Connection::open(&dst_db) else {
-        return results;
-    };
+    {
+        if let Ok(conn) = Connection::open(&dst_db) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT Id, Payload FROM Notification WHERE Payload IS NOT NULL ORDER BY Id DESC LIMIT 20",
+            ) {
+                let tag_re = Regex::new(r"<text[^>]*>([^<]+)</text>").ok();
+                let initial_seed = seen_ids.is_empty();
 
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT Id, Payload FROM Notification WHERE Payload IS NOT NULL ORDER BY Id DESC LIMIT 20",
-    ) else {
-        return results;
-    };
-
-    let tag_re = Regex::new(r"<text[^>]*>([^<]+)</text>").ok();
-    let initial_seed = seen_ids.is_empty();
-
-    if let Ok(rows) = stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    }) {
-        for row in rows.flatten() {
-            let (id, bytes) = row;
-            if seen_ids.contains(&id) {
-                continue;
-            }
-            seen_ids.insert(id);
-            if initial_seed {
-                continue; // Don't flood Radar with old notifications on first boot
-            }
-
-            let xml = String::from_utf8_lossy(&bytes);
-            let mut texts = Vec::new();
-            if let Some(ref re) = tag_re {
-                for cap in re.captures_iter(&xml) {
-                    if let Some(m) = cap.get(1) {
-                        let t = m.as_str().trim();
-                        if !t.is_empty() {
-                            texts.push(t.to_string());
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        let (id, bytes) = row;
+                        if seen_ids.contains(&id) {
+                            continue;
                         }
+                        seen_ids.insert(id);
+                        if initial_seed {
+                            continue; // Don't flood Radar with old notifications on first boot
+                        }
+
+                        let xml = String::from_utf8_lossy(&bytes);
+                        let mut texts = Vec::new();
+                        if let Some(ref re) = tag_re {
+                            for cap in re.captures_iter(&xml) {
+                                if let Some(m) = cap.get(1) {
+                                    let t = m.as_str().trim();
+                                    if !t.is_empty() {
+                                        texts.push(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if texts.is_empty() {
+                            continue;
+                        }
+
+                        let title = texts[0].clone();
+                        let body = texts.get(1).cloned().unwrap_or_default();
+                        let joined = format!("{} {}", title, body).to_lowercase();
+
+                        // Route MSP-relevant alerts (Teams, Outlook, Halo, N-able, urgent/SLA/call)
+                        let source = if joined.contains("halo") || joined.contains("ticket") || joined.contains("sla") {
+                            "halo"
+                        } else if joined.contains("teams") || joined.contains("call") || joined.contains("mentioned") {
+                            "teams"
+                        } else if joined.contains("outlook") || joined.contains("re:") || joined.contains("urgent") {
+                            "outlook"
+                        } else {
+                            continue;
+                        };
+
+                        results.push((title, body, source.to_string()));
                     }
                 }
             }
-            if texts.is_empty() {
-                continue;
-            }
-
-            let title = texts[0].clone();
-            let body = texts.get(1).cloned().unwrap_or_default();
-            let joined = format!("{} {}", title, body).to_lowercase();
-
-            // Route MSP-relevant alerts (Teams, Outlook, Halo, N-able, urgent/SLA/call)
-            let source = if joined.contains("halo") || joined.contains("ticket") || joined.contains("sla") {
-                "halo"
-            } else if joined.contains("teams") || joined.contains("call") || joined.contains("mentioned") {
-                "teams"
-            } else if joined.contains("outlook") || joined.contains("re:") || joined.contains("urgent") {
-                "outlook"
-            } else {
-                continue;
-            };
-
-            results.push((title, body, source.to_string()));
         }
+    }
+
+    // Immediately clean up notification shadow copies so no transient email/Teams snippets linger on disk
+    for fname in ["wpndatabase.db", "wpndatabase.db-wal", "wpndatabase.db-shm"] {
+        let _ = fs::remove_file(tmp_dir.join(fname));
     }
 
     results

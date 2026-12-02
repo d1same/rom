@@ -5,6 +5,7 @@ mod engine;
 mod observer;
 mod ocr;
 mod ollama;
+mod security;
 mod state;
 mod tray;
 mod updater;
@@ -41,7 +42,11 @@ pub fn toggle_mascot_and_hud(app: &AppHandle) {
 
 #[tauri::command]
 fn get_settings(state: tauri::State<'_, AppState>) -> Result<RomSettings, String> {
-    state.settings.lock().map(|s| s.clone()).map_err(|e| e.to_string())
+    state
+        .settings
+        .lock()
+        .map(|s| s.redacted_for_frontend())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -51,11 +56,17 @@ fn update_settings(
     new_settings: RomSettings,
 ) -> Result<RomSettings, String> {
     let clamped_size = new_settings.mascot_size.clamp(64, 200);
+    let validated_ollama_url = security::validate_loopback_url(&new_settings.ollama_url)?;
     let mut updated = new_settings;
     updated.mascot_size = clamped_size;
+    updated.ollama_url = validated_ollama_url;
 
     {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+        // If frontend echoes the masked sentinel, preserve the real decrypted token in Rust state
+        if updated.github_update_token == security::TOKEN_MASK_SENTINEL {
+            updated.github_update_token = guard.github_update_token.clone();
+        }
         *guard = updated.clone();
     }
     save_settings_to_disk(&updated)?;
@@ -79,8 +90,9 @@ fn update_settings(
     }
 
     tray::update_tray_visuals(&app);
-    let _ = app.emit("rom://settings-updated", updated.clone());
-    Ok(updated)
+    let safe_for_ui = updated.redacted_for_frontend();
+    let _ = app.emit("rom://settings-updated", safe_for_ui.clone());
+    Ok(safe_for_ui)
 }
 
 #[tauri::command]
@@ -444,7 +456,7 @@ fn complete_region_snip(
             let mut s = state.settings.lock().map_err(|e| e.to_string())?;
             s.pinned_ocr_zone = Some(zone);
             save_settings_to_disk(&s)?;
-            s.clone()
+            s.redacted_for_frontend()
         };
         let _ = app.emit("rom://settings-updated", updated);
         let _ = win32::show_hud_anchored(&app, Some("settings"));

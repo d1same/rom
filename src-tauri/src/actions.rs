@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::win32;
+use crate::{security, win32};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,14 +126,21 @@ pub async fn web_search(query: &str, max_results: usize) -> Result<WebSearchResp
         .map_err(|e| e.to_string())?;
 
     let url = format!("https://html.duckduckgo.com/html/?q={}", percent_encode(q));
-    let html = client
+    let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Web search request failed: {}", e))?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Web search request failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Web search returned HTTP {}", resp.status()));
+    }
+    let raw_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let capped = if raw_bytes.len() > 2 * 1024 * 1024 {
+        &raw_bytes[..2 * 1024 * 1024]
+    } else {
+        &raw_bytes[..]
+    };
+    let html = String::from_utf8_lossy(capped).to_string();
 
     let link_re = Regex::new(
         r#"(?s)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#,
@@ -158,7 +165,7 @@ pub async fn web_search(query: &str, max_results: usize) -> Result<WebSearchResp
         let title_raw = cap.get(2).map(|m| m.as_str()).unwrap_or("");
         let title = strip_html_tags(title_raw);
         let clean_url = extract_real_url(href);
-        if title.is_empty() || !clean_url.starts_with("http") {
+        if title.is_empty() || !security::is_safe_http_url(&clean_url) {
             continue;
         }
         let snippet = snippets.get(idx).cloned().unwrap_or_default();
@@ -181,19 +188,22 @@ pub async fn web_search(query: &str, max_results: usize) -> Result<WebSearchResp
 
 fn find_start_menu_shortcut(query: &str) -> Option<PathBuf> {
     let needle = query.trim().to_lowercase();
-    if needle.len() < 2 {
+    if needle.len() < 2
+        || needle.contains('/')
+        || needle.contains('\\')
+        || needle.contains("..")
+    {
         return None;
     }
 
+    // Only scan trusted Windows Start Menu Programs folders for .lnk shortcuts
+    // (never auto-execute arbitrary .exe files sitting on the Desktop)
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(pd) = std::env::var("ProgramData") {
         roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     if let Some(app_data) = dirs::data_dir() {
         roots.push(app_data.join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Some(desktop) = dirs::desktop_dir() {
-        roots.push(desktop);
     }
 
     let mut best: Option<(usize, PathBuf)> = None;
@@ -222,7 +232,7 @@ fn scan_shortcuts_recursive(
         } else if path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
             .unwrap_or(false)
         {
             let stem = path
@@ -276,8 +286,11 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
     }
     let low = raw.to_lowercase();
 
-    // Direct URL opening
+    // Direct URL opening (strict http/https validation only)
     if low.starts_with("http://") || low.starts_with("https://") {
+        if !security::is_safe_http_url(raw) {
+            return Err("Refused malformed or unsafe URL.".to_string());
+        }
         launch_via_shell_start(raw)?;
         return Ok(LaunchResult {
             launched: true,
@@ -451,8 +464,12 @@ pub fn control_teams_call(action: &str) -> Result<String, String> {
 
 fn sanitize_host(raw: &str) -> Result<String, String> {
     let host = raw.trim();
+    // Reject empty, overlong, or leading '-' / '.' (prevents Windows ping/nslookup flag injection like `-t`)
     if host.is_empty()
         || host.len() > 120
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.starts_with('/')
         || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
@@ -469,6 +486,7 @@ pub fn run_safe_net_diag(kind: &str, target: &str) -> Result<NetDiagResult, Stri
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+        let mut extra_envs: Vec<(&str, String)> = Vec::new();
         let (label, program, args): (String, &str, Vec<String>) = match kind {
             "ping" => {
                 let host = sanitize_host(target)?;
@@ -499,6 +517,11 @@ pub fn run_safe_net_diag(kind: &str, target: &str) -> Result<NetDiagResult, Stri
                     .next()
                     .and_then(|p| p.trim().parse().ok())
                     .unwrap_or(443);
+                if port == 0 {
+                    return Err("TCP port must be between 1 and 65535.".to_string());
+                }
+                extra_envs.push(("ROM_DIAG_HOST", host.clone()));
+                extra_envs.push(("ROM_DIAG_PORT", port.to_string()));
                 (
                     format!("Test-NetConnection {} -Port {}", host, port),
                     "powershell.exe",
@@ -506,21 +529,19 @@ pub fn run_safe_net_diag(kind: &str, target: &str) -> Result<NetDiagResult, Stri
                         "-NoProfile".into(),
                         "-NonInteractive".into(),
                         "-Command".into(),
-                        format!(
-                            "Test-NetConnection -ComputerName '{}' -Port {} | Select-Object ComputerName, RemoteAddress, RemotePort, TcpTestSucceeded | Format-List",
-                            host, port
-                        ),
+                        "Test-NetConnection -ComputerName $env:ROM_DIAG_HOST -Port ([int]$env:ROM_DIAG_PORT) | Select-Object ComputerName, RemoteAddress, RemotePort, TcpTestSucceeded | Format-List".into(),
                     ],
                 )
             }
             _ => return Err(format!("Unsupported diagnostic: {}", kind)),
         };
 
-        let out = Command::new(program)
-            .args(&args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(program);
+        cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+        for (k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().map_err(|e| e.to_string())?;
 
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

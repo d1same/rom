@@ -158,6 +158,8 @@ pub fn settings_file_path() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
+use crate::security;
+
 pub fn load_settings_from_disk() -> Option<RomSettings> {
     let path = settings_file_path();
     let raw = fs::read_to_string(path).ok()?;
@@ -169,11 +171,31 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
             def_obj.insert(k.clone(), v.clone());
         }
     }
-    serde_json::from_value(def).ok()
+    let mut settings: RomSettings = serde_json::from_value(def).ok()?;
+    // Decrypt DPAPI-protected GitHub token in Rust memory only
+    settings.github_update_token = security::unprotect_secret(&settings.github_update_token);
+    // Enforce local loopback-only Ollama URL even if settings.json was externally modified
+    settings.ollama_url = security::validate_loopback_url(&settings.ollama_url)
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    Some(settings)
 }
 
 pub fn save_settings_to_disk(settings: &RomSettings) -> Result<(), String> {
     let path = settings_file_path();
-    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let mut to_disk = settings.clone();
+    // Protect GitHub PAT at rest using Windows DPAPI (bound to current user profile)
+    to_disk.github_update_token = security::protect_secret(&to_disk.github_update_token);
+    let json = serde_json::to_string_pretty(&to_disk).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
+}
+
+impl RomSettings {
+    /// Returns a copy safe to expose to WebView windows (never sends raw secret tokens to JS/DOM).
+    pub fn redacted_for_frontend(&self) -> Self {
+        let mut copy = self.clone();
+        if !copy.github_update_token.trim().is_empty() {
+            copy.github_update_token = security::TOKEN_MASK_SENTINEL.to_string();
+        }
+        copy
+    }
 }

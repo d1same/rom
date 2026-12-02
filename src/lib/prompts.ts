@@ -151,6 +151,48 @@ export function buildTroubleshooterUserPrompt(
   return lines.join("\n");
 }
 
+const HIGH_IMPACT_CMD_PATTERNS: RegExp[] = [
+  /\b(remove-item|rm\s+-rf|rmdir\s+\/s|del\s+\/[sfq]|erase\s+\/[sfq])\b/i,
+  /\b(invoke-expression|iex\b|downloadstring|downloadfile|-encodedcommand|-enc\s+|frombase64string)\b/i,
+  /\b(invoke-webrequest|iwr|curl|wget)\b.*\|\s*(iex|powershell|pwsh|cmd|sh|bash)/i,
+  /\b(format-volume|clear-disk|diskpart|bcdedit|cipher\s+\/w|sdelete)\b/i,
+  /\b(reg\s+delete|remove-itemproperty|takeown|icacls\b.*\/(reset|grant|remove))\b/i,
+  /\b(stop-computer|restart-computer|shutdown\s+\/[sr]|reboot)\b/i,
+  /\b(set-executionpolicy|disable-windowsoptionalfeature|set-mppreference|add-mppreference)\b/i,
+  /\b(net\s+(user|localgroup)\b.*\/(add|delete)|new-localuser|remove-aduser|remove-adcomputer)\b/i,
+  /\b(drop\s+table|drop\s+database|truncate\s+table)\b/i,
+];
+
+const REVERSIBLE_CMD_PATTERNS: RegExp[] = [
+  /\b(set-|new-|stop-service|restart-service|start-service|enable-|disable-)\w*/i,
+  /\b(net\s+(stop|start)|sc\s+(config|stop|start)|reg\s+add|netsh|gpupdate)\b/i,
+  /\b(ipconfig\s+\/(flushdns|release|renew)|arp\s+-d|route\s+(add|change|delete))\b/i,
+];
+
+/**
+ * Deterministic blast-radius floor: indirect prompt injection in an error log or webpage
+ * can NEVER downgrade a destructive or remote-execution command to `read_only`.
+ */
+export function classifyCommandBlastRadius(
+  command: string,
+  llmClaimed?: BlastRadius
+): BlastRadius {
+  const cmd = command.trim();
+  if (!cmd) return "read_only";
+
+  for (const re of HIGH_IMPACT_CMD_PATTERNS) {
+    if (re.test(cmd)) return "high_impact";
+  }
+  if (llmClaimed === "high_impact") return "high_impact";
+
+  for (const re of REVERSIBLE_CMD_PATTERNS) {
+    if (re.test(cmd)) return "reversible";
+  }
+  if (llmClaimed === "reversible") return "reversible";
+
+  return "read_only";
+}
+
 export function parseTroubleshootJson(raw: string, stepNumber: number): TroubleshootStep {
   const cleaned = raw
     .trim()
@@ -166,18 +208,22 @@ export function parseTroubleshootJson(raw: string, stepNumber: number): Troubles
 
   try {
     const parsed = JSON.parse(slice) as Partial<TroubleshootStep>;
-    const validRadius: BlastRadius =
+    const claimedRadius: BlastRadius =
       parsed.blastRadius === "reversible" || parsed.blastRadius === "high_impact"
         ? parsed.blastRadius
         : "read_only";
+    const cmdText = parsed.command?.trim() || "";
+    const enforcedRadius = cmdText
+      ? classifyCommandBlastRadius(cmdText, claimedRadius)
+      : undefined;
 
     return {
       stepNumber,
       title: parsed.title?.trim() || `Step ${stepNumber}`,
       instruction: parsed.instruction?.trim() || cleaned,
-      command: parsed.command?.trim() || undefined,
+      command: cmdText || undefined,
       commandExplanation: parsed.commandExplanation?.trim() || undefined,
-      blastRadius: parsed.command?.trim() ? validRadius : undefined,
+      blastRadius: enforcedRadius,
       undoCommand: parsed.undoCommand?.trim() || undefined,
       whyThisStep: parsed.whyThisStep?.trim() || "Narrows down root cause cleanly.",
     };

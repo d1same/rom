@@ -33,6 +33,21 @@ const SECRET_RULES: SecretRule[] = [
     replacement: "[REDACTED_AZURE_SECRET]",
   },
   {
+    kind: "GitHub Personal Access Token",
+    regex: /\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/g,
+    replacement: "[REDACTED_GITHUB_TOKEN]",
+  },
+  {
+    kind: "API Secret Key",
+    regex: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g,
+    replacement: "[REDACTED_API_KEY]",
+  },
+  {
+    kind: "Slack Token",
+    regex: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
+    replacement: "[REDACTED_SLACK_TOKEN]",
+  },
+  {
     kind: "Password / Credential Assignment",
     regex: /((?:password|passwd|pwd|laps|secret|api[_-]?key|token)\s*[:=]\s*)(["']?)[^\s"';\r\n]{6,}\2/gi,
     replacement: "$1[REDACTED_SECRET]",

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::ollama::{AiChunkEvent, AiErrorEvent, ModelProgressEvent};
+use crate::security;
 use crate::state::{app_data_dir, AppState};
 
 const LLAMA_PORT: u16 = 11439;
@@ -341,7 +342,9 @@ pub async fn ensure_llama_engine_installed(app: &AppHandle, model_label: &str) -
         })
         .ok_or_else(|| "Could not find Windows x64 CPU binary in latest llama.cpp release.".to_string())?;
 
-    let zip_path = std::env::temp_dir().join("rom-llama-win-x64.zip");
+    security::validate_llama_release_url(&asset.browser_download_url)?;
+
+    let zip_path = security::private_updates_dir().join("rom-llama-win-x64.zip");
     download_file_with_progress(
         app,
         &asset.browser_download_url,
@@ -369,16 +372,32 @@ pub async fn ensure_llama_engine_installed(app: &AppHandle, model_label: &str) -
     {
         let zip_clone = zip_path.clone();
         let dst_clone = dst.clone();
-        tokio::task::spawn_blocking(move || {
+        // Zip-Slip-safe extraction: validates every archive entry resolves strictly inside $env:ROM_DST
+        let extract_ps = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$dstFull = [System.IO.Path]::GetFullPath($env:ROM_DST)
+if (-not $dstFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dstFull += [System.IO.Path]::DirectorySeparatorChar }
+$zip = [System.IO.Compression.ZipFile]::OpenRead($env:ROM_ZIP)
+try {
+    foreach ($entry in $zip.Entries) {
+        if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+        $outPath = [System.IO.Path]::GetFullPath((Join-Path $dstFull $entry.FullName))
+        if (-not $outPath.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Blocked unsafe archive path traversal: $($entry.FullName)"
+        }
+        $parent = Split-Path -Parent $outPath
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)
+    }
+} finally {
+    $zip.Dispose()
+}
+"#;
+        let status = tokio::task::spawn_blocking(move || {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Expand-Archive -Path $env:ROM_ZIP -DestinationPath $env:ROM_DST -Force",
-                ])
+                .args(["-NoProfile", "-NonInteractive", "-Command", extract_ps])
                 .env("ROM_ZIP", zip_clone.to_string_lossy().to_string())
                 .env("ROM_DST", dst_clone.to_string_lossy().to_string())
                 .creation_flags(CREATE_NO_WINDOW)
@@ -387,6 +406,10 @@ pub async fn ensure_llama_engine_installed(app: &AppHandle, model_label: &str) -
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("Failed to extract llama.cpp: {}", e))?;
+        if !status.success() {
+            let _ = fs::remove_file(&zip_path);
+            return Err("Archive safety check or extraction failed for llama.cpp.".to_string());
+        }
     }
     let _ = fs::remove_file(&zip_path);
 
@@ -510,6 +533,9 @@ async fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(PathBu
     let target_dir = model_dir_for(&spec.id);
     fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
+    if !security::is_safe_hf_rel_path(&main_file.path) {
+        return Err("Refused unsafe Hugging Face model path.".to_string());
+    }
     let main_filename = Path::new(&main_file.path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -531,26 +557,28 @@ async fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(PathBu
 
     let mut mmproj_dest_opt = None;
     if let Some(mm) = mmproj_file {
-        let mm_name = Path::new(&mm.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("mmproj.gguf");
-        let mm_dest = target_dir.join(mm_name);
-        let mm_url = format!(
-            "https://huggingface.co/{}/resolve/main/{}?download=true",
-            spec.hf_repo, mm.path
-        );
-        if download_file_with_progress(
-            app,
-            &mm_url,
-            &mm_dest,
-            &spec.id,
-            "Downloading Vision encoder (mmproj)...",
-        )
-        .await
-        .is_ok()
-        {
-            mmproj_dest_opt = Some(mm_dest);
+        if security::is_safe_hf_rel_path(&mm.path) {
+            let mm_name = Path::new(&mm.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mmproj.gguf");
+            let mm_dest = target_dir.join(mm_name);
+            let mm_url = format!(
+                "https://huggingface.co/{}/resolve/main/{}?download=true",
+                spec.hf_repo, mm.path
+            );
+            if download_file_with_progress(
+                app,
+                &mm_url,
+                &mm_dest,
+                &spec.id,
+                "Downloading Vision encoder (mmproj)...",
+            )
+            .await
+            .is_ok()
+            {
+                mmproj_dest_opt = Some(mm_dest);
+            }
         }
     }
 

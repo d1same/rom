@@ -5,6 +5,7 @@ use std::io::Write;
 use std::process::Command;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::security;
 use crate::state::AppState;
 
 const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/d1same/rom/releases/latest";
@@ -67,11 +68,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 /// Queries GitHub Releases for `d1same/rom` (supporting both private repos via PAT and public repos).
 pub async fn check_for_updates(token: &str) -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .user_agent(format!("Rom-Desktop/{}", current))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_github_client(12)?;
 
     let mut req = client
         .get(GITHUB_RELEASES_API)
@@ -144,19 +141,82 @@ pub async fn check_for_updates(token: &str) -> Result<UpdateInfo, String> {
     })
 }
 
+fn build_github_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects during update download");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("Refused non-HTTPS redirect during update");
+        }
+        let host = attempt.url().host_str().unwrap_or("");
+        if !security::is_trusted_github_redirect_host(host) {
+            return attempt.error("Refused redirect to untrusted host during update");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .user_agent(format!("Rom-Desktop/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(policy)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Fetches the expected SHA-256 hash for `asset_name` from the release's `SHA256SUMS.txt` (if published).
+async fn fetch_expected_sha256(
+    client: &reqwest::Client,
+    token: &str,
+    asset_name: &str,
+) -> Option<String> {
+    let mut req = client
+        .get(GITHUB_RELEASES_API)
+        .header("Accept", "application/vnd.github+json");
+    let has_token = !token.trim().is_empty();
+    if has_token {
+        req = req.header("Authorization", format!("Bearer {}", token.trim()));
+    }
+    let rel: GithubRelease = req.send().await.ok()?.json().await.ok()?;
+    let sums_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))?;
+    let sums_url = if has_token {
+        &sums_asset.url
+    } else {
+        &sums_asset.browser_download_url
+    };
+    security::validate_rom_update_url(sums_url).ok()?;
+
+    let mut sreq = client
+        .get(sums_url)
+        .header("Accept", "application/octet-stream");
+    if has_token && sums_url.starts_with("https://api.github.com/") {
+        sreq = sreq.header("Authorization", format!("Bearer {}", token.trim()));
+    }
+    let text = sreq.send().await.ok()?.text().await.ok()?;
+    let target_low = asset_name.to_ascii_lowercase();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(fname) = parts.next() else { continue };
+        let clean_name = fname.trim_start_matches('*').to_ascii_lowercase();
+        if clean_name == target_low && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 /// Downloads the latest Windows NSIS `.exe` installer from GitHub Releases with live progress,
-/// silently upgrades Rom (no admin UAC), and automatically relaunches the updated version!
+/// verifies its SHA-256 checksum (when published), silently upgrades Rom (no admin UAC),
+/// and automatically relaunches the updated version.
 pub async fn download_and_install(
     app: AppHandle,
     download_url: String,
     token: String,
 ) -> Result<(), String> {
-    if !download_url.starts_with("https://github.com/d1same/rom/")
-        && !download_url.starts_with("https://api.github.com/repos/d1same/rom/")
-        && !download_url.starts_with("https://objects.githubusercontent.com/")
-    {
-        return Err("Refused untrusted update URL (must originate from github.com/d1same/rom).".to_string());
-    }
+    security::validate_rom_update_url(&download_url)?;
 
     let _ = app.emit(
         "rom://update-progress",
@@ -166,11 +226,13 @@ pub async fn download_and_install(
         },
     );
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("Rom-Desktop/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_github_client(300)?;
+
+    // Resolve official release metadata so we know the exact asset filename & expected SHA-256
+    let expected_asset_name = check_for_updates(&token)
+        .await
+        .ok()
+        .and_then(|u| u.asset_name);
 
     let mut req = client
         .get(&download_url)
@@ -189,7 +251,8 @@ pub async fn download_and_install(
     }
 
     let total_size = resp.content_length().unwrap_or(0);
-    let installer_path = std::env::temp_dir().join("Rom-AutoUpdate-Setup.exe");
+    let installer_path = security::private_updates_dir()
+        .join(format!("Rom-AutoUpdate-{}.exe", std::process::id()));
     let mut file = File::create(&installer_path).map_err(|e| e.to_string())?;
 
     let mut downloaded: u64 = 0;
@@ -200,10 +263,14 @@ pub async fn download_and_install(
         let chunk = item.map_err(|e| e.to_string())?;
         file.write_all(&chunk).map_err(|e| e.to_string())?;
         downloaded += chunk.len() as u64;
+        if downloaded > 300 * 1024 * 1024 {
+            let _ = std::fs::remove_file(&installer_path);
+            return Err("Update installer exceeded 300 MB safety limit; aborted.".to_string());
+        }
 
         if total_size > 0 {
-            let pct = ((downloaded * 95) / total_size).min(95) as u32;
-            if pct >= last_pct + 4 || pct == 95 {
+            let pct = ((downloaded * 92) / total_size).min(92) as u32;
+            if pct >= last_pct + 4 || pct == 92 {
                 last_pct = pct;
                 let _ = app.emit(
                     "rom://update-progress",
@@ -219,7 +286,29 @@ pub async fn download_and_install(
     drop(file);
 
     if downloaded < 100_000 {
+        let _ = std::fs::remove_file(&installer_path);
         return Err("Downloaded installer looks incomplete; aborting update.".to_string());
+    }
+
+    // Cryptographic SHA-256 verification against release SHA256SUMS.txt when present
+    if let Some(ref asset_name) = expected_asset_name {
+        let _ = app.emit(
+            "rom://update-progress",
+            UpdateProgressEvent {
+                percent: 95,
+                status: "Verifying installer SHA-256 integrity...".to_string(),
+            },
+        );
+        if let Some(expected_hash) = fetch_expected_sha256(&client, &token, asset_name).await {
+            let actual_hash = security::sha256_file_hex(&installer_path)?;
+            if actual_hash != expected_hash {
+                let _ = std::fs::remove_file(&installer_path);
+                return Err(
+                    "Update integrity check failed (SHA-256 mismatch) — installer deleted and aborted."
+                        .to_string(),
+                );
+            }
+        }
     }
 
     let _ = app.emit(
@@ -244,7 +333,8 @@ pub async fn download_and_install(
 Start-Sleep -Milliseconds 1200
 $p = Start-Process -FilePath $env:ROM_UPDATE_EXE -ArgumentList '/S' -Wait -PassThru
 Start-Sleep -Milliseconds 600
-if (Test-Path $env:ROM_RELAUNCH_EXE) {
+Remove-Item -LiteralPath $env:ROM_UPDATE_EXE -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $env:ROM_RELAUNCH_EXE) {
     Start-Process -FilePath $env:ROM_RELAUNCH_EXE
 }
 "#;

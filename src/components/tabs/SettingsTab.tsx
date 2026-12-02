@@ -243,13 +243,26 @@ export const SettingsTab: React.FC<Props> = ({
           </div>
         )}
         <div className="flex items-center gap-1.5 pt-1">
-          <input
-            type="password"
-            value={settings.githubUpdateToken}
-            onChange={(e) => patch({ githubUpdateToken: e.target.value })}
-            placeholder="Optional GitHub PAT (only needed while d1same/rom is private)"
-            className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] select-text"
-          />
+          {settings.githubUpdateToken === "__ROM_DPAPI_SAVED__" ? (
+            <div className="flex-1 flex items-center justify-between rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] text-emerald-300">
+              <span>GitHub token encrypted with Windows DPAPI</span>
+              <button
+                type="button"
+                onClick={() => patch({ githubUpdateToken: "" })}
+                className="text-[10px] text-rose-300 hover:underline cursor-pointer"
+              >
+                Remove
+              </button>
+            </div>
+          ) : (
+            <input
+              type="password"
+              value={settings.githubUpdateToken}
+              onChange={(e) => patch({ githubUpdateToken: e.target.value })}
+              placeholder="Optional GitHub PAT (stored encrypted via Windows DPAPI)"
+              className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] select-text"
+            />
+          )}
         </div>
         {updErr && <div className="text-[11px] text-rose-300">{updErr}</div>}
       </section>

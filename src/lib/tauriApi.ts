@@ -446,11 +446,21 @@ export async function lockWorkstation(): Promise<string> {
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Refused malformed URL.");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Refused unsafe URL scheme: ${parsed.protocol}`);
+  }
+  const safeHref = parsed.toString();
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-shell");
-    await open(url);
+    await open(safeHref);
   } else {
-    window.open(url, "_blank", "noopener,noreferrer");
+    window.open(safeHref, "_blank", "noopener,noreferrer");
   }
 }
 

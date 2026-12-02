@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::security;
 use crate::state::AppState;
 
 static MODEL_PULL_IN_PROGRESS: OnceLock<AtomicBool> = OnceLock::new();
@@ -184,12 +185,25 @@ fn model_matches(installed: &[String], target: &str) -> bool {
 
 pub async fn check_status(base_url: &str, active_model: &str) -> OllamaStatus {
     let installed_locally = find_ollama_binary().is_some();
+    let safe_base = match security::validate_loopback_url(base_url) {
+        Ok(u) => u,
+        Err(msg) => {
+            return OllamaStatus {
+                reachable: false,
+                installed_locally,
+                installed_models: vec![],
+                active_model: active_model.to_string(),
+                active_model_installed: false,
+                error: Some(msg),
+            };
+        }
+    };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .unwrap_or_default();
 
-    let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+    let url = format!("{}/api/tags", safe_base);
     match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<TagsResponse>().await {
             Ok(tags) => {
@@ -281,12 +295,13 @@ pub async fn pull_model_stream(
 }
 
 async fn pull_model_inner(app: &AppHandle, base_url: &str, model: &str) -> Result<(), String> {
+    let safe_base = security::validate_loopback_url(base_url)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3600))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
+    let url = format!("{}/api/pull", safe_base);
     let resp = client
         .post(&url)
         .json(&serde_json::json!({ "name": model, "stream": true }))
@@ -400,7 +415,7 @@ pub async fn auto_install_ollama_and_model(
             }
 
             let total = resp.content_length().unwrap_or(0);
-            let setup_path = std::env::temp_dir().join("Rom-OllamaSetup.exe");
+            let setup_path = security::private_updates_dir().join("Rom-OllamaSetup.exe");
             let mut file = File::create(&setup_path).map_err(|e| e.to_string())?;
             let mut downloaded: u64 = 0;
             let mut last_pct: u32 = 5;
@@ -460,6 +475,7 @@ pub async fn auto_install_ollama_and_model(
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("Failed to run OllamaSetup.exe: {}", e))?;
 
+                let _ = std::fs::remove_file(&setup_path);
                 if !status.success() {
                     return Err("Ollama silent install did not finish cleanly.".to_string());
                 }
@@ -591,7 +607,8 @@ pub async fn stream_chat(
         },
     };
 
-    let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
+    let safe_base = security::validate_loopback_url(base_url)?;
+    let url = format!("{}/api/chat", safe_base);
     let resp = client
         .post(&url)
         .json(&req_body)
@@ -663,8 +680,9 @@ pub async fn stream_chat(
 
 /// Immediately unloads model weights from RAM (`keep_alive: 0`) so Rom returns to <100 MB idle.
 pub async fn unload_model(base_url: &str, model: &str) -> Result<(), String> {
+    let safe_base = security::validate_loopback_url(base_url)?;
     let client = reqwest::Client::new();
-    let url = format!("{}/api/generate", base_url.trim_end_matches('/'));
+    let url = format!("{}/api/generate", safe_base);
     let payload = serde_json::json!({
         "model": model,
         "keep_alive": 0
