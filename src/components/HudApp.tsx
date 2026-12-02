@@ -69,6 +69,7 @@ export const HudApp: React.FC = () => {
 
   const [clipboardPreview, setClipboardPreview] = useState<string | null>(null);
   const [incomingText, setIncomingText] = useState<string | undefined>();
+  const [incomingMode, setIncomingMode] = useState<ChatMode>("shrink");
   const [incomingImage, setIncomingImage] = useState<string | undefined>();
   const [blackFrameWarn, setBlackFrameWarn] = useState(false);
   const [secretAlertKind, setSecretAlertKind] = useState<string | null>(null);
@@ -165,10 +166,13 @@ export const HudApp: React.FC = () => {
       }
     }).then((u) => unlisteners.push(u));
 
-    void onRomEvent<{ text: string }>("rom://double-copy", ({ text }) => {
+    void onRomEvent<{ text: string; mode?: string }>("rom://double-copy", ({ text, mode }) => {
+      const m: ChatMode =
+        mode === "reply" ? "reply" : mode === "fix" ? "fix" : "shrink";
+      setIncomingMode(m);
       setIncomingText(text);
       setBlackFrameWarn(false);
-      setChatMode("shrink");
+      setChatMode(m);
       setActiveTab("chat");
     }).then((u) => unlisteners.push(u));
 
@@ -449,6 +453,7 @@ export const HudApp: React.FC = () => {
                 activeContext={activeContext}
                 clipboardPreview={clipboardPreview}
                 incomingText={incomingText}
+                incomingMode={incomingMode}
                 incomingImage={incomingImage}
                 blackFrameWarning={blackFrameWarn}
                 initialMode={chatMode}

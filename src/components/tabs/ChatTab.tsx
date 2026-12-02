@@ -92,6 +92,7 @@ interface Props {
   activeContext: ActiveWindowContext | null;
   clipboardPreview: string | null;
   incomingText?: string;
+  incomingMode?: ChatMode;
   incomingImage?: string;
   incomingImageLabel?: string;
   blackFrameWarning?: boolean;
@@ -106,6 +107,7 @@ export const ChatTab: React.FC<Props> = ({
   activeContext,
   clipboardPreview,
   incomingText,
+  incomingMode = "shrink",
   incomingImage,
   incomingImageLabel,
   blackFrameWarning,
@@ -457,13 +459,13 @@ export const ChatTab: React.FC<Props> = ({
     ]
   );
 
-  // Auto-handle incoming Double-Copy or Region Snip
+  // Auto-handle incoming Thought-Cloud action or Region Snip
   useEffect(() => {
     if (incomingText) {
       onClearIncoming();
-      void sendMessage(incomingText, { forceMode: "shrink" });
+      void sendMessage(incomingText, { forceMode: incomingMode });
     }
-  }, [incomingText, onClearIncoming, sendMessage]);
+  }, [incomingText, incomingMode, onClearIncoming, sendMessage]);
 
   useEffect(() => {
     if (incomingImage) {

@@ -32,6 +32,7 @@ pub struct CaptureResult {
 #[serde(rename_all = "camelCase")]
 pub struct DoubleCopyEvent {
     pub text: String,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -362,6 +363,11 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
         .map(|s| s.stealth_on_screen_share)
         .unwrap_or(true);
     apply_stealth_affinity(&hud, stealth);
+
+    // Hide any floating thought cloud when opening the full HUD
+    if let Some(cloud) = app.get_webview_window("cloud") {
+        let _ = cloud.hide();
+    }
 
     HUD_LAST_SHOWN_MS.store(now_epoch_ms(), Ordering::Relaxed);
     let _ = hud.show();
@@ -929,9 +935,96 @@ pub fn capture_last_work_window(app: &AppHandle) -> Result<ActiveWindowCapture, 
     }
 }
 
-/// Ultra-lightweight clipboard & Double-Copy watcher using Win32 GetClipboardSequenceNumber().
-/// Emits `rom://clipboard-preview` on any copy so Rom knows what you just copied, and opens
-/// instant Assist on Double-Copy (Ctrl+C twice within 650ms).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThoughtCloudPayload {
+    pub kind: String,     // "clipboard" | "hint" | "update"
+    pub title: String,
+    pub preview: String,
+    pub full_text: String,
+}
+
+/// Shows the small translucent Thought-Cloud bubble right above Rom WITHOUT stealing keyboard focus.
+/// If the user ignores it, it fades away quietly — never popping open the big HUD window!
+pub fn show_thought_cloud_anchored(app: &AppHandle, payload: ThoughtCloudPayload) -> Result<(), String> {
+    // Never interrupt if the full HUD is already visible
+    if let Some(hud) = app.get_webview_window("hud") {
+        if hud.is_visible().unwrap_or(false) {
+            return Ok(());
+        }
+    }
+
+    let mascot = app
+        .get_webview_window("mascot")
+        .ok_or_else(|| "Mascot window missing".to_string())?;
+    let cloud = app
+        .get_webview_window("cloud")
+        .ok_or_else(|| "Cloud window missing".to_string())?;
+
+    if !mascot.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+
+    let m_pos = mascot.outer_position().map_err(|e| e.to_string())?;
+    let m_size = mascot.outer_size().map_err(|e| e.to_string())?;
+    let c_size = cloud.outer_size().map_err(|e| e.to_string())?;
+
+    if let Ok(Some(mon)) = mascot.current_monitor() {
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+
+        // Center horizontally over Rom, clamped neatly inside monitor bounds
+        let raw_x = m_pos.x + (m_size.width as i32) / 2 - (c_size.width as i32) / 2;
+        let min_x = mon_pos.x + 10;
+        let max_x = mon_pos.x + (mon_size.width as i32) - (c_size.width as i32) - 10;
+        let target_x = raw_x.clamp(min_x, max_x.max(min_x));
+
+        // Prefer floating right ABOVE Rom; if near top edge, float just below
+        let above_y = m_pos.y - (c_size.height as i32) + 4;
+        let below_y = m_pos.y + (m_size.height as i32) - 4;
+        let target_y = if above_y >= mon_pos.y + 8 {
+            above_y
+        } else {
+            below_y.min(mon_pos.y + (mon_size.height as i32) - (c_size.height as i32) - 48)
+        };
+
+        let _ = cloud.set_position(PhysicalPosition::new(target_x, target_y));
+    }
+
+    let stealth = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.stealth_on_screen_share)
+        .unwrap_or(true);
+    apply_stealth_affinity(&cloud, stealth);
+    apply_mascot_window_styles(&cloud);
+
+    let _ = app.emit("rom://thought-cloud", payload);
+    let _ = cloud.show();
+    // Intentionally DO NOT call set_focus() so the user's cursor stays in their active app!
+    Ok(())
+}
+
+/// Ultra-lightweight clipboard & quiet Thought-Cloud watcher using Win32 GetClipboardSequenceNumber().
+/// NEVER pops open the big HUD automatically — instead floats a tiny translucent Thought-Cloud
+/// only on intentional double-copy or error/long-text copies (auto-fades in 7s if ignored).
+fn looks_like_error_or_long_text(s: &str) -> bool {
+    if s.len() >= 220 {
+        return true;
+    }
+    let low = s.to_lowercase();
+    low.contains("0x")
+        || low.contains("event id")
+        || low.contains("aadsts")
+        || low.contains("exception")
+        || low.contains("bsod")
+        || low.contains("stop code")
+        || low.contains("error code")
+        || low.contains("access denied")
+        || low.contains("hresult")
+}
+
 pub fn spawn_double_copy_watcher(app: AppHandle) {
     thread::spawn(move || {
         #[cfg(target_os = "windows")]
@@ -942,10 +1035,11 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
         let mut last_seq: u32 = 0;
 
         let mut last_copy_time: Option<Instant> = None;
+        let mut last_cloud_time: Option<Instant> = None;
         let mut last_text = String::new();
 
         loop {
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(140));
 
             let enabled = app
                 .state::<AppState>()
@@ -953,9 +1047,6 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                 .lock()
                 .map(|s| s.double_copy_enabled)
                 .unwrap_or(true);
-            if !enabled {
-                continue;
-            }
 
             #[cfg(target_os = "windows")]
             let seq = unsafe {
@@ -972,7 +1063,7 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                     if let Ok(text) = cb.get_text() {
                         let trimmed = text.trim().to_string();
                         if !trimmed.is_empty() {
-                            // Always share latest clipboard snippet with the HUD (local only!)
+                            // Always share latest clipboard snippet quietly with HUD (only visible when HUD is open)
                             let _ = app.emit(
                                 "rom://clipboard-preview",
                                 ClipboardPreviewEvent {
@@ -980,24 +1071,48 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                                 },
                             );
 
-                            let is_double = last_copy_time
-                                .map(|t| now.duration_since(t) <= Duration::from_millis(650))
-                                .unwrap_or(false)
-                                && trimmed == last_text;
+                            // Ignore Windows' dual-format duplicate sequence bumps (<100ms apart)
+                            let elapsed_ms = last_copy_time
+                                .map(|t| now.duration_since(t).as_millis())
+                                .unwrap_or(9999);
+                            let is_intentional_double =
+                                elapsed_ms >= 100 && elapsed_ms <= 650 && trimmed == last_text;
 
-                            if is_double {
-                                last_copy_time = None;
-                                if let Some(mascot) = app.get_webview_window("mascot") {
-                                    let _ = mascot.show();
-                                }
-                                let _ = show_hud_anchored(&app, Some("chat"));
-                                let _ = app.emit(
-                                    "rom://double-copy",
-                                    DoubleCopyEvent {
-                                        text: trimmed.clone(),
+                            let cooldown_ok = last_cloud_time
+                                .map(|t| now.duration_since(t) >= Duration::from_secs(4))
+                                .unwrap_or(true);
+
+                            if enabled
+                                && cooldown_ok
+                                && (is_intentional_double
+                                    || (trimmed != last_text && looks_like_error_or_long_text(&trimmed)))
+                            {
+                                last_cloud_time = Some(now);
+                                let is_err = looks_like_error_or_long_text(&trimmed) && trimmed.len() < 220;
+                                let preview: String = trimmed
+                                    .replace(['\r', '\n'], " ")
+                                    .chars()
+                                    .take(58)
+                                    .collect();
+                                let title = if is_err {
+                                    "Spotted an error — want a quick decode?"
+                                } else if is_intentional_double {
+                                    "Need help with what you copied?"
+                                } else {
+                                    "Long text copied — want a 3-bullet TL;DR?"
+                                };
+                                let _ = show_thought_cloud_anchored(
+                                    &app,
+                                    ThoughtCloudPayload {
+                                        kind: "clipboard".to_string(),
+                                        title: title.to_string(),
+                                        preview,
+                                        full_text: trimmed.clone(),
                                     },
                                 );
-                            } else {
+                            }
+
+                            if elapsed_ms >= 100 || trimmed != last_text {
                                 last_copy_time = Some(now);
                                 last_text = trimmed;
                             }

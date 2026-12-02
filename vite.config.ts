@@ -31,6 +31,7 @@ export default defineConfig({
         main: resolve(__dirname, "index.html"),
         hud: resolve(__dirname, "hud.html"),
         menu: resolve(__dirname, "menu.html"),
+        cloud: resolve(__dirname, "cloud.html"),
         snip: resolve(__dirname, "snip.html"),
       },
     },

@@ -325,14 +325,19 @@ pub async fn download_and_install(
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         const DETACHED_PROCESS: u32 = 0x00000008;
 
+        // Release any running built-in llama-server child process before exiting
+        crate::engine::stop_llama_server();
+
         let current_exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| r"$env:LOCALAPPDATA\Rom\Rom.exe".to_string());
+        let current_pid = std::process::id().to_string();
 
         let ps_script = r#"
-Start-Sleep -Milliseconds 1200
+Wait-Process -Id ([int]$env:ROM_PID) -Timeout 12 -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
 $p = Start-Process -FilePath $env:ROM_UPDATE_EXE -ArgumentList '/S' -Wait -PassThru
-Start-Sleep -Milliseconds 600
+Start-Sleep -Milliseconds 700
 Remove-Item -LiteralPath $env:ROM_UPDATE_EXE -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $env:ROM_RELAUNCH_EXE) {
     Start-Process -FilePath $env:ROM_RELAUNCH_EXE
@@ -341,6 +346,7 @@ if (Test-Path -LiteralPath $env:ROM_RELAUNCH_EXE) {
 
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_PID", current_pid)
             .env("ROM_UPDATE_EXE", installer_path.to_string_lossy().to_string())
             .env("ROM_RELAUNCH_EXE", current_exe)
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)

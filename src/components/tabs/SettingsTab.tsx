@@ -37,6 +37,7 @@ import {
   installUpdate,
   inspectTargetWindow,
   onRomEvent,
+  openExternalUrl,
   pullLocalModel,
   setMascotState,
   startRegionSnip,
@@ -94,6 +95,7 @@ export const SettingsTab: React.FC<Props> = ({
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [updErr, setUpdErr] = useState<string | null>(null);
   const [updProgress, setUpdProgress] = useState<UpdateProgressEvent | null>(null);
+  const [tokenDraft, setTokenDraft] = useState("");
 
   // Window Inspector (Cordon / Teams diagnostic)
   const [inspecting, setInspecting] = useState(false);
@@ -235,10 +237,21 @@ export const SettingsTab: React.FC<Props> = ({
                 )}
               </>
             ) : (
-              <div className="text-[11px] text-[var(--rom-text-sec)]">
-                {updateInfo.needsTokenHint
-                  ? updateInfo.releaseNotes
-                  : `You're up to date (v${updateInfo.currentVersion}). Auto-checks every hour on GitHub!`}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-[var(--rom-text-sec)]">
+                  {updateInfo.needsTokenHint
+                    ? updateInfo.releaseNotes
+                    : `You're up to date (v${updateInfo.currentVersion}). Auto-checks every hour on GitHub!`}
+                </div>
+                {updateInfo.needsTokenHint && (
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl("https://github.com/d1same/rom/releases/latest")}
+                    className="rom-btn px-2 py-1 text-[10px] font-semibold cursor-pointer"
+                  >
+                    Open GitHub Releases in Browser
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -249,20 +262,39 @@ export const SettingsTab: React.FC<Props> = ({
               <span>GitHub token encrypted with Windows DPAPI</span>
               <button
                 type="button"
-                onClick={() => patch({ githubUpdateToken: "" })}
+                onClick={() => {
+                  setTokenDraft("");
+                  patch({ githubUpdateToken: "" });
+                }}
                 className="text-[10px] text-rose-300 hover:underline cursor-pointer"
               >
                 Remove
               </button>
             </div>
           ) : (
-            <input
-              type="password"
-              value={settings.githubUpdateToken}
-              onChange={(e) => patch({ githubUpdateToken: e.target.value })}
-              placeholder="Optional GitHub PAT (stored encrypted via Windows DPAPI)"
-              className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] select-text"
-            />
+            <>
+              <input
+                type="password"
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+                placeholder="Paste GitHub PAT (Contents: Read) for private repo updates"
+                className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] select-text"
+              />
+              <button
+                type="button"
+                disabled={!tokenDraft.trim()}
+                onClick={async () => {
+                  const trimmed = tokenDraft.trim();
+                  if (!trimmed) return;
+                  await onUpdateSettings({ ...settings, githubUpdateToken: trimmed });
+                  setTokenDraft("");
+                  await runUpdateCheck();
+                }}
+                className="rom-btn-primary px-2.5 py-1 text-[10px] disabled:opacity-45 cursor-pointer shrink-0"
+              >
+                Save & Check
+              </button>
+            </>
           )}
         </div>
         {updErr && <div className="text-[11px] text-rose-300">{updErr}</div>}
@@ -507,6 +539,21 @@ export const SettingsTab: React.FC<Props> = ({
             type="checkbox"
             checked={settings.stealthOnScreenShare}
             onChange={(e) => patch({ stealthOnScreenShare: e.target.checked })}
+            className="accent-emerald-400 w-4 h-4 cursor-pointer"
+          />
+        </div>
+
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="font-semibold text-[var(--rom-text)]">Quiet Thought-Cloud Hints</div>
+            <div className="text-[10px] text-[var(--rom-text-muted)]">
+              Show a tiny translucent bubble above Rom on error/long copies (fades in 7s, never opens big window)
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.doubleCopyEnabled}
+            onChange={(e) => patch({ doubleCopyEnabled: e.target.checked })}
             className="accent-emerald-400 w-4 h-4 cursor-pointer"
           />
         </div>

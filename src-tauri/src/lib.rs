@@ -96,6 +96,9 @@ fn update_settings(
     if let Some(menu) = app.get_webview_window("quickmenu") {
         win32::apply_stealth_affinity(&menu, updated.stealth_on_screen_share);
     }
+    if let Some(cloud) = app.get_webview_window("cloud") {
+        win32::apply_stealth_affinity(&cloud, updated.stealth_on_screen_share);
+    }
 
     tray::update_tray_visuals(&app);
     let safe_for_ui = updated.redacted_for_frontend();
@@ -222,11 +225,44 @@ fn hide_quick_menu(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn hide_all_to_tray(app: AppHandle) -> Result<(), String> {
-    for label in ["quickmenu", "hud", "mascot"] {
+    for label in ["cloud", "quickmenu", "hud", "mascot"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_thought_cloud(app: AppHandle) -> Result<(), String> {
+    if let Some(cloud) = app.get_webview_window("cloud") {
+        let _ = cloud.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn accept_thought_cloud(
+    app: AppHandle,
+    mode: String,
+    text: String,
+) -> Result<(), String> {
+    if let Some(cloud) = app.get_webview_window("cloud") {
+        let _ = cloud.hide();
+    }
+    let tab = match mode.as_str() {
+        "reply" => "reply",
+        "fix" => "fix",
+        _ => "shrink",
+    };
+    win32::show_hud_anchored(&app, Some(tab))?;
+    let _ = app.emit(
+        "rom://double-copy",
+        win32::DoubleCopyEvent {
+            text,
+            mode: Some(tab.to_string()),
+        },
+    );
     Ok(())
 }
 
@@ -876,6 +912,10 @@ pub fn run() {
                     }
                 });
             }
+            if let Some(cloud) = handle.get_webview_window("cloud") {
+                win32::apply_mascot_window_styles(&cloud);
+                win32::apply_stealth_affinity(&cloud, stealth);
+            }
             if let Some(menu) = handle.get_webview_window("quickmenu") {
                 win32::apply_stealth_affinity(&menu, stealth);
                 let m_clone = menu.clone();
@@ -914,6 +954,8 @@ pub fn run() {
             toggle_quick_menu,
             hide_quick_menu,
             hide_all_to_tray,
+            hide_thought_cloud,
+            accept_thought_cloud,
             save_mascot_position,
             focus_window_beacon,
             get_active_context,

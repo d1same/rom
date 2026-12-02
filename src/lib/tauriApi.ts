@@ -110,6 +110,19 @@ export async function hideAllToTray(): Promise<void> {
   await invoke("hide_all_to_tray");
 }
 
+export async function hideThoughtCloud(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("hide_thought_cloud");
+}
+
+export async function acceptThoughtCloud(
+  mode: "shrink" | "reply" | "fix",
+  text: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("accept_thought_cloud", { mode, text });
+}
+
 export async function saveMascotPosition(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("save_mascot_position");

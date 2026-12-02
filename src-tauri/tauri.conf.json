@@ -58,6 +58,21 @@
         "visible": false
       },
       {
+        "label": "cloud",
+        "title": "Rom — Thought Cloud",
+        "url": "cloud.html",
+        "width": 316,
+        "height": 112,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "focus": false,
+        "visible": false
+      },
+      {
         "label": "snip",
         "title": "Rom — Region Snip",
         "url": "snip.html",
