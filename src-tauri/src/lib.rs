@@ -812,8 +812,21 @@ fn read_clipboard_now() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn capture_active_work_window(app: AppHandle) -> Result<win32::ActiveWindowCapture, String> {
-    win32::capture_last_work_window(&app)
+fn capture_active_work_window(
+    app: AppHandle,
+    monitor_index: Option<usize>,
+) -> Result<win32::ActiveWindowCapture, String> {
+    win32::capture_last_work_window(&app, monitor_index)
+}
+
+#[tauri::command]
+fn list_monitors(app: AppHandle) -> Vec<win32::MonitorInfo> {
+    win32::list_monitors_with_context(&app)
+}
+
+#[tauri::command]
+fn move_rom_to_monitor(app: AppHandle, monitor_index: usize) -> Result<win32::MonitorInfo, String> {
+    win32::move_rom_to_monitor(&app, monitor_index)
 }
 
 // =========================================================================
@@ -1088,6 +1101,8 @@ pub fn run() {
             clear_clipboard_now,
             read_clipboard_now,
             capture_active_work_window,
+            list_monitors,
+            move_rom_to_monitor,
             check_for_updates,
             install_update,
             get_app_version,

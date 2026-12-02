@@ -58,6 +58,21 @@ pub struct ActiveWindowCapture {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: usize, // 1-based physical left-to-right index (Monitor 1, Monitor 2...)
+    pub name: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+    pub has_rom: bool,
+    pub top_window: Option<String>,
+}
+
 /// Inspects workstation RAM & CPU and computes the optimal Gemma 4 tier + 16GB RAM guardrail.
 pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
     let mut sys = System::new_all();
@@ -227,14 +242,42 @@ pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
     let x_ratio = ((pos.x - m_pos.x) as f64 / (m_size.width.max(1) as f64)).clamp(0.0, 0.96);
     let y_ratio = ((pos.y - m_pos.y) as f64 / (m_size.height.max(1) as f64)).clamp(0.0, 0.94);
 
-    let state = app.state::<AppState>();
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.monitor_anchor = Some(MonitorAnchor {
-        monitor_name: m_name,
-        x_ratio,
-        y_ratio,
-    });
-    save_settings_to_disk(&settings)?;
+    let prev_monitor = {
+        let state = app.state::<AppState>();
+        let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+        let prev = settings
+            .monitor_anchor
+            .as_ref()
+            .map(|a| a.monitor_name.clone());
+        settings.monitor_anchor = Some(MonitorAnchor {
+            monitor_name: m_name.clone(),
+            x_ratio,
+            y_ratio,
+        });
+        save_settings_to_disk(&settings)?;
+        prev
+    };
+
+    // Emit live multi-monitor awareness update whenever Rom is dragged across monitors!
+    let monitors = list_monitors_with_context(app);
+    let _ = app.emit("rom://monitors-updated", monitors.clone());
+    if prev_monitor.as_deref() != Some(m_name.as_str()) {
+        if let Some(curr) = monitors.into_iter().find(|m| m.has_rom) {
+            let preview = curr
+                .top_window
+                .clone()
+                .unwrap_or_else(|| format!("{}×{} display", curr.width, curr.height));
+            let _ = show_thought_cloud_anchored(
+                app,
+                ThoughtCloudPayload {
+                    kind: "monitor".to_string(),
+                    title: format!("Now watching {}", curr.label),
+                    preview,
+                    full_text: String::new(),
+                },
+            );
+        }
+    }
     Ok(())
 }
 
@@ -546,16 +589,26 @@ pub fn capture_screen_region(
 
             let img = image::RgbaImage::from_raw(w as u32, h as u32, bgra)
                 .ok_or_else(|| "Failed to construct RGBA image".to_string())?;
+            let final_img = if img.width() > 1600 {
+                let scale = 1600.0 / (img.width() as f64);
+                let new_h = ((img.height() as f64) * scale).round().max(16.0) as u32;
+                image::imageops::resize(&img, 1600, new_h, image::imageops::FilterType::Triangle)
+            } else {
+                img
+            };
+            let out_w = final_img.width();
+            let out_h = final_img.height();
             let mut png_bytes = Vec::new();
-            img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            final_img
+                .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
                 .map_err(|e| e.to_string())?;
 
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
             Ok(CaptureResult {
                 image_base64: b64,
                 black_frame_detected,
-                width: w as u32,
-                height: h as u32,
+                width: out_w,
+                height: out_h,
             })
         }
     }
@@ -840,17 +893,8 @@ pub fn spawn_global_cursor_gaze(app: AppHandle) {
     });
 }
 
-/// Captures the most recent non-Rom application window you were working on across any monitor,
-/// so clicking "See My Screen" lets Rom immediately see & help with what you're looking at!
-pub fn capture_last_work_window(app: &AppHandle) -> Result<ActiveWindowCapture, String> {
-    let title_hint = app
-        .state::<AppState>()
-        .active_context
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.window_title.clone()))
-        .unwrap_or_default();
-
+/// Finds the topmost visible non-Rom application window sitting inside a given monitor rectangle.
+fn find_top_window_on_rect(mx: i32, my: i32, mw: i32, mh: i32) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
@@ -859,13 +903,15 @@ pub fn capture_last_work_window(app: &AppHandle) -> Result<ActiveWindowCapture, 
             IsWindowVisible,
         };
 
-        struct Target {
-            needle: String,
-            rect: Option<RECT>,
-            matched_title: String,
+        struct Probe {
+            mx: i32,
+            my: i32,
+            mr: i32,
+            mb: i32,
+            found: Option<String>,
         }
 
-        unsafe extern "system" fn find_rect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return BOOL(1);
             }
@@ -875,64 +921,179 @@ pub fn capture_last_work_window(app: &AppHandle) -> Result<ActiveWindowCapture, 
             }
             let mut buf = vec![0u16; (len + 1) as usize];
             let copied = GetWindowTextW(hwnd, &mut buf);
-            let title = String::from_utf16_lossy(&buf[..copied as usize]);
-            let t_low = title.to_lowercase();
-            if t_low.starts_with("rom") {
+            let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string();
+            let low = title.to_lowercase();
+            if title.is_empty()
+                || low.starts_with("rom")
+                || low == "program manager"
+                || low == "windows input experience"
+            {
                 return BOOL(1);
             }
-            let ctx = &mut *(lparam.0 as *mut Target);
-            if !ctx.needle.is_empty() && t_low.contains(&ctx.needle) {
-                let mut r = RECT::default();
-                if GetWindowRect(hwnd, &mut r).is_ok()
-                    && (r.right - r.left) > 120
-                    && (r.bottom - r.top) > 120
-                {
-                    ctx.rect = Some(r);
-                    ctx.matched_title = title;
-                    return BOOL(0);
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w > 180 && h > 120 {
+                    let cx = (r.left + r.right) / 2;
+                    let cy = (r.top + r.bottom) / 2;
+                    let p = &mut *(lparam.0 as *mut Probe);
+                    if cx >= p.mx && cx < p.mr && cy >= p.my && cy < p.mb {
+                        p.found = Some(title);
+                        return BOOL(0);
+                    }
                 }
             }
             BOOL(1)
         }
 
-        let mut target = Target {
-            needle: title_hint.to_lowercase(),
-            rect: None,
-            matched_title: title_hint.clone(),
+        let mut probe = Probe {
+            mx,
+            my,
+            mr: mx + mw,
+            mb: my + mh,
+            found: None,
         };
-
         unsafe {
-            let _ = EnumWindows(Some(find_rect), LPARAM(&mut target as *mut _ as isize));
+            let _ = EnumWindows(Some(cb), LPARAM(&mut probe as *mut _ as isize));
         }
+        probe.found
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (mx, my, mw, mh);
+        None
+    }
+}
 
-        let (x, y, w, h, label) = if let Some(r) = target.rect {
-            (
-                r.left,
-                r.top,
-                (r.right - r.left).clamp(160, 2560),
-                (r.bottom - r.top).clamp(160, 1440),
-                target.matched_title,
-            )
-        } else {
-            // Fallback: capture the monitor where the mouse cursor currently sits
-            let (vx, vy, vw, vh) = get_virtual_screen_bounds();
-            (vx, vy, vw.min(1920), vh.min(1080), "Active Screen".to_string())
+/// Lists all connected monitors left-to-right, marking which monitor Rom sits on and the top visible window on each!
+pub fn list_monitors_with_context(app: &AppHandle) -> Vec<MonitorInfo> {
+    let Some(mascot) = app.get_webview_window("mascot") else {
+        return vec![];
+    };
+    let mut raw_mons = mascot.available_monitors().unwrap_or_default();
+    raw_mons.sort_by_key(|m| (m.position().x, m.position().y));
+
+    let primary_name = mascot
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned());
+    let rom_mon_pos = mascot
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.position().x, m.position().y));
+
+    raw_mons
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let pos = m.position();
+            let size = m.size();
+            let name = m
+                .name()
+                .cloned()
+                .unwrap_or_else(|| format!("Display {}", i + 1));
+            let is_primary = primary_name.as_deref() == Some(name.as_str())
+                || (pos.x == 0 && pos.y == 0);
+            let has_rom = rom_mon_pos == Some((pos.x, pos.y));
+            let top_window = find_top_window_on_rect(
+                pos.x,
+                pos.y,
+                size.width as i32,
+                size.height as i32,
+            );
+            let label = if is_primary {
+                format!("Monitor {} (Main)", i + 1)
+            } else {
+                format!("Monitor {}", i + 1)
+            };
+            MonitorInfo {
+                index: i + 1,
+                name,
+                label,
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                is_primary,
+                has_rom,
+                top_window,
+            }
+        })
+        .collect()
+}
+
+/// Moves Rom smoothly onto the specified 1-based monitor (bottom-right comfortable corner).
+pub fn move_rom_to_monitor(app: &AppHandle, monitor_index: usize) -> Result<MonitorInfo, String> {
+    let mascot = app
+        .get_webview_window("mascot")
+        .ok_or_else(|| "Mascot window missing".to_string())?;
+    let monitors = list_monitors_with_context(app);
+    let target = monitors
+        .into_iter()
+        .find(|m| m.index == monitor_index)
+        .ok_or_else(|| format!("Monitor {} not found.", monitor_index))?;
+
+    let m_size = mascot.outer_size().unwrap_or(PhysicalSize::new(184, 184));
+    let x = target.x + (target.width as i32) - (m_size.width as i32) - 28;
+    let y = target.y + (target.height as i32) - (m_size.height as i32) - 68;
+    let _ = mascot.set_position(PhysicalPosition::new(x.max(target.x + 12), y.max(target.y + 12)));
+    force_dwm_repaint(&mascot);
+    let _ = save_mascot_anchor(app);
+
+    let updated = list_monitors_with_context(app);
+    let info = updated
+        .into_iter()
+        .find(|m| m.index == monitor_index)
+        .unwrap_or(target);
+    Ok(info)
+}
+
+/// Smart Multi-Monitor Screen Capture:
+/// - If `monitor_index` (1-based) is provided, captures that exact monitor.
+/// - Otherwise automatically captures WHICHEVER monitor Rom is currently sitting on — so moving Rom
+///   to any of your 3-5 monitors immediately lets Rom see that exact screen!
+pub fn capture_last_work_window(
+    app: &AppHandle,
+    monitor_index: Option<usize>,
+) -> Result<ActiveWindowCapture, String> {
+    let monitors = list_monitors_with_context(app);
+    let chosen = if let Some(idx) = monitor_index {
+        monitors.iter().find(|m| m.index == idx).cloned()
+    } else {
+        monitors
+            .iter()
+            .find(|m| m.has_rom)
+            .cloned()
+            .or_else(|| monitors.first().cloned())
+    };
+
+    if let Some(mon) = chosen {
+        let cap = capture_screen_region(mon.x, mon.y, mon.width as i32, mon.height as i32)?;
+        let label = match mon.top_window {
+            Some(ref w) => format!("{} — {}", mon.label, w),
+            None => mon.label.clone(),
         };
-
-        let cap = capture_screen_region(x, y, w, h)?;
-        Ok(ActiveWindowCapture {
+        return Ok(ActiveWindowCapture {
             window_title: label,
             image_base64: cap.image_base64,
             black_frame_detected: cap.black_frame_detected,
             width: cap.width,
             height: cap.height,
-        })
+        });
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = title_hint;
-        Err("Active window capture is Windows-only.".to_string())
-    }
+
+    let (vx, vy, vw, vh) = get_virtual_screen_bounds();
+    let cap = capture_screen_region(vx, vy, vw.min(1920), vh.min(1080))?;
+    Ok(ActiveWindowCapture {
+        window_title: "Active Screen".to_string(),
+        image_base64: cap.image_base64,
+        black_frame_detected: cap.black_frame_detected,
+        width: cap.width,
+        height: cap.height,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -35,7 +35,7 @@ export const ThoughtCloudApp: React.FC = () => {
     };
   }, []);
 
-  // Quietly auto-dismiss after 7s unless hovered — never interrupts your flow!
+  // Quietly auto-dismiss after 7s (or 3.5s for monitor-move notice) unless hovered
   useEffect(() => {
     if (!cloud || hovering) {
       if (timerRef.current) {
@@ -44,10 +44,11 @@ export const ThoughtCloudApp: React.FC = () => {
       }
       return;
     }
+    const ms = cloud.kind === "monitor" ? 3500 : 7000;
     timerRef.current = window.setTimeout(() => {
       setCloud(null);
       void hideThoughtCloud();
-    }, 7000);
+    }, ms);
     return () => {
       if (timerRef.current) {
         window.clearTimeout(timerRef.current);
@@ -114,38 +115,40 @@ export const ThoughtCloudApp: React.FC = () => {
           </div>
         )}
 
-        <div className="flex items-center gap-1.5 pt-0.5">
-          <button
-            type="button"
-            onClick={() => {
-              const txt = cloud.fullText;
-              setCloud(null);
-              void acceptThoughtCloud("shrink", txt);
-            }}
-            className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
-          >
-            <Sparkles className="w-2.5 h-2.5" strokeWidth={1.75} />
-            Explain
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const txt = cloud.fullText;
-              setCloud(null);
-              void acceptThoughtCloud("reply", txt);
-            }}
-            className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
-          >
-            <MessageSquare className="w-2.5 h-2.5" strokeWidth={1.75} />
-            Reply
-          </button>
-          <span
-            style={{ color: "var(--rom-text-muted)" }}
-            className="ml-auto text-[9px]"
-          >
-            {hovering ? "paused" : "fades in 7s"}
-          </span>
-        </div>
+        {cloud.kind === "clipboard" && (
+          <div className="flex items-center gap-1.5 pt-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                const txt = cloud.fullText;
+                setCloud(null);
+                void acceptThoughtCloud("shrink", txt);
+              }}
+              className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+            >
+              <Sparkles className="w-2.5 h-2.5" strokeWidth={1.75} />
+              Explain
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const txt = cloud.fullText;
+                setCloud(null);
+                void acceptThoughtCloud("reply", txt);
+              }}
+              className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+            >
+              <MessageSquare className="w-2.5 h-2.5" strokeWidth={1.75} />
+              Reply
+            </button>
+            <span
+              style={{ color: "var(--rom-text-muted)" }}
+              className="ml-auto text-[9px]"
+            >
+              {hovering ? "paused" : "fades in 7s"}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Tiny trailing thought-cloud dots pointing down to Rom */}

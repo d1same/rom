@@ -31,6 +31,7 @@ import type {
   ActiveWindowContext,
   FixVaultEntry,
   MemoryCategory,
+  MonitorInfo,
   RomSettings,
   TroubleshootStep,
   WebSearchResult,
@@ -45,7 +46,9 @@ import {
   focusWindowBeacon,
   incrementFixReused,
   launchAppOrTool,
+  listMonitors,
   lockWorkstation,
+  moveRomToMonitor,
   onRomEvent,
   openExternalUrl,
   readClipboardNow,
@@ -134,6 +137,9 @@ export const ChatTab: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  // null = automatically follow whichever monitor Rom is currently sitting on!
+  const [selectedMonitorIdx, setSelectedMonitorIdx] = useState<number | null>(null);
 
   // Track 1-step troubleshoot history cleanly
   const [tsSymptom, setTsSymptom] = useState<string>("");
@@ -148,11 +154,18 @@ export const ChatTab: React.FC<Props> = ({
   }, [messages, busy]);
 
   useEffect(() => {
+    void listMonitors().then(setMonitors);
     const unlisten = onRomEvent<boolean>("rom://focus-command-bar", () => {
       inputRef.current?.focus();
     });
+    const unMon = onRomEvent<MonitorInfo[]>("rom://monitors-updated", (list) => {
+      setMonitors(list);
+      // When user physically drags Rom to another monitor, automatically watch that new monitor!
+      setSelectedMonitorIdx(null);
+    });
     return () => {
       void unlisten.then((u) => u());
+      void unMon.then((u) => u());
     };
   }, []);
 
@@ -203,12 +216,28 @@ export const ChatTab: React.FC<Props> = ({
       try {
         // === 1. INSTANT ACTION COMMANDS (zero latency, works even before LLM loads!) ===
         if (!opts?.followUp && useMode === "ask") {
-          // Screen-awareness trigger phrases ("look at my screen", "what's on my screen", "see my screen")
+          // Move Rom onto a specific monitor ("move to monitor 2", "go to screen 3")
+          const moveMonMatch = text.match(/^(?:move|go|hop|switch)\s+(?:to\s+)?(?:monitor|screen|display)\s*(\d+)$/i);
+          if (moveMonMatch) {
+            const idx = Number(moveMonMatch[1]);
+            const moved = await moveRomToMonitor(idx);
+            setSelectedMonitorIdx(null);
+            setMonitors(await listMonitors());
+            pushRom({
+              text: `Moved onto ${moved.label}${moved.topWindow ? ` — watching "${moved.topWindow}"` : ""}.`,
+            });
+            return;
+          }
+
+          // Screen-awareness trigger phrases ("look at my screen", "look at monitor 2", "what's on screen 3")
+          const monNumMatch = text.match(/\b(?:monitor|screen|display)\s*(\d+)\b/i);
           if (
             !img &&
-            /\b(look at|see|check|read|what'?s on)\s+(my\s+)?(screen|monitor|window)\b/i.test(text)
+            (/\b(look at|see|check|read|what'?s on)\s+(my\s+|this\s+)?(screen|monitor|window|display)\b/i.test(text) ||
+              /\b(look at|check|see|read)\s+(?:monitor|screen|display)\s*\d+\b/i.test(text))
           ) {
-            const cap = await captureActiveWorkWindow();
+            const targetMon = monNumMatch ? Number(monNumMatch[1]) : selectedMonitorIdx;
+            const cap = await captureActiveWorkWindow(targetMon);
             if (cap.blackFrameDetected) {
               pushRom({
                 text: `I tried to look at "${cap.windowTitle}", but Screen-Capture Protection blocked the pixels (solid black frame). Highlight the text and press Ctrl+C instead — I'll see it immediately!`,
@@ -547,6 +576,7 @@ export const ChatTab: React.FC<Props> = ({
       settings.knownClients,
       settings.memoryEnabled,
       settings.memoryAutoLearn,
+      selectedMonitorIdx,
       tsSymptom,
       tsHistory,
       onSecretDetected,
@@ -569,10 +599,11 @@ export const ChatTab: React.FC<Props> = ({
     }
   }, [incomingImage, incomingImageLabel, onClearIncoming]);
 
-  const handleSeeScreen = async () => {
+  const handleSeeScreen = async (overrideMonitor?: number | null) => {
     setBusy(true);
     try {
-      const cap = await captureActiveWorkWindow();
+      const targetMon = overrideMonitor !== undefined ? overrideMonitor : selectedMonitorIdx;
+      const cap = await captureActiveWorkWindow(targetMon);
       if (cap.blackFrameDetected) {
         setMessages((prev) => [
           ...prev,
@@ -653,38 +684,98 @@ export const ChatTab: React.FC<Props> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0 gap-2.5">
-      {/* === 1. LIVE AWARENESS BAR (Shows Rom sees what you're doing across monitors!) === */}
-      <div className="rom-panel px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Eye className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--rom-accent)" }} strokeWidth={1.75} />
-          <span className="truncate" style={{ color: "var(--rom-text-sec)" }}>
-            {activeContext ? (
-              <>
-                Seeing:{" "}
-                <strong style={{ color: "var(--rom-text)" }}>
-                  {activeContext.detectedClient
-                    ? `${activeContext.detectedClient}${activeContext.detectedTicket ? ` ${activeContext.detectedTicket}` : ""}`
-                    : activeContext.windowTitle}
-                </strong>
-              </>
-            ) : (
-              "Watching your active window across monitors..."
-            )}
-          </span>
+      {/* === 1. LIVE MULTI-MONITOR AWARENESS BAR (Knows Which Monitor Rom Sits On!) === */}
+      <div className="rom-panel px-2.5 py-1.5 space-y-1.5 text-[11px]">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Eye className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--rom-accent)" }} strokeWidth={1.75} />
+            <span className="truncate" style={{ color: "var(--rom-text-sec)" }}>
+              {(() => {
+                const watched =
+                  (selectedMonitorIdx
+                    ? monitors.find((m) => m.index === selectedMonitorIdx)
+                    : monitors.find((m) => m.hasRom)) ?? null;
+                if (watched) {
+                  return (
+                    <>
+                      <strong style={{ color: "var(--rom-accent)" }}>M{watched.index}</strong>
+                      {" · "}
+                      <strong style={{ color: "var(--rom-text)" }}>
+                        {watched.topWindow || activeContext?.windowTitle || watched.label}
+                      </strong>
+                    </>
+                  );
+                }
+                if (activeContext) {
+                  return (
+                    <>
+                      Seeing:{" "}
+                      <strong style={{ color: "var(--rom-text)" }}>
+                        {activeContext.detectedClient
+                          ? `${activeContext.detectedClient}${activeContext.detectedTicket ? ` ${activeContext.detectedTicket}` : ""}`
+                          : activeContext.windowTitle}
+                      </strong>
+                    </>
+                  );
+                }
+                return "Drag Rom to any monitor to watch that screen...";
+              })()}
+            </span>
+          </div>
+          {messages.length > 0 && (
+            <button
+              onClick={() => {
+                setMessages([]);
+                setTsHistory([]);
+                setTsSymptom("");
+              }}
+              title="Clear conversation"
+              style={{ color: "var(--rom-text-muted)" }}
+              className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          )}
         </div>
-        {messages.length > 0 && (
-          <button
-            onClick={() => {
-              setMessages([]);
-              setTsHistory([]);
-              setTsSymptom("");
-            }}
-            title="Clear conversation"
-            style={{ color: "var(--rom-text-muted)" }}
-            className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-          </button>
+
+        {/* Multi-Monitor Switcher Strip (shows automatically when 2+ screens connected!) */}
+        {monitors.length > 1 && (
+          <div className="flex items-center gap-1 flex-wrap pt-0.5 border-t border-[var(--rom-border)]">
+            <span style={{ color: "var(--rom-text-muted)" }} className="text-[9px] uppercase font-semibold mr-0.5">
+              Screens:
+            </span>
+            {monitors.map((m) => {
+              const isWatched = selectedMonitorIdx ? selectedMonitorIdx === m.index : m.hasRom;
+              return (
+                <button
+                  key={m.index}
+                  type="button"
+                  title={`${m.label}${m.topWindow ? ` — ${m.topWindow}` : ""} (Click to watch · Double-click to move Rom there)`}
+                  onClick={() => setSelectedMonitorIdx(m.hasRom ? null : m.index)}
+                  onDoubleClick={async () => {
+                    await moveRomToMonitor(m.index);
+                    setSelectedMonitorIdx(null);
+                    setMonitors(await listMonitors());
+                  }}
+                  style={{
+                    backgroundColor: isWatched ? "var(--rom-accent-soft)" : "var(--rom-bg-input)",
+                    borderColor: isWatched ? "var(--rom-accent)" : "var(--rom-border)",
+                    color: isWatched ? "var(--rom-accent)" : "var(--rom-text-muted)",
+                  }}
+                  className="inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-mono font-semibold cursor-pointer"
+                >
+                  <span>M{m.index}</span>
+                  {m.hasRom && (
+                    <span
+                      title="Rom is currently on this screen"
+                      style={{ backgroundColor: "var(--rom-accent)" }}
+                      className="w-1.5 h-1.5 rounded-full"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
         )}
       </div>
 
@@ -762,7 +853,7 @@ export const ChatTab: React.FC<Props> = ({
                   Look at My Screen
                 </div>
                 <p className="text-[10px]" style={{ color: "var(--rom-text-muted)" }}>
-                  I'll read your active window & suggest the first fix
+                  Reads whichever screen Rom sits on (move Rom to any monitor!)
                 </p>
               </button>
 

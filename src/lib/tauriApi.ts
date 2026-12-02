@@ -16,6 +16,7 @@ import type {
   MemoryEntry,
   MemoryStats,
   ModelProgressEvent,
+  MonitorInfo,
   NetDiagResult,
   OllamaStatus,
   RomSettings,
@@ -503,8 +504,21 @@ export async function readClipboardNow(): Promise<string> {
   return invoke<string>("read_clipboard_now");
 }
 
-export async function captureActiveWorkWindow(): Promise<ActiveWindowCapture> {
-  return invoke<ActiveWindowCapture>("capture_active_work_window");
+export async function captureActiveWorkWindow(
+  monitorIndex?: number | null
+): Promise<ActiveWindowCapture> {
+  return invoke<ActiveWindowCapture>("capture_active_work_window", {
+    monitorIndex: monitorIndex ?? null,
+  });
+}
+
+export async function listMonitors(): Promise<MonitorInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MonitorInfo[]>("list_monitors");
+}
+
+export async function moveRomToMonitor(monitorIndex: number): Promise<MonitorInfo> {
+  return invoke<MonitorInfo>("move_rom_to_monitor", { monitorIndex });
 }
 
 // === IN-APP AUTO-UPDATER ===

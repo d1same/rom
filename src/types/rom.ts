@@ -302,6 +302,19 @@ export interface ActiveWindowCapture {
   height: number;
 }
 
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isPrimary: boolean;
+  hasRom: boolean;
+  topWindow: string | null;
+}
+
 export interface MemoryEntry {
   id: number;
   category: MemoryCategory;
