@@ -1353,14 +1353,14 @@ export const SettingsHubApp: React.FC = () => {
                   </p>
                   <div className="grid grid-cols-2 gap-2 text-[11px]">
                     {[
+                      ['"check my emails" / "unread emails"', "Reads Classic Outlook & offers drafts"],
+                      ['"review my halo tickets"', "Scans your Halo monitor & triages queue"],
                       ['"look at my screen" / "look at monitor 2"', "Captures & explains that screen"],
                       ['"move to monitor 3"', "Moves Rom onto that display"],
-                      ['"draft a reply: ..."', "Writes a human HaloPSA reply"],
+                      ['"draft a reply: ..."', "Writes a human reply & opens Outlook draft"],
                       ['"step by step fix: ..."', "Runs 1-step Safe-Run troubleshooter"],
                       ['"remember that ..."', "Saves permanently to Rom's Memory"],
-                      ['"open teams" / "open event viewer"', "Launches local Windows/MSP tools"],
-                      ['"search ..."', "Searches web & summarizes locally"],
-                      ['"ping 1.1.1.1" / "dns ..." / "my ip"', "Read-only network diagnostics"],
+                      ['"search ..." / "open teams" / "my ip"', "Live web search, apps & diagnostics"],
                     ].map(([cmd, desc]) => (
                       <div
                         key={cmd}

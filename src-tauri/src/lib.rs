@@ -973,6 +973,69 @@ async fn open_notification_app(
 }
 
 #[tauri::command]
+async fn read_classic_outlook_emails(
+    limit: Option<usize>,
+    unread_only: Option<bool>,
+) -> Result<Vec<actions::OutlookEmailSummary>, String> {
+    let lim = limit.unwrap_or(8);
+    let unread = unread_only.unwrap_or(false);
+    tokio::task::spawn_blocking(move || actions::read_classic_outlook_emails(lim, unread))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_classic_outlook_by_id(
+    entry_id: String,
+    store_id: Option<String>,
+    subject_fallback: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        actions::open_classic_outlook_by_id(
+            &entry_id,
+            store_id.as_deref(),
+            subject_fallback.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn create_classic_outlook_draft(
+    entry_id: Option<String>,
+    store_id: Option<String>,
+    to: Option<String>,
+    subject: Option<String>,
+    body: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        actions::create_classic_outlook_draft(
+            entry_id.as_deref(),
+            store_id.as_deref(),
+            to.as_deref(),
+            subject.as_deref(),
+            &body,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn scan_workspace_screen(
+    app: AppHandle,
+    keywords: Vec<String>,
+) -> Result<actions::WorkspaceReviewResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = keywords.iter().map(|s| s.as_str()).collect();
+        actions::scan_workspace_screen(&app, &refs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
     actions::launch_app_or_tool(&query)
 }
@@ -1225,6 +1288,10 @@ pub fn run() {
             web_search,
             fetch_web_snippet,
             open_notification_app,
+            read_classic_outlook_emails,
+            open_classic_outlook_by_id,
+            create_classic_outlook_draft,
+            scan_workspace_screen,
             launch_app_or_tool,
             control_teams_call,
             run_safe_net_diag,

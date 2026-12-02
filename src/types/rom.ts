@@ -314,6 +314,27 @@ export interface NetDiagResult {
   ok: boolean;
 }
 
+export interface OutlookEmailSummary {
+  entryId: string;
+  storeId: string;
+  folderName: string;
+  senderName: string;
+  senderEmail: string;
+  subject: string;
+  receivedTime: string;
+  unread: boolean;
+  preview: string;
+}
+
+export interface WorkspaceReviewResult {
+  targetLabel: string;
+  monitorIndex: number | null;
+  windowTitle: string;
+  ocrText: string;
+  imageBase64: string | null;
+  blackFrameDetected: boolean;
+}
+
 export interface ActiveWindowCapture {
   windowTitle: string;
   imageBase64: string;

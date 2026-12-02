@@ -38,6 +38,31 @@ pub struct NetDiagResult {
     pub ok: bool,
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlookEmailSummary {
+    pub entry_id: String,
+    pub store_id: String,
+    pub folder_name: String,
+    pub sender_name: String,
+    pub sender_email: String,
+    pub subject: String,
+    pub received_time: String,
+    pub unread: bool,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceReviewResult {
+    pub target_label: String,
+    pub monitor_index: Option<usize>,
+    pub window_title: String,
+    pub ocr_text: String,
+    pub image_base64: Option<String>,
+    pub black_frame_detected: bool,
+}
+
 // =========================================================================
 // 1. ZERO-API-KEY PRIVACY-SAFE WEB SEARCH (DuckDuckGo HTML)
 // =========================================================================
@@ -497,6 +522,317 @@ fn open_new_outlook_message(title: Option<&str>, detail: Option<&str>) -> Result
     }
     launch_via_shell_start("ms-outlook:")?;
     Ok("Opened New Outlook".to_string())
+}
+
+/// Reads recent Inbox emails directly from local Classic Outlook (`OUTLOOK.EXE`) via MAPI COM.
+/// Strictly read-only, zero cloud credentials, zero passwords!
+pub fn read_classic_outlook_emails(
+    limit: usize,
+    unread_only: bool,
+) -> Result<Vec<OutlookEmailSummary>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let max_items = limit.clamp(1, 15);
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$max = [int]$env:ROM_MAIL_LIMIT
+$unreadOnly = ($env:ROM_MAIL_UNREAD_ONLY -eq '1')
+
+$ol = $null
+try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
+if (-not $ol) {
+  try { $ol = New-Object -ComObject Outlook.Application } catch {}
+}
+if (-not $ol) {
+  Write-Output 'ERR:Classic Outlook is not running or COM is unavailable.'
+  exit 0
+}
+
+$ns = $ol.GetNamespace('MAPI')
+$collected = New-Object System.Collections.ArrayList
+
+function Scan-Inbox($folder, $storeName) {
+  if (-not $folder) { return }
+  $items = $folder.Items
+  if (-not $items -or $items.Count -eq 0) { return }
+  try { $items.Sort('[ReceivedTime]', $true) } catch {}
+  $scanMax = [Math]::Min(35, $items.Count)
+  for ($i = 1; $i -le $scanMax; $i++) {
+    $it = $items.Item($i)
+    if (-not $it) { continue }
+    # Class 43 = MailItem
+    if ($it.Class -ne 43) { continue }
+    $isUnread = [bool]$it.UnRead
+    if ($unreadOnly -and -not $isUnread) { continue }
+    $subj = ($it.Subject + '').Trim()
+    $sender = ($it.SenderName + '').Trim()
+    $senderEmail = ($it.SenderEmailAddress + '').Trim()
+    $recv = ''
+    try { $recv = $it.ReceivedTime.ToString('yyyy-MM-dd HH:mm') } catch {}
+    $body = ($it.Body + '') -replace '\r?\n+', ' '
+    $body = ($body -replace '\s+', ' ').Trim()
+    if ($body.Length -gt 280) { $body = $body.Substring(0, 280) }
+    $storeId = ''
+    try { $storeId = ($folder.StoreID + '') } catch {}
+    $obj = [PSCustomObject]@{
+      entryId = ($it.EntryID + '')
+      storeId = $storeId
+      folderName = if ($storeName) { $storeName } else { 'Inbox' }
+      senderName = $sender
+      senderEmail = $senderEmail
+      subject = $subj
+      receivedTime = $recv
+      unread = $isUnread
+      preview = $body
+    }
+    [void]$collected.Add($obj)
+    if ($collected.Count -ge ($max * 2)) { break }
+  }
+}
+
+try {
+  foreach ($store in $ns.Stores) {
+    try {
+      $inbox = $store.GetDefaultFolder(6)
+      Scan-Inbox $inbox ($store.DisplayName + '')
+    } catch {}
+  }
+} catch {}
+
+if ($collected.Count -eq 0) {
+  try { Scan-Inbox ($ns.GetDefaultFolder(6)) 'Inbox' } catch {}
+}
+
+$sorted = $collected | Sort-Object -Property receivedTime -Descending | Select-Object -First $max
+if (-not $sorted) {
+  Write-Output '[]'
+} else {
+  $json = ConvertTo-Json -InputObject @($sorted) -Depth 3 -Compress
+  Write-Output $json
+}
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_MAIL_LIMIT", max_items.to_string())
+            .env("ROM_MAIL_UNREAD_ONLY", if unread_only { "1" } else { "0" })
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to query Classic Outlook: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(err_msg) = stdout.strip_prefix("ERR:") {
+            return Err(err_msg.trim().to_string());
+        }
+        if stdout.is_empty() || stdout == "[]" {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str::<Vec<OutlookEmailSummary>>(&stdout)
+            .map_err(|e| format!("Could not parse Outlook emails: {}", e))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (limit, unread_only);
+        Err("Classic Outlook integration is Windows-only.".to_string())
+    }
+}
+
+/// Opens a specific Classic Outlook email message by its exact MAPI EntryID (or falls back to subject match).
+pub fn open_classic_outlook_by_id(
+    entry_id: &str,
+    store_id: Option<&str>,
+    subject_fallback: Option<&str>,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$eid = ($env:ROM_MAIL_ENTRY_ID + '').Trim()
+$sid = ($env:ROM_MAIL_STORE_ID + '').Trim()
+$ol = $null
+try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
+if (-not $ol) {
+  try { $ol = New-Object -ComObject Outlook.Application } catch {}
+}
+if (-not $ol -or -not $eid) { Write-Output 'MISS'; exit 0 }
+$ns = $ol.GetNamespace('MAPI')
+$item = $null
+try {
+  if ($sid) { $item = $ns.GetItemFromID($eid, $sid) }
+  else { $item = $ns.GetItemFromID($eid) }
+} catch {}
+if ($item) {
+  $item.Display()
+  $insp = $item.GetInspector
+  if ($insp) { $insp.Activate() }
+  Write-Output ("OPENED:" + ($item.Subject + ''))
+} else {
+  Write-Output 'MISS'
+}
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_MAIL_ENTRY_ID", entry_id.trim())
+            .env("ROM_MAIL_STORE_ID", store_id.unwrap_or("").trim())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        if let Ok(o) = out {
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if let Some(subj) = stdout.strip_prefix("OPENED:") {
+                let s = subj.trim();
+                let _ = win32::focus_window_by_process("outlook.exe", if s.is_empty() { None } else { Some(s) });
+                return Ok(format!("Opened email in Classic Outlook: {}", s));
+            }
+        }
+        open_classic_outlook_message(subject_fallback, None)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (entry_id, store_id, subject_fallback);
+        Err("Classic Outlook integration is Windows-only.".to_string())
+    }
+}
+
+/// Creates a SAFE ready-to-review reply draft (or new email draft) inside Classic Outlook (`OUTLOOK.EXE`).
+/// Calls `.Display()` ONLY — NEVER auto-sends without human review!
+pub fn create_classic_outlook_draft(
+    entry_id: Option<&str>,
+    store_id: Option<&str>,
+    to: Option<&str>,
+    subject: Option<&str>,
+    body: &str,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$eid = ($env:ROM_DRAFT_ENTRY_ID + '').Trim()
+$sid = ($env:ROM_DRAFT_STORE_ID + '').Trim()
+$toAddr = ($env:ROM_DRAFT_TO + '').Trim()
+$subj = ($env:ROM_DRAFT_SUBJECT + '').Trim()
+$draftBody = ($env:ROM_DRAFT_BODY + '')
+
+$ol = $null
+try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
+if (-not $ol) {
+  try { $ol = New-Object -ComObject Outlook.Application } catch {}
+}
+if (-not $ol) { Write-Output 'ERR:Classic Outlook is not running.'; exit 0 }
+
+$ns = $ol.GetNamespace('MAPI')
+$draft = $null
+if ($eid) {
+  try {
+    $orig = if ($sid) { $ns.GetItemFromID($eid, $sid) } else { $ns.GetItemFromID($eid) }
+    if ($orig) {
+      $draft = $orig.Reply()
+      $draft.Body = $draftBody + "`r`n`r`n" + ($draft.Body + '')
+    }
+  } catch {}
+}
+if (-not $draft) {
+  $draft = $ol.CreateItem(0)
+  if ($toAddr) { $draft.To = $toAddr }
+  if ($subj) { $draft.Subject = $subj }
+  $draft.Body = $draftBody
+}
+# Display ONLY — never auto-send!
+$draft.Display()
+$insp = $draft.GetInspector
+if ($insp) { $insp.Activate() }
+Write-Output ("DRAFT:" + ($draft.Subject + ''))
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_DRAFT_ENTRY_ID", entry_id.unwrap_or("").trim())
+            .env("ROM_DRAFT_STORE_ID", store_id.unwrap_or("").trim())
+            .env("ROM_DRAFT_TO", to.unwrap_or("").trim())
+            .env("ROM_DRAFT_SUBJECT", subject.unwrap_or("").trim())
+            .env("ROM_DRAFT_BODY", body)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to open Classic Outlook draft: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(err_msg) = stdout.strip_prefix("ERR:") {
+            return Err(err_msg.trim().to_string());
+        }
+        let subj_clean = stdout.strip_prefix("DRAFT:").unwrap_or("").trim();
+        let _ = win32::focus_window_by_process("outlook.exe", if subj_clean.is_empty() { None } else { Some(subj_clean) });
+        Ok(format!(
+            "Opened draft in Classic Outlook for your review{}",
+            if subj_clean.is_empty() { String::new() } else { format!(": {}", subj_clean) }
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (entry_id, store_id, to, subject, body);
+        Err("Classic Outlook integration is Windows-only.".to_string())
+    }
+}
+
+/// Scans all connected monitors to locate a specific workspace (e.g., HaloPSA / Cordon / RMM / Tickets / Teams),
+/// captures that screen, and runs fast local Windows WinRT OCR so Rom can actually review your tickets!
+pub fn scan_workspace_screen(
+    app: &tauri::AppHandle,
+    target_keywords: &[&str],
+) -> Result<WorkspaceReviewResult, String> {
+    let monitors = win32::list_monitors_with_context(app);
+
+    // 1. Find the monitor whose visible window matches any target keyword (e.g. "halo", "ticket", "cordon")
+    let matched_mon = monitors
+        .iter()
+        .find(|m| {
+            let title_low = m.top_window.as_deref().unwrap_or("").to_lowercase();
+            target_keywords.iter().any(|kw| title_low.contains(kw))
+        })
+        .cloned()
+        .or_else(|| monitors.iter().find(|m| m.has_rom).cloned())
+        .or_else(|| monitors.first().cloned());
+
+    let Some(mon) = matched_mon else {
+        return Err("No active display detected to review.".to_string());
+    };
+
+    let cap = win32::capture_screen_region(mon.x, mon.y, mon.width as i32, mon.height as i32)?;
+    let ocr_text = if !cap.black_frame_detected {
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &cap.image_base64)
+            .ok()
+            .and_then(|bytes| crate::ocr::recognize_png_bytes(&bytes).ok())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let win_title = mon
+        .top_window
+        .clone()
+        .unwrap_or_else(|| mon.label.clone());
+
+    Ok(WorkspaceReviewResult {
+        target_label: mon.label,
+        monitor_index: Some(mon.index),
+        window_title: win_title,
+        ocr_text: ocr_text.chars().take(4200).collect(),
+        image_base64: if cap.black_frame_detected {
+            None
+        } else {
+            Some(cap.image_base64)
+        },
+        black_frame_detected: cap.black_frame_detected,
+    })
 }
 
 /// Focuses the exact app that sent a notification (or launches it if minimized/closed).

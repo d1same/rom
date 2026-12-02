@@ -19,6 +19,7 @@ import type {
   MonitorInfo,
   NetDiagResult,
   OllamaStatus,
+  OutlookEmailSummary,
   RecentActivityItem,
   RomSettings,
   SttStatus,
@@ -26,6 +27,7 @@ import type {
   VoiceStatus,
   WebSearchResponse,
   WindowInspection,
+  WorkspaceReviewResult,
 } from "../types/rom";
 
 export const DEFAULT_SETTINGS: RomSettings = {
@@ -189,6 +191,50 @@ export async function openNotificationApp(
 export async function fetchWebSnippet(url: string): Promise<string> {
   if (!isTauriRuntime()) return "";
   return invoke<string>("fetch_web_snippet", { url });
+}
+
+export async function readClassicOutlookEmails(
+  limit = 8,
+  unreadOnly = false
+): Promise<OutlookEmailSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<OutlookEmailSummary[]>("read_classic_outlook_emails", { limit, unreadOnly });
+}
+
+export async function openClassicOutlookById(
+  entryId: string,
+  storeId?: string,
+  subjectFallback?: string
+): Promise<string> {
+  if (!isTauriRuntime()) return "Opened email";
+  return invoke<string>("open_classic_outlook_by_id", {
+    entryId,
+    storeId: storeId ?? null,
+    subjectFallback: subjectFallback ?? null,
+  });
+}
+
+export async function createClassicOutlookDraft(params: {
+  entryId?: string | null;
+  storeId?: string | null;
+  to?: string | null;
+  subject?: string | null;
+  body: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) return "Opened Outlook draft";
+  return invoke<string>("create_classic_outlook_draft", {
+    entryId: params.entryId ?? null,
+    storeId: params.storeId ?? null,
+    to: params.to ?? null,
+    subject: params.subject ?? null,
+    body: params.body,
+  });
+}
+
+export async function scanWorkspaceScreen(
+  keywords: string[]
+): Promise<WorkspaceReviewResult> {
+  return invoke<WorkspaceReviewResult>("scan_workspace_screen", { keywords });
 }
 
 export async function saveMascotPosition(): Promise<void> {
