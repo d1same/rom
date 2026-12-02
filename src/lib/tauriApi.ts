@@ -140,12 +140,24 @@ export async function checkOllamaStatus(): Promise<OllamaStatus> {
   if (!isTauriRuntime()) {
     return {
       reachable: false,
+      installedLocally: false,
       installedModels: [],
       activeModel: "qwen3.5:4b",
+      activeModelInstalled: false,
       error: "Running in browser preview mode.",
     };
   }
   return invoke<OllamaStatus>("check_ollama_status");
+}
+
+export async function pullLocalModel(model?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("pull_local_model", { model: model ?? null });
+}
+
+export async function autoSetupLocalAi(model?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("auto_setup_local_ai", { model: model ?? null });
 }
 
 export async function askOllamaStream(params: {

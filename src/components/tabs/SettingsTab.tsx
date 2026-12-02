@@ -31,10 +31,12 @@ import { SKIN_REGISTRY } from "../../skins/registry";
 import { ROM_THEMES } from "../../lib/themes";
 import { MascotRenderer } from "../../skins/MascotRenderer";
 import {
+  autoSetupLocalAi,
   checkForUpdates,
   installUpdate,
   inspectTargetWindow,
   onRomEvent,
+  pullLocalModel,
   setMascotState,
   startRegionSnip,
   unloadOllamaModel,
@@ -556,7 +558,14 @@ export const SettingsTab: React.FC<Props> = ({
             <span className="text-[10px] text-slate-400">Active Local Model</span>
             <select
               value={settings.ollamaModel}
-              onChange={(e) => patch({ ollamaModel: e.target.value })}
+              onChange={(e) => {
+                const chosen = e.target.value;
+                patch({ ollamaModel: chosen });
+                // Automatically download the newly selected model if not pulled locally yet!
+                if (ollama?.reachable && !ollama.installedModels.some((m) => m.startsWith(chosen))) {
+                  void pullLocalModel(chosen);
+                }
+              }}
               className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-100"
             >
               {BUILTIN_MODELS.map((m) => (
@@ -585,33 +594,48 @@ export const SettingsTab: React.FC<Props> = ({
           </label>
         </div>
 
-        <div className="flex items-center justify-between pt-1">
+        <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
           <span className="text-[11px] text-slate-400">
             Status:{" "}
-            {ollama?.reachable ? (
+            {ollama?.reachable && ollama.activeModelInstalled ? (
               <span className="text-emerald-300 font-medium">
-                Connected ({ollama.installedModels.length} local models)
+                Ready ({settings.ollamaModel})
+              </span>
+            ) : ollama?.reachable ? (
+              <span className="text-cyan-300 font-medium">
+                Downloading {settings.ollamaModel}...
               </span>
             ) : (
-              <span className="text-amber-300">Offline — start Ollama locally</span>
+              <span className="text-amber-300">Auto-setting up Ollama...</span>
             )}
           </span>
-          <button
-            disabled={unloading}
-            onClick={async () => {
-              setUnloading(true);
-              try {
-                await unloadOllamaModel();
-                await onRefreshDiagnostics();
-              } finally {
-                setUnloading(false);
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
-          >
-            <HardDrive className="w-3 h-3 text-emerald-300" />
-            {unloading ? "Freeing..." : "Free RAM Now"}
-          </button>
+          <div className="flex items-center gap-1.5">
+            {(!ollama?.reachable || !ollama?.activeModelInstalled) && (
+              <button
+                onClick={() => void autoSetupLocalAi(settings.ollamaModel)}
+                className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                Auto-Download AI
+              </button>
+            )}
+            <button
+              disabled={unloading}
+              onClick={async () => {
+                setUnloading(true);
+                try {
+                  await unloadOllamaModel();
+                  await onRefreshDiagnostics();
+                } finally {
+                  setUnloading(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+            >
+              <HardDrive className="w-3 h-3 text-emerald-300" />
+              {unloading ? "Freeing..." : "Free RAM Now"}
+            </button>
+          </div>
         </div>
       </section>
 

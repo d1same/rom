@@ -17,6 +17,7 @@ import type {
   HardwareProfile,
   HudTab,
   MascotState,
+  ModelProgressEvent,
   OllamaStatus,
   RomSettings,
   TeamsLiveState,
@@ -66,6 +67,7 @@ export const HudApp: React.FC = () => {
   const [contextAnchor, setContextAnchor] = useState<ContextAnchor | null>(null);
   const [teamsState, setTeamsState] = useState<TeamsLiveState | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [modelProgress, setModelProgress] = useState<ModelProgressEvent | null>(null);
 
   const [incomingText, setIncomingText] = useState<string | undefined>();
   const [incomingImage, setIncomingImage] = useState<string | undefined>();
@@ -119,6 +121,13 @@ export const HudApp: React.FC = () => {
     void onRomEvent<UpdateInfo>("rom://update-available", setUpdateInfo).then((u) =>
       unlisteners.push(u)
     );
+    void onRomEvent<ModelProgressEvent>("rom://model-progress", (ev) => {
+      setModelProgress(ev);
+      if (ev.done && !ev.error) {
+        void refreshDiagnostics();
+        setTimeout(() => setModelProgress(null), 4000);
+      }
+    }).then((u) => unlisteners.push(u));
     void onRomEvent<{ ticketOrTitle: string; minutes: number }>(
       "rom://rabbit-hole-nudge",
       setRabbitNudge
@@ -298,6 +307,30 @@ export const HudApp: React.FC = () => {
               autoClearSeconds={settings.clipboardSecretAutoClearSec}
               onDismiss={() => setShowSecretBanner(false)}
             />
+          )}
+
+          {/* Automatic First-Run / Reinstall Model Download Progress Banner */}
+          {modelProgress && (
+            <div className="rounded-xl border border-cyan-400/40 bg-cyan-500/12 p-2.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-cyan-200 truncate">
+                  {modelProgress.error
+                    ? `AI Setup Error: ${modelProgress.error}`
+                    : `${modelProgress.model}: ${modelProgress.status}`}
+                </span>
+                <span className="font-mono text-[11px] text-cyan-300 shrink-0">
+                  {modelProgress.totalMb > 0
+                    ? `${modelProgress.completedMb}/${modelProgress.totalMb} MB (${modelProgress.percent}%)`
+                    : `${modelProgress.percent}%`}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  style={{ width: `${modelProgress.percent}%` }}
+                  className="h-full bg-cyan-400 transition-all duration-200"
+                />
+              </div>
+            </div>
           )}
 
           {/* Rabbit-Hole Brake (Hyperfocus Drift Nudge) */}

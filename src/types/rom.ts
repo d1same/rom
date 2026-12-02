@@ -115,8 +115,20 @@ export interface HardwareProfile {
 
 export interface OllamaStatus {
   reachable: boolean;
+  installedLocally: boolean;
   installedModels: string[];
   activeModel: string;
+  activeModelInstalled: boolean;
+  error: string | null;
+}
+
+export interface ModelProgressEvent {
+  model: string;
+  status: string;
+  percent: number;
+  completedMb: number;
+  totalMb: number;
+  done: boolean;
   error: string | null;
 }
 

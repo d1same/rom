@@ -292,6 +292,34 @@ async fn unload_ollama_model(state: tauri::State<'_, AppState>) -> Result<(), St
     ollama::unload_model(&url, &model).await
 }
 
+#[tauri::command]
+async fn pull_local_model(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    model: Option<String>,
+) -> Result<(), String> {
+    let (url, active_model) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.ollama_url.clone(), s.ollama_model.clone())
+    };
+    let target = model.unwrap_or(active_model);
+    ollama::pull_model_stream(&app, &url, &target).await
+}
+
+#[tauri::command]
+async fn auto_setup_local_ai(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    model: Option<String>,
+) -> Result<(), String> {
+    let (url, active_model) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.ollama_url.clone(), s.ollama_model.clone())
+    };
+    let target = model.unwrap_or(active_model);
+    ollama::auto_install_ollama_and_model(&app, &url, &target).await
+}
+
 // =========================================================================
 // REGION SNIP VISION & PINNED-ZONE OCR COMMANDS
 // =========================================================================
@@ -657,6 +685,7 @@ pub fn run() {
             win32::spawn_double_copy_watcher(handle.clone());
             observer::spawn_background_observer(handle.clone());
             ocr::spawn_pinned_ocr_watcher(handle.clone());
+            ollama::spawn_auto_model_bootstrap(handle.clone());
 
             if auto_updates {
                 updater::spawn_background_update_checker(handle);
@@ -681,6 +710,8 @@ pub fn run() {
             check_ollama_status,
             ask_ollama_stream,
             unload_ollama_model,
+            pull_local_model,
+            auto_setup_local_ai,
             start_region_snip,
             complete_region_snip,
             cancel_region_snip,
