@@ -321,38 +321,87 @@ pub async fn download_and_install(
 
     #[cfg(target_os = "windows")]
     {
+        use base64::Engine;
         use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        // Valid Win32 flag combo: never combine DETACHED_PROCESS with CREATE_NO_WINDOW!
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
         // Release any running built-in llama-server child process before exiting
         crate::engine::stop_llama_server();
 
         let current_exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| r"$env:LOCALAPPDATA\Rom\Rom.exe".to_string());
+            .unwrap_or_else(|_| String::new());
         let current_pid = std::process::id().to_string();
+        let log_path = security::private_updates_dir().join("last_update.log");
 
         let ps_script = r#"
-Wait-Process -Id ([int]$env:ROM_PID) -Timeout 12 -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
+$log = $env:ROM_UPDATE_LOG
+"$(Get-Date -Format s) Starting Rom update (PID=$($env:ROM_PID))" | Out-File -FilePath $log -Encoding utf8
+try {
+    Wait-Process -Id ([int]$env:ROM_PID) -Timeout 8 -ErrorAction SilentlyContinue
+} catch {}
+try {
+    if (Get-Process -Id ([int]$env:ROM_PID) -ErrorAction SilentlyContinue) {
+        Stop-Process -Id ([int]$env:ROM_PID) -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+    }
+} catch {}
+Start-Sleep -Milliseconds 600
+"$(Get-Date -Format s) Running silent installer: $($env:ROM_UPDATE_EXE)" | Out-File -FilePath $log -Append -Encoding utf8
 $p = Start-Process -FilePath $env:ROM_UPDATE_EXE -ArgumentList '/S' -Wait -PassThru
-Start-Sleep -Milliseconds 700
+"$(Get-Date -Format s) Silent installer exit code: $($p.ExitCode)" | Out-File -FilePath $log -Append -Encoding utf8
+if ($p.ExitCode -ne 0) {
+    "$(Get-Date -Format s) Retrying with interactive installer..." | Out-File -FilePath $log -Append -Encoding utf8
+    $p = Start-Process -FilePath $env:ROM_UPDATE_EXE -Wait -PassThru
+    "$(Get-Date -Format s) Interactive installer exit code: $($p.ExitCode)" | Out-File -FilePath $log -Append -Encoding utf8
+}
+Start-Sleep -Milliseconds 800
 Remove-Item -LiteralPath $env:ROM_UPDATE_EXE -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath $env:ROM_RELAUNCH_EXE) {
-    Start-Process -FilePath $env:ROM_RELAUNCH_EXE
+$candidates = @(
+    $env:ROM_RELAUNCH_EXE,
+    (Join-Path $env:LOCALAPPDATA 'Rom\rom.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Rom\Rom.exe')
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+$launch = $candidates | Select-Object -First 1
+if ($launch) {
+    "$(Get-Date -Format s) Relaunching: $launch" | Out-File -FilePath $log -Append -Encoding utf8
+    Start-Process -FilePath $launch
+} else {
+    "$(Get-Date -Format s) ERROR: Could not locate installed Rom executable to relaunch." | Out-File -FilePath $log -Append -Encoding utf8
 }
 "#;
 
+        // Encode as UTF-16LE Base64 for PowerShell -EncodedCommand (zero newline/quoting issues)
+        let utf16_bytes: Vec<u8> = ps_script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded_cmd = base64::engine::general_purpose::STANDARD.encode(utf16_bytes);
+
         Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded_cmd,
+            ])
             .env("ROM_PID", current_pid)
             .env("ROM_UPDATE_EXE", installer_path.to_string_lossy().to_string())
             .env("ROM_RELAUNCH_EXE", current_exe)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .env("ROM_UPDATE_LOG", log_path.to_string_lossy().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("Failed to launch updater helper: {}", e))?;
 
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         app.exit(0);
     }
 
