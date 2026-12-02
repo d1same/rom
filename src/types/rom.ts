@@ -28,7 +28,7 @@ export type ThemeId =
 
 export type VisibilityMode = "always" | "auto_peek" | "hidden";
 
-export type HudTab = "radar" | "assist" | "reply" | "vault" | "settings";
+export type HudTab = "chat" | "today" | "settings";
 
 export type AssistSubTab = "shrink" | "troubleshoot" | "error";
 
@@ -281,4 +281,12 @@ export interface NetDiagResult {
   commandLabel: string;
   output: string;
   ok: boolean;
+}
+
+export interface ActiveWindowCapture {
+  windowTitle: string;
+  imageBase64: string;
+  blackFrameDetected: boolean;
+  width: number;
+  height: number;
 }

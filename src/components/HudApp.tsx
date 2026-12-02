@@ -1,18 +1,15 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  Archive,
   Camera,
   Compass,
   Download,
   EyeOff,
-  FileText,
-  MessageSquareText,
+  MessageSquare,
   Settings,
   X,
 } from "lucide-react";
 import type {
   ActiveWindowContext,
-  AssistSubTab,
   ContextAnchor,
   HardwareProfile,
   HudTab,
@@ -36,31 +33,25 @@ import {
   startRegionSnip,
   updateSettings,
 } from "../lib/tauriApi";
-import { detectSuggestedAssistSubTab } from "../lib/prompts";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
 import { MascotRenderer } from "../skins/MascotRenderer";
-import { CommandBar } from "./CommandBar";
-import { RadarTab } from "./tabs/RadarTab";
-import { AssistTab } from "./tabs/AssistTab";
-import { HaloReplyTab } from "./tabs/HaloReplyTab";
-import { VaultTab } from "./tabs/VaultTab";
+import { ChatTab, type ChatMode } from "./tabs/ChatTab";
+import { TodayTab } from "./tabs/TodayTab";
 import { SettingsTab } from "./tabs/SettingsTab";
 import { SecretBanner } from "./ui/SecretBanner";
 
 const TABS: { id: HudTab; label: string; icon: React.ReactNode }[] = [
-  { id: "radar", label: "Radar", icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} /> },
-  { id: "assist", label: "Assist", icon: <FileText className="w-3.5 h-3.5" strokeWidth={1.75} /> },
-  { id: "reply", label: "Reply", icon: <MessageSquareText className="w-3.5 h-3.5" strokeWidth={1.75} /> },
-  { id: "vault", label: "Vault", icon: <Archive className="w-3.5 h-3.5" strokeWidth={1.75} /> },
+  { id: "chat", label: "Chat", icon: <MessageSquare className="w-3.5 h-3.5" strokeWidth={1.75} /> },
+  { id: "today", label: "Today", icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} /> },
   { id: "settings", label: "Settings", icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} /> },
 ];
 
 export const HudApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
   const [mascotState, setMascotState] = useState<MascotState>("idle");
-  const [activeTab, setActiveTab] = useState<HudTab>("radar");
-  const [assistSubTab, setAssistSubTab] = useState<AssistSubTab>("shrink");
-  const [vaultSubTab, setVaultSubTab] = useState<VaultSubTab>("fixes");
+  const [activeTab, setActiveTab] = useState<HudTab>("chat");
+  const [chatMode, setChatMode] = useState<ChatMode>("ask");
+  const [todaySection, setTodaySection] = useState<"radar" | VaultSubTab>("radar");
 
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
@@ -70,18 +61,17 @@ export const HudApp: React.FC = () => {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [modelProgress, setModelProgress] = useState<ModelProgressEvent | null>(null);
 
+  const [clipboardPreview, setClipboardPreview] = useState<string | null>(null);
   const [incomingText, setIncomingText] = useState<string | undefined>();
   const [incomingImage, setIncomingImage] = useState<string | undefined>();
   const [blackFrameWarn, setBlackFrameWarn] = useState(false);
   const [secretAlertKind, setSecretAlertKind] = useState<string | null>(null);
   const [showSecretBanner, setShowSecretBanner] = useState(false);
 
-  // Gentle focus check-ins
   const [rabbitNudge, setRabbitNudge] = useState<{
     ticketOrTitle: string;
     minutes: number;
   } | null>(null);
-  const [readingNudge, setReadingNudge] = useState<{ title: string } | null>(null);
 
   const theme = getThemeMeta(settings.theme);
 
@@ -133,25 +123,42 @@ export const HudApp: React.FC = () => {
       "rom://rabbit-hole-nudge",
       setRabbitNudge
     ).then((u) => unlisteners.push(u));
-    void onRomEvent<{ title: string }>("rom://reading-nudge", setReadingNudge).then((u) =>
-      unlisteners.push(u)
-    );
+    void onRomEvent<{ text: string }>("rom://clipboard-preview", ({ text }) => {
+      setClipboardPreview(text);
+    }).then((u) => unlisteners.push(u));
+
+    void onRomEvent<boolean>("rom://focus-command-bar", () => {
+      setActiveTab("chat");
+    }).then((u) => unlisteners.push(u));
 
     void onRomEvent<string>("rom://switch-tab", (tab) => {
-      if (tab === "shrink" || tab === "troubleshoot" || tab === "error") {
-        setActiveTab("assist");
-        setAssistSubTab(tab);
-      } else if (["radar", "assist", "reply", "vault", "settings"].includes(tab)) {
-        setActiveTab(tab as HudTab);
+      if (tab === "chat" || tab === "assist") {
+        setActiveTab("chat");
+      } else if (tab === "shrink" || tab === "error") {
+        setActiveTab("chat");
+        setChatMode("shrink");
+      } else if (tab === "troubleshoot" || tab === "fix") {
+        setActiveTab("chat");
+        setChatMode("fix");
+      } else if (tab === "reply") {
+        setActiveTab("chat");
+        setChatMode("reply");
+      } else if (tab === "today" || tab === "radar") {
+        setActiveTab("today");
+        setTodaySection("radar");
+      } else if (tab === "vault" || tab === "fixes" || tab === "recap" || tab === "calls") {
+        setActiveTab("today");
+        setTodaySection(tab === "vault" ? "fixes" : (tab as VaultSubTab));
+      } else if (tab === "settings") {
+        setActiveTab("settings");
       }
     }).then((u) => unlisteners.push(u));
 
     void onRomEvent<{ text: string }>("rom://double-copy", ({ text }) => {
-      const sub = detectSuggestedAssistSubTab(text);
       setIncomingText(text);
       setBlackFrameWarn(false);
-      setAssistSubTab(sub);
-      setActiveTab("assist");
+      setChatMode("shrink");
+      setActiveTab("chat");
     }).then((u) => unlisteners.push(u));
 
     void onRomEvent<{
@@ -160,8 +167,7 @@ export const HudApp: React.FC = () => {
     }>("rom://snip-captured", (cap) => {
       setBlackFrameWarn(cap.blackFrameDetected);
       setIncomingImage(cap.blackFrameDetected ? undefined : cap.imageBase64);
-      setAssistSubTab("shrink");
-      setActiveTab("assist");
+      setActiveTab("chat");
     }).then((u) => unlisteners.push(u));
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -202,7 +208,7 @@ export const HudApp: React.FC = () => {
         }}
         className="w-full h-full flex flex-col rounded-[7px] border shadow-[0_14px_40px_rgba(0,0,0,0.52)] overflow-hidden"
       >
-        {/* === DRAGGABLE ARCHITECTURAL HEADER === */}
+        {/* === CLEAN HEADER === */}
         <header
           data-tauri-drag-region
           style={{
@@ -236,13 +242,13 @@ export const HudApp: React.FC = () => {
                 />
                 {settings.stealthOnScreenShare && (
                   <span
-                    title="Stealth HUD ON — invisible on Teams & Take Control screen shares"
+                    title="Invisible on Teams & Take Control screen shares"
                     style={{
                       backgroundColor: "var(--rom-accent-soft)",
                       borderColor: "var(--rom-border-strong)",
                       color: "var(--rom-accent)",
                     }}
-                    className="inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-semibold tracking-wider uppercase"
+                    className="inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-semibold uppercase"
                   >
                     <EyeOff className="w-2.5 h-2.5" strokeWidth={1.75} />
                     Stealth
@@ -253,7 +259,7 @@ export const HudApp: React.FC = () => {
                 style={{ color: "var(--rom-text-muted)" }}
                 className="text-[10px] font-mono truncate"
               >
-                Local · {settings.ollamaModel} · $0
+                Local · {settings.ollamaModel}
               </div>
             </div>
           </div>
@@ -262,7 +268,7 @@ export const HudApp: React.FC = () => {
             {updateInfo?.updateAvailable && (
               <button
                 onClick={() => setActiveTab("settings")}
-                title={`Update v${updateInfo.latestVersion} available — click to install`}
+                title={`Update v${updateInfo.latestVersion} available`}
                 className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] px-2 py-1 text-[10px] font-semibold cursor-pointer"
               >
                 <Download className="w-3 h-3" strokeWidth={1.75} />
@@ -271,7 +277,7 @@ export const HudApp: React.FC = () => {
             )}
             <button
               onClick={() => void startRegionSnip("vision")}
-              title="Region Snip Vision (Ctrl+Shift+X)"
+              title="Snip Screen Area (Ctrl+Shift+X)"
               style={{ color: "var(--rom-text-sec)" }}
               className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
@@ -279,7 +285,7 @@ export const HudApp: React.FC = () => {
             </button>
             <button
               onClick={() => void hideHud()}
-              title="Close HUD (Esc)"
+              title="Close (Esc)"
               style={{ color: "var(--rom-text-sec)" }}
               className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
@@ -288,16 +294,13 @@ export const HudApp: React.FC = () => {
           </div>
         </header>
 
-        {/* === ASK ROM COMMAND BAR (WEB SEARCH, OPEN APPS, CALL CONTROLS, NET DIAG) === */}
-        <CommandBar onSecretDetected={handleSecretDetected} />
-
-        {/* === STRAIGHT 5-TAB NAVIGATION BAR === */}
+        {/* === SIMPLE 3-TAB BAR (CHAT · TODAY · SETTINGS) === */}
         <nav
           style={{
             backgroundColor: "var(--rom-bg-header)",
             borderColor: "var(--rom-border)",
           }}
-          className="grid grid-cols-5 border-b px-2 pt-1.5 gap-1"
+          className="grid grid-cols-3 border-b px-2 pt-1.5 gap-1"
         >
           {TABS.map((t) => {
             const active = activeTab === t.id;
@@ -310,17 +313,17 @@ export const HudApp: React.FC = () => {
                   borderBottomColor: active ? "var(--rom-accent)" : "transparent",
                   backgroundColor: active ? "var(--rom-accent-soft)" : "transparent",
                 }}
-                className="flex items-center justify-center gap-1.5 rounded-t-[4px] border-b-2 py-2 px-1 text-[11px] font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+                className="flex items-center justify-center gap-1.5 rounded-t-[4px] border-b-2 py-2 px-2 text-xs font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
               >
                 {t.icon}
-                <span className="truncate">{t.label}</span>
+                <span>{t.label}</span>
               </button>
             );
           })}
         </nav>
 
-        {/* === ACTIVE WORKSPACE === */}
-        <main className="flex-1 overflow-y-auto rom-scroll p-3 space-y-3">
+        {/* === WORKSPACE === */}
+        <main className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden">
           {showSecretBanner && (
             <SecretBanner
               kind={secretAlertKind}
@@ -329,9 +332,8 @@ export const HudApp: React.FC = () => {
             />
           )}
 
-          {/* Automatic First-Run / Reinstall Hugging Face Model Download Bar */}
           {modelProgress && (
-            <div className="rom-panel p-2.5 space-y-1.5 text-xs">
+            <div className="rom-panel p-2.5 space-y-1.5 text-xs shrink-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium truncate">
                   {modelProgress.error
@@ -362,9 +364,8 @@ export const HudApp: React.FC = () => {
             </div>
           )}
 
-          {/* Time-Check Nudge */}
           {rabbitNudge && (
-            <div className="rom-panel p-2.5 text-xs space-y-2 border-l-2 border-l-amber-500">
+            <div className="rom-panel p-2.5 text-xs space-y-2 border-l-2 border-l-amber-500 shrink-0">
               <div>
                 <strong>Time Check:</strong> {rabbitNudge.minutes}m on{" "}
                 <span className="underline">{rabbitNudge.ticketOrTitle}</span> — still moving forward?
@@ -374,98 +375,68 @@ export const HudApp: React.FC = () => {
                   onClick={() => setRabbitNudge(null)}
                   className="rom-btn px-2 py-1 text-[10px] font-medium cursor-pointer"
                 >
-                  Keep Going (+15m)
+                  Keep Going
                 </button>
                 <button
                   onClick={() => {
                     setRabbitNudge(null);
-                    setActiveTab("assist");
-                    setAssistSubTab("troubleshoot");
-                  }}
-                  className="rom-btn px-2 py-1 text-[10px] font-medium cursor-pointer"
-                >
-                  Fresh Angle
-                </button>
-                <button
-                  onClick={() => {
-                    setRabbitNudge(null);
-                    setActiveTab("reply");
+                    setChatMode("fix");
+                    setActiveTab("chat");
                   }}
                   className="rom-btn-primary px-2 py-1 text-[10px] cursor-pointer"
                 >
-                  Park & Draft Update
+                  Get Fresh Angle
                 </button>
               </div>
             </div>
           )}
 
-          {/* Long-Page Reading Rescue Nudge */}
-          {readingNudge && (
-            <div className="rom-panel px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
-              <span className="truncate">
-                Long doc? Highlight & press <kbd className="rom-kbd">Ctrl+C×2</kbd> to{" "}
-                <strong>Shrink It</strong>.
-              </span>
-              <button
-                onClick={() => setReadingNudge(null)}
-                style={{ color: "var(--rom-text-muted)" }}
-                className="p-0.5 hover:opacity-80 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+          {activeTab === "chat" && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              <ChatTab
+                settings={settings}
+                activeContext={activeContext}
+                clipboardPreview={clipboardPreview}
+                incomingText={incomingText}
+                incomingImage={incomingImage}
+                blackFrameWarning={blackFrameWarn}
+                initialMode={chatMode}
+                onSecretDetected={handleSecretDetected}
+                onClearIncoming={clearIncoming}
+                onDismissClipboard={() => setClipboardPreview(null)}
+              />
             </div>
           )}
 
-          {activeTab === "radar" && (
-            <RadarTab
-              settings={settings}
-              activeContext={activeContext}
-              contextAnchor={contextAnchor}
-              teamsState={teamsState}
-              onClearAnchor={() => setContextAnchor(null)}
-              onJumpToCalls={() => {
-                setVaultSubTab("calls");
-                setActiveTab("vault");
-              }}
-            />
+          {activeTab === "today" && (
+            <div className="flex-1 min-h-0 overflow-y-auto rom-scroll pr-0.5">
+              <TodayTab
+                settings={settings}
+                activeContext={activeContext}
+                contextAnchor={contextAnchor}
+                teamsState={teamsState}
+                initialSection={todaySection}
+                onClearAnchor={() => setContextAnchor(null)}
+              />
+            </div>
           )}
-
-          {activeTab === "assist" && (
-            <AssistTab
-              subTab={assistSubTab}
-              onChangeSubTab={setAssistSubTab}
-              initialText={incomingText}
-              initialImageBase64={incomingImage}
-              blackFrameWarning={blackFrameWarn}
-              onSecretDetected={handleSecretDetected}
-              onClearIncoming={clearIncoming}
-            />
-          )}
-
-          {activeTab === "reply" && (
-            <HaloReplyTab
-              settings={settings}
-              activeContext={activeContext}
-              onSecretDetected={handleSecretDetected}
-            />
-          )}
-
-          {activeTab === "vault" && <VaultTab initialSubTab={vaultSubTab} />}
 
           {activeTab === "settings" && (
-            <SettingsTab
-              settings={settings}
-              hardware={hardware}
-              ollama={ollama}
-              updateInfo={updateInfo}
-              onUpdateInfoChange={setUpdateInfo}
-              onUpdateSettings={handleUpdateSettings}
-              onRefreshDiagnostics={refreshDiagnostics}
-            />
+            <div className="flex-1 min-h-0 overflow-y-auto rom-scroll pr-0.5">
+              <SettingsTab
+                settings={settings}
+                hardware={hardware}
+                ollama={ollama}
+                updateInfo={updateInfo}
+                onUpdateInfoChange={setUpdateInfo}
+                onUpdateSettings={handleUpdateSettings}
+                onRefreshDiagnostics={refreshDiagnostics}
+              />
+            </div>
           )}
         </main>
 
-        {/* === COMPACT FOOTER SHORTCUT STRIP === */}
+        {/* === COMPACT SHORTCUT FOOTER === */}
         <footer
           style={{
             backgroundColor: "var(--rom-bg-header)",
@@ -476,7 +447,7 @@ export const HudApp: React.FC = () => {
         >
           <span>
             <kbd className="rom-kbd">Ctrl+Shift+K</kbd> Ask ·{" "}
-            <kbd className="rom-kbd">Ctrl+C×2</kbd> Assist ·{" "}
+            <kbd className="rom-kbd">Ctrl+C×2</kbd> Explain ·{" "}
             <kbd className="rom-kbd">Ctrl+Shift+X</kbd> Snip
           </span>
           <span>

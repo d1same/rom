@@ -639,6 +639,17 @@ fn clear_clipboard_now() -> Result<(), String> {
     cb.set_text("").map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn read_clipboard_now() -> Result<String, String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.get_text().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn capture_active_work_window(app: AppHandle) -> Result<win32::ActiveWindowCapture, String> {
+    win32::capture_last_work_window(&app)
+}
+
 // =========================================================================
 // IN-APP AUTO-UPDATER (GITHUB RELEASES)
 // =========================================================================
@@ -812,6 +823,7 @@ pub fn run() {
             let _ = tray::setup_tray(&handle);
             register_global_hotkeys(&handle);
             win32::spawn_double_copy_watcher(handle.clone());
+            win32::spawn_global_cursor_gaze(handle.clone());
             observer::spawn_background_observer(handle.clone());
             ocr::spawn_pinned_ocr_watcher(handle.clone());
             engine::spawn_builtin_bootstrap_and_idle_watchdog(handle.clone());
@@ -865,6 +877,8 @@ pub fn run() {
             set_ram_call_monitor,
             capture_voice_brain_dump,
             clear_clipboard_now,
+            read_clipboard_now,
+            capture_active_work_window,
             check_for_updates,
             install_update,
             get_app_version,

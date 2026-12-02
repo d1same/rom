@@ -13,15 +13,17 @@
   3. **Neo-Clip** — Glowing Cyber Paperclip (springs upright on `ALERT`)
   4. **Cyber Rover** — Companion Bot Pup (wagging tail & perked alert ears)
 - **2 Bonus Packs:** `Stealth Orb` (minimal geometric ring) & `RackMate` (1U mini-server blade).
-- **10 Living Choreographed States:** `Idle`, `Thinking`, `Scanning`, `Alert`, `On Call`, `On Hold`, `Speaking`, `Focus Sprint`, `Celebrate`, `Snooze` + real-time cursor eye-tracking & click feedback.
+- **10 Living Choreographed States:** `Idle`, `Thinking`, `Scanning`, `Alert`, `On Call`, `On Hold`, `Speaking`, `Focus Sprint`, `Celebrate`, `Snooze` + **global multi-monitor cursor eye-tracking & gentle head lean** that follows your mouse across all 3–5 monitors.
 - **6 Curated Themes:** `Obsidian Sage`, `Carbon Amber`, `Nordic Slate`, `Espresso Copper`, `Monochrome Ink`, and `Paper Light` — applied across the HUD, Right-Click Quick Menu, and Windows 11 system tray icons.
 
-### 2. How You Interact With Rom
-- **Left-Click Mascot:** Toggle the anchored Command HUD right beside Rom on the active monitor.
-- **Right-Click Mascot:** Open the crisp **Quick Command Menu** (jump to tools, start a Focus Sprint, swap color themes, or cycle mascot skins in 1 click).
+### 2. Zero-Confusion 3-Tab Workspace (`Chat` · `Today` · `Settings`)
+- **Left-Click Mascot** (or `Ctrl + Shift + K`): Open **Chat** right beside Rom on the active monitor — one unified message box for everything.
+- **Live Screen & Clipboard Awareness:** Rom displays the active window/client/ticket it sees (`Seeing: ...`), automatically surfaces anything you copy (`Ctrl + C`) with 1-click **Explain / Shrink** or **Reply**, and includes a 1-click **Look at My Screen** button to capture and inspect the active window with local Vision AI.
+- **Ask Rom Desktop & Web Actions:** Type or speak natural commands like *"search the web for Windows 11 0x800f0922"*, *"open Event Viewer"*, *"open Teams"*, *"answer call"*, *"mute mic"*, *"hang up"*, *"check my IP"*, or *"ping 1.1.1.1"*.
+- **Right-Click Mascot:** Open the **Quick Command Menu** to jump to Chat, Today, 1-Step Fix, start a Focus Sprint, swap color themes, or cycle mascot skins.
 - **Drag Mascot:** Smoothly move across 3–5 mixed-DPI monitors (`PerMonitorV2`); position is remembered per monitor layout.
-- **Double-Click Mascot** (or `Ctrl + Shift + X`): Launch multi-monitor **Region Snip** -> local Vision AI.
-- **Double-Copy (`Ctrl + C` twice):** Auto-routes highlighted errors to Error Decoder or long text/emails to Shrink It (works even with Cordon Screen-Capture Protection ON).
+- **Double-Click Mascot** (or `Ctrl + Shift + X`): Launch multi-monitor **Region Snip** -> local Vision AI right inside Chat.
+- **Double-Copy (`Ctrl + C` twice):** Instantly pulls highlighted errors, emails, or docs straight into Chat (works even with Cordon Screen-Capture Protection ON).
 - **Voice Brain-Dump (`Ctrl + Alt + V`):** Capture a quick spoken reminder into your Top-3 Focus Radar without Alt-Tabbing out of RDP.
 - **Hide / Summon (`Ctrl + Shift + Space`):** Instantly show or tuck Rom into the system tray.
 

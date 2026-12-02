@@ -13,6 +13,7 @@ interface MascotRendererProps {
   alertCount?: number;
   size?: number;
   interactive?: boolean;
+  externalGaze?: { x: number; y: number } | null;
   className?: string;
 }
 
@@ -22,19 +23,21 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
   alertCount = 0,
   size,
   interactive = false,
+  externalGaze = null,
   className = "",
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [look, setLook] = useState({ x: 0, y: 0 });
+  const [localLook, setLocalLook] = useState({ x: 0, y: 0 });
   const [squishKey, setSquishKey] = useState(0);
   const [hovering, setHovering] = useState(false);
 
-  // Subtle ambient curious glances when idle & cursor isn't over Rom
+  // Subtle ambient glances only when no global cursor gaze is supplied
   useEffect(() => {
+    if (externalGaze) return;
     if (!interactive || hovering || state !== "idle") {
-      if (state === "thinking") setLook({ x: 0.75, y: -0.65 });
-      else if (state === "scanning") setLook({ x: 0.65, y: 0 });
-      else if (!hovering) setLook({ x: 0, y: 0 });
+      if (state === "thinking") setLocalLook({ x: 0.75, y: -0.65 });
+      else if (state === "scanning") setLocalLook({ x: 0.65, y: 0 });
+      else if (!hovering) setLocalLook({ x: 0, y: 0 });
       return;
     }
 
@@ -49,18 +52,18 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
     let idx = 0;
     const timer = setInterval(() => {
       idx = (idx + 1) % glancePoints.length;
-      setLook(glancePoints[idx]);
+      setLocalLook(glancePoints[idx]);
     }, 2900);
 
     return () => clearInterval(timer);
-  }, [interactive, hovering, state]);
+  }, [externalGaze, interactive, hovering, state]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!interactive || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
     const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
     const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
-    setLook({
+    setLocalLook({
       x: Math.max(-1, Math.min(1, nx)),
       y: Math.max(-1, Math.min(1, ny)),
     });
@@ -70,6 +73,12 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
     if (!interactive) return;
     setSquishKey((k) => k + 1);
   };
+
+  // Prefer live global multi-monitor cursor gaze when available!
+  const look =
+    state === "sleeping"
+      ? { x: 0, y: 0.25 }
+      : externalGaze ?? localLook;
 
   const motionClass =
     state === "alert"
@@ -111,13 +120,14 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
     }
   };
 
-  // Subtle 3D parallax lean toward cursor when hovering
-  const tiltStyle: React.CSSProperties = interactive
-    ? {
-        transform: `rotate(${(look.x * 4.5).toFixed(2)}deg) translate(${(look.x * 2.5).toFixed(1)}px, ${(look.y * 2).toFixed(1)}px)`,
-        transition: "transform 180ms ease-out",
-      }
-    : {};
+  // Smooth head-turn & parallax lean following your cursor across all monitors!
+  const tiltStyle: React.CSSProperties =
+    interactive || externalGaze
+      ? {
+          transform: `rotate(${(look.x * 6.5).toFixed(2)}deg) translate(${(look.x * 4.5).toFixed(1)}px, ${(look.y * 3.5).toFixed(1)}px)`,
+          transition: "transform 130ms ease-out",
+        }
+      : {};
 
   return (
     <div
@@ -126,13 +136,12 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
       onMouseEnter={() => setHovering(true)}
       onMouseLeave={() => {
         setHovering(false);
-        setLook({ x: 0, y: 0 });
+        setLocalLook({ x: 0, y: 0 });
       }}
       onMouseMove={handleMouseMove}
       onMouseDown={handleClickFeedback}
       className={`relative flex items-center justify-center ${className}`}
     >
-      {/* Tactile sparkle ring burst on click/pat */}
       {squishKey > 0 && interactive && (
         <div
           key={`spark-${squishKey}`}
@@ -144,7 +153,10 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
         key={`squish-${squishKey}`}
         className={`w-full h-full flex items-center justify-center ${squishKey > 0 ? "anim-squish" : ""}`}
       >
-        <div style={tiltStyle} className={`w-full h-full flex items-center justify-center ${motionClass}`}>
+        <div
+          style={tiltStyle}
+          className={`w-full h-full flex items-center justify-center ${motionClass}`}
+        >
           {renderSkin()}
         </div>
       </div>

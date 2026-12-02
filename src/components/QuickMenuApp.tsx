@@ -101,22 +101,22 @@ export const QuickMenuApp: React.FC = () => {
         <div className="p-1.5 space-y-0.5 flex-1">
           {[
             {
-              label: "Open Focus Radar",
+              label: "Talk to Rom (Chat)",
               kbd: "Click",
               icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("radar")),
+              onClick: () => runAction(() => toggleHud("chat")),
             },
             {
-              label: "Shrink It / Assist",
-              kbd: "Ctrl+C×2",
+              label: "Today & Priorities",
+              kbd: "",
               icon: <FileText className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("shrink")),
+              onClick: () => runAction(() => toggleHud("today")),
             },
             {
-              label: "1-Step Troubleshooter",
+              label: "1-Step Fix Helper",
               kbd: "",
               icon: <Wrench className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("troubleshoot")),
+              onClick: () => runAction(() => toggleHud("fix")),
             },
             {
               label: "Region Snip Vision",

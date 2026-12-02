@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActiveWindowCapture,
   ActiveWindowContext,
   AudioStreamTelemetry,
   CallThreadRecord,
@@ -373,6 +374,20 @@ export async function captureVoiceBrainDump(): Promise<string> {
 export async function clearClipboardNow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("clear_clipboard_now");
+}
+
+export async function readClipboardNow(): Promise<string> {
+  if (!isTauriRuntime()) {
+    if (navigator.clipboard) {
+      return (await navigator.clipboard.readText()).trim();
+    }
+    return "";
+  }
+  return invoke<string>("read_clipboard_now");
+}
+
+export async function captureActiveWorkWindow(): Promise<ActiveWindowCapture> {
+  return invoke<ActiveWindowCapture>("capture_active_work_window");
 }
 
 // === IN-APP AUTO-UPDATER ===

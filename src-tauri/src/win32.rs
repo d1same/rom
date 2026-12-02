@@ -34,6 +34,29 @@ pub struct DoubleCopyEvent {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardPreviewEvent {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorGazeEvent {
+    pub x: f64, // -1.0 (far left) .. +1.0 (far right)
+    pub y: f64, // -1.0 (far up)   .. +1.0 (far down)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWindowCapture {
+    pub window_title: String,
+    pub image_base64: String,
+    pub black_frame_detected: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Inspects workstation RAM & CPU and computes the optimal Gemma 4 tier + 16GB RAM guardrail.
 pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
     let mut sys = System::new_all();
@@ -707,8 +730,167 @@ pub fn focus_window_beacon(query: &str) -> bool {
     }
 }
 
-/// Ultra-lightweight Double-Copy (Ctrl+C twice within 650ms) detector using Win32 GetClipboardSequenceNumber().
-/// Runs at ~0% CPU, needs zero browser extensions, and works even with Cordon Screen-Capture Protection ON.
+/// Global Multi-Monitor Cursor Gaze Tracker (~0% CPU):
+/// Watches your mouse pointer across ALL 3-5 monitors (up/down/left/right) and emits smooth
+/// normalized gaze vectors (-1..+1) relative to Rom's current position so Rom's eyes follow you!
+pub fn spawn_global_cursor_gaze(app: AppHandle) {
+    thread::spawn(move || {
+        let mut last_cursor = (0i32, 0i32);
+        let mut last_emitted = (0.0f64, 0.0f64);
+
+        loop {
+            thread::sleep(Duration::from_millis(55)); // ~18fps smooth low-CPU eye tracking
+
+            let Some(mascot) = app.get_webview_window("mascot") else {
+                continue;
+            };
+            if !mascot.is_visible().unwrap_or(false) {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
+            #[cfg(target_os = "windows")]
+            let cursor = {
+                use windows::Win32::Foundation::POINT;
+                use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+                let mut pt = POINT::default();
+                unsafe {
+                    if GetCursorPos(&mut pt).is_ok() {
+                        Some((pt.x, pt.y))
+                    } else {
+                        None
+                    }
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
+            let cursor: Option<(i32, i32)> = None;
+
+            let Some((cx, cy)) = cursor else {
+                continue;
+            };
+
+            if (cx - last_cursor.0).abs() < 4 && (cy - last_cursor.1).abs() < 4 {
+                continue;
+            }
+            last_cursor = (cx, cy);
+
+            if let (Ok(m_pos), Ok(m_size)) = (mascot.outer_position(), mascot.outer_size()) {
+                let center_x = m_pos.x as f64 + (m_size.width as f64) * 0.5;
+                let center_y = m_pos.y as f64 + (m_size.height as f64) * 0.5;
+                let dx = (cx as f64) - center_x;
+                let dy = (cy as f64) - center_y;
+
+                // Soft tanh falloff so eyes track smoothly both near Rom and across 3-5 monitors
+                let gx = (dx / 520.0).tanh().clamp(-1.0, 1.0);
+                let gy = (dy / 360.0).tanh().clamp(-1.0, 1.0);
+
+                if (gx - last_emitted.0).abs() > 0.03 || (gy - last_emitted.1).abs() > 0.03 {
+                    last_emitted = (gx, gy);
+                    let _ = app.emit("rom://cursor-gaze", CursorGazeEvent { x: gx, y: gy });
+                }
+            }
+        }
+    });
+}
+
+/// Captures the most recent non-Rom application window you were working on across any monitor,
+/// so clicking "See My Screen" lets Rom immediately see & help with what you're looking at!
+pub fn capture_last_work_window(app: &AppHandle) -> Result<ActiveWindowCapture, String> {
+    let title_hint = app
+        .state::<AppState>()
+        .active_context
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.window_title.clone()))
+        .unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+            IsWindowVisible,
+        };
+
+        struct Target {
+            needle: String,
+            rect: Option<RECT>,
+            matched_title: String,
+        }
+
+        unsafe extern "system" fn find_rect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            let t_low = title.to_lowercase();
+            if t_low.starts_with("rom") {
+                return BOOL(1);
+            }
+            let ctx = &mut *(lparam.0 as *mut Target);
+            if !ctx.needle.is_empty() && t_low.contains(&ctx.needle) {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok()
+                    && (r.right - r.left) > 120
+                    && (r.bottom - r.top) > 120
+                {
+                    ctx.rect = Some(r);
+                    ctx.matched_title = title;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut target = Target {
+            needle: title_hint.to_lowercase(),
+            rect: None,
+            matched_title: title_hint.clone(),
+        };
+
+        unsafe {
+            let _ = EnumWindows(Some(find_rect), LPARAM(&mut target as *mut _ as isize));
+        }
+
+        let (x, y, w, h, label) = if let Some(r) = target.rect {
+            (
+                r.left,
+                r.top,
+                (r.right - r.left).clamp(160, 2560),
+                (r.bottom - r.top).clamp(160, 1440),
+                target.matched_title,
+            )
+        } else {
+            // Fallback: capture the monitor where the mouse cursor currently sits
+            let (vx, vy, vw, vh) = get_virtual_screen_bounds();
+            (vx, vy, vw.min(1920), vh.min(1080), "Active Screen".to_string())
+        };
+
+        let cap = capture_screen_region(x, y, w, h)?;
+        Ok(ActiveWindowCapture {
+            window_title: label,
+            image_base64: cap.image_base64,
+            black_frame_detected: cap.black_frame_detected,
+            width: cap.width,
+            height: cap.height,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = title_hint;
+        Err("Active window capture is Windows-only.".to_string())
+    }
+}
+
+/// Ultra-lightweight clipboard & Double-Copy watcher using Win32 GetClipboardSequenceNumber().
+/// Emits `rom://clipboard-preview` on any copy so Rom knows what you just copied, and opens
+/// instant Assist on Double-Copy (Ctrl+C twice within 650ms).
 pub fn spawn_double_copy_watcher(app: AppHandle) {
     thread::spawn(move || {
         #[cfg(target_os = "windows")]
@@ -749,6 +931,14 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                     if let Ok(text) = cb.get_text() {
                         let trimmed = text.trim().to_string();
                         if !trimmed.is_empty() {
+                            // Always share latest clipboard snippet with the HUD (local only!)
+                            let _ = app.emit(
+                                "rom://clipboard-preview",
+                                ClipboardPreviewEvent {
+                                    text: trimmed.clone(),
+                                },
+                            );
+
                             let is_double = last_copy_time
                                 .map(|t| now.duration_since(t) <= Duration::from_millis(650))
                                 .unwrap_or(false)
@@ -756,11 +946,10 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
 
                             if is_double {
                                 last_copy_time = None;
-                                // Auto-peek mascot & open HUD straight into Shrink It / Error Decoder
                                 if let Some(mascot) = app.get_webview_window("mascot") {
                                     let _ = mascot.show();
                                 }
-                                let _ = show_hud_anchored(&app, None);
+                                let _ = show_hud_anchored(&app, Some("chat"));
                                 let _ = app.emit(
                                     "rom://double-copy",
                                     DoubleCopyEvent {
