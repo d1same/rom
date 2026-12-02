@@ -12,6 +12,7 @@ import type {
   HardwareProfile,
   LaunchResult,
   MascotState,
+  ModelProgressEvent,
   NetDiagResult,
   OllamaStatus,
   RomSettings,
@@ -168,6 +169,11 @@ export async function checkOllamaStatus(): Promise<OllamaStatus> {
     };
   }
   return invoke<OllamaStatus>("check_ollama_status");
+}
+
+export async function getModelProgress(): Promise<ModelProgressEvent | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ModelProgressEvent | null>("get_model_progress");
 }
 
 export async function pullLocalModel(model?: string): Promise<void> {

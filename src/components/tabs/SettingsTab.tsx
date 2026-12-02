@@ -18,6 +18,7 @@ import {
 import type {
   HardwareProfile,
   MascotState,
+  ModelProgressEvent,
   OllamaStatus,
   RomSettings,
   SkinId,
@@ -46,6 +47,7 @@ interface Props {
   settings: RomSettings;
   hardware: HardwareProfile | null;
   ollama: OllamaStatus | null;
+  modelProgress: ModelProgressEvent | null;
   updateInfo: UpdateInfo | null;
   onUpdateInfoChange: (info: UpdateInfo | null) => void;
   onUpdateSettings: (next: RomSettings) => Promise<void>;
@@ -67,17 +69,16 @@ const PREVIEW_STATES: { id: MascotState; label: string }[] = [
 
 const BUILTIN_MODELS = [
   { id: "qwen3.5:4b", label: "qwen3.5:4b (Best 16GB CPU + Vision, ~2.7 GB)" },
-  { id: "gemma4:e2b", label: "gemma4:e2b (Warm Human Tone + Vision, ~4.6 GB)" },
+  { id: "gemma4:e2b", label: "gemma4:e2b (Warm Human Tone + Vision, ~3.4 GB)" },
   { id: "phi4-mini", label: "phi4-mini (Ultra-Fast Text-Only, ~2.5 GB)" },
-  { id: "qwen3-vl:8b", label: "qwen3-vl:8b (Top Screenshot OCR, ~6 GB)" },
-  { id: "gemma4:e4b", label: "gemma4:e4b (24–32GB Sweet Spot, ~8 GB)" },
-  { id: "gemma4:26b-a4b", label: "gemma4:26b-a4b (32GB+ MoE Powerhouse)" },
+  { id: "gemma4:e4b", label: "gemma4:e4b (24–32GB Sweet Spot + Vision, ~5.5 GB)" },
 ];
 
 export const SettingsTab: React.FC<Props> = ({
   settings,
   hardware,
   ollama,
+  modelProgress,
   updateInfo,
   onUpdateInfoChange,
   onUpdateSettings,
@@ -637,9 +638,17 @@ export const SettingsTab: React.FC<Props> = ({
               <span className="text-emerald-300 font-medium">
                 Ready ({settings.ollamaModel} · Zero Ollama)
               </span>
-            ) : (
+            ) : modelProgress?.error ? (
+              <span className="text-rose-300 font-medium">
+                {modelProgress.error}
+              </span>
+            ) : modelProgress && !modelProgress.done ? (
               <span className="text-cyan-300 font-medium">
-                Downloading {settings.ollamaModel} from Hugging Face...
+                {modelProgress.status} ({modelProgress.percent}%)
+              </span>
+            ) : (
+              <span className="text-amber-300 font-medium">
+                {ollama?.error ?? `Not downloaded yet (${settings.ollamaModel})`}
               </span>
             )}
           </span>
@@ -650,7 +659,7 @@ export const SettingsTab: React.FC<Props> = ({
                 className="inline-flex items-center gap-1 rounded-[4px] bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer"
               >
                 <Download className="w-3 h-3" />
-                Download from HF
+                {modelProgress?.error ? "Retry Download" : "Download from HF"}
               </button>
             )}
             <button

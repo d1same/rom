@@ -14,7 +14,10 @@ use crate::security;
 use crate::state::{app_data_dir, AppState};
 
 const LLAMA_PORT: u16 = 11439;
-const LLAMA_CPP_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
+const LLAMA_CPP_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
+// Verified direct release archive fallback when GitHub API is rate-limited on shared office NATs
+const LLAMA_CPP_FALLBACK_URL: &str =
+    "https://github.com/ggml-org/llama.cpp/releases/download/b12927/llama-b12927-bin-win-cpu-x64.zip";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +52,7 @@ struct RunningServer {
 
 static SERVER_SLOT: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
 static DOWNLOAD_LOCK: OnceLock<AtomicBool> = OnceLock::new();
+static LAST_PROGRESS: OnceLock<Mutex<Option<ModelProgressEvent>>> = OnceLock::new();
 
 fn server_slot() -> &'static Mutex<Option<RunningServer>> {
     SERVER_SLOT.get_or_init(|| Mutex::new(None))
@@ -56,6 +60,25 @@ fn server_slot() -> &'static Mutex<Option<RunningServer>> {
 
 fn download_lock() -> &'static AtomicBool {
     DOWNLOAD_LOCK.get_or_init(|| AtomicBool::new(false))
+}
+
+fn last_progress_slot() -> &'static Mutex<Option<ModelProgressEvent>> {
+    LAST_PROGRESS.get_or_init(|| Mutex::new(None))
+}
+
+fn emit_progress(app: &AppHandle, ev: ModelProgressEvent) {
+    if let Ok(mut g) = last_progress_slot().lock() {
+        *g = Some(ev.clone());
+    }
+    let _ = app.emit("rom://model-progress", ev);
+}
+
+pub fn get_last_progress() -> Option<ModelProgressEvent> {
+    last_progress_slot().lock().ok().and_then(|g| g.clone())
+}
+
+pub fn is_downloading() -> bool {
+    download_lock().load(Ordering::Relaxed)
 }
 
 /// Curated 2026 Hugging Face GGUF catalog — zero Ollama install required!
@@ -259,36 +282,111 @@ async fn download_file_with_progress(
     let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
     let mut downloaded: u64 = 0;
     let mut last_pct: u32 = 0;
+    let mut last_mb: u64 = 0;
     let mut stream = resp.bytes_stream();
 
     while let Some(item) = stream.next().await {
-        let chunk = item.map_err(|e| e.to_string())?;
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        let chunk = match item {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
         downloaded += chunk.len() as u64;
+        let mb = downloaded / (1024 * 1024);
 
         if total > 0 {
             let pct = ((downloaded * 100) / total).min(99) as u32;
-            if pct >= last_pct + 2 || pct == 99 {
+            if pct >= last_pct + 2 || pct == 99 || mb >= last_mb + 25 {
                 last_pct = pct;
-                let _ = app.emit(
-                    "rom://model-progress",
+                last_mb = mb;
+                emit_progress(
+                    app,
                     ModelProgressEvent {
                         model: model_label.to_string(),
                         status: stage_label.to_string(),
                         percent: pct,
-                        completed_mb: downloaded / (1024 * 1024),
+                        completed_mb: mb,
                         total_mb: total / (1024 * 1024),
                         done: false,
                         error: None,
                     },
                 );
             }
+        } else if mb >= last_mb + 2 {
+            last_mb = mb;
+            emit_progress(
+                app,
+                ModelProgressEvent {
+                    model: model_label.to_string(),
+                    status: stage_label.to_string(),
+                    percent: 50,
+                    completed_mb: mb,
+                    total_mb: 0,
+                    done: false,
+                    error: None,
+                },
+            );
         }
     }
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
+    let _ = fs::remove_file(dest);
     fs::rename(&tmp_path, dest).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Resolves the newest official Windows x64 CPU zip URL from `ggml-org/llama.cpp/releases`.
+/// Falls back to a verified direct release URL if GitHub's anonymous API is rate-limited.
+async fn resolve_llama_win_cpu_url() -> String {
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("Rom-Desktop/1.0")
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return LLAMA_CPP_FALLBACK_URL.to_string();
+    };
+
+    if let Ok(resp) = client
+        .get(LLAMA_CPP_RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(releases) = resp.json::<Vec<GithubRelease>>().await {
+                for rel in &releases {
+                    if let Some(asset) = rel
+                        .assets
+                        .iter()
+                        .find(|a| {
+                            let n = a.name.to_lowercase();
+                            n.contains("bin-win-cpu-x64") && n.ends_with(".zip")
+                        })
+                        .or_else(|| {
+                            rel.assets.iter().find(|a| {
+                                let n = a.name.to_lowercase();
+                                n.contains("bin-win-avx2-x64") && n.ends_with(".zip")
+                            })
+                        })
+                    {
+                        if security::validate_llama_release_url(&asset.browser_download_url).is_ok() {
+                            return asset.browser_download_url.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LLAMA_CPP_FALLBACK_URL.to_string()
 }
 
 /// Downloads the official `ggml-org/llama.cpp` Windows x64 CPU engine ZIP (~25 MB) into `%APPDATA%\Rom\engine\`.
@@ -297,8 +395,8 @@ pub async fn ensure_llama_engine_installed(app: &AppHandle, model_label: &str) -
         return Ok(exe);
     }
 
-    let _ = app.emit(
-        "rom://model-progress",
+    emit_progress(
+        app,
         ModelProgressEvent {
             model: model_label.to_string(),
             status: "Downloading built-in AI runtime (llama.cpp ~25 MB)...".to_string(),
@@ -310,52 +408,21 @@ pub async fn ensure_llama_engine_installed(app: &AppHandle, model_label: &str) -
         },
     );
 
-    let client = reqwest::Client::builder()
-        .user_agent("Rom-Desktop/1.0")
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let rel: GithubRelease = client
-        .get(LLAMA_CPP_RELEASES_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("Could not fetch llama.cpp release: {}", e))?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Pick universal Windows x64 CPU build (runs on every stock Dell workstation without GPU driver issues)
-    let asset = rel
-        .assets
-        .iter()
-        .find(|a| {
-            let n = a.name.to_lowercase();
-            n.contains("bin-win-cpu-x64") && n.ends_with(".zip")
-        })
-        .or_else(|| {
-            rel.assets.iter().find(|a| {
-                let n = a.name.to_lowercase();
-                n.contains("bin-win-avx2-x64") && n.ends_with(".zip")
-            })
-        })
-        .ok_or_else(|| "Could not find Windows x64 CPU binary in latest llama.cpp release.".to_string())?;
-
-    security::validate_llama_release_url(&asset.browser_download_url)?;
+    let download_url = resolve_llama_win_cpu_url().await;
+    security::validate_llama_release_url(&download_url)?;
 
     let zip_path = security::private_updates_dir().join("rom-llama-win-x64.zip");
     download_file_with_progress(
         app,
-        &asset.browser_download_url,
+        &download_url,
         &zip_path,
         model_label,
         "Downloading built-in AI runtime...",
     )
     .await?;
 
-    let _ = app.emit(
-        "rom://model-progress",
+    emit_progress(
+        app,
         ModelProgressEvent {
             model: model_label.to_string(),
             status: "Extracting built-in AI runtime...".to_string(),
@@ -432,8 +499,8 @@ pub async fn ensure_model_downloaded(app: &AppHandle, model_id: &str) -> Result<
 
     match result {
         Ok(paths) => {
-            let _ = app.emit(
-                "rom://model-progress",
+            emit_progress(
+                app,
                 ModelProgressEvent {
                     model: model_id.to_string(),
                     status: format!("{} downloaded & ready (100% local, zero Ollama)!", model_id),
@@ -447,8 +514,8 @@ pub async fn ensure_model_downloaded(app: &AppHandle, model_id: &str) -> Result<
             Ok(paths)
         }
         Err(e) => {
-            let _ = app.emit(
-                "rom://model-progress",
+            emit_progress(
+                app,
                 ModelProgressEvent {
                     model: model_id.to_string(),
                     status: "Download failed".to_string(),
@@ -469,8 +536,8 @@ async fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(PathBu
     ensure_llama_engine_installed(app, model_id).await?;
 
     let spec = find_spec(model_id);
-    let _ = app.emit(
-        "rom://model-progress",
+    emit_progress(
+        app,
         ModelProgressEvent {
             model: spec.id.clone(),
             status: format!("Querying Hugging Face ({})...", spec.hf_repo),

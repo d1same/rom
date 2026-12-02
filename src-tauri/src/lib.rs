@@ -274,6 +274,7 @@ async fn check_ollama_status(
     };
     if backend == "builtin_llama" {
         let es = engine::get_engine_status(&model, &backend);
+        let last_err = engine::get_last_progress().and_then(|p| p.error);
         return Ok(ollama::OllamaStatus {
             reachable: es.engine_installed && es.active_model_installed,
             installed_locally: es.engine_installed,
@@ -282,12 +283,21 @@ async fn check_ollama_status(
             active_model_installed: es.active_model_installed,
             error: if es.active_model_installed {
                 None
+            } else if let Some(err) = last_err {
+                Some(err)
+            } else if engine::is_downloading() {
+                Some("Downloading built-in AI model directly from Hugging Face...".to_string())
             } else {
-                Some("Built-in AI is downloading the model directly from Hugging Face (no Ollama required).".to_string())
+                Some("Model not downloaded yet — click Download from HF to install automatically.".to_string())
             },
         });
     }
     Ok(ollama::check_status(&url, &model).await)
+}
+
+#[tauri::command]
+fn get_model_progress() -> Option<ollama::ModelProgressEvent> {
+    engine::get_last_progress()
 }
 
 #[tauri::command]
@@ -864,6 +874,7 @@ pub fn run() {
             inspect_target_window,
             get_hardware_profile,
             check_ollama_status,
+            get_model_progress,
             ask_ollama_stream,
             unload_ollama_model,
             pull_local_model,

@@ -23,10 +23,12 @@ import type {
 } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  autoSetupLocalAi,
   checkOllamaStatus,
   getActiveContext,
   getContextAnchor,
   getHardwareProfile,
+  getModelProgress,
   getSettings,
   hideHud,
   onRomEvent,
@@ -91,6 +93,11 @@ export const HudApp: React.FC = () => {
   useEffect(() => {
     void getSettings().then(setSettings);
     void refreshDiagnostics();
+    void getModelProgress().then((p) => {
+      if (p && (!p.done || p.error)) {
+        setModelProgress(p);
+      }
+    });
 
     const unlisteners: Array<() => void> = [];
 
@@ -333,34 +340,51 @@ export const HudApp: React.FC = () => {
           )}
 
           {modelProgress && (
-            <div className="rom-panel p-2.5 space-y-1.5 text-xs shrink-0">
+            <div
+              className={`rom-panel p-2.5 space-y-1.5 text-xs shrink-0 ${
+                modelProgress.error ? "border-l-2 border-l-rose-500" : ""
+              }`}
+            >
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium truncate">
+                <span className={`font-medium truncate ${modelProgress.error ? "text-rose-300" : ""}`}>
                   {modelProgress.error
                     ? `AI Setup Error: ${modelProgress.error}`
                     : `${modelProgress.model} — ${modelProgress.status}`}
                 </span>
-                <span
-                  style={{ color: "var(--rom-accent)" }}
-                  className="font-mono text-[11px] shrink-0"
-                >
-                  {modelProgress.totalMb > 0
-                    ? `${modelProgress.completedMb}/${modelProgress.totalMb} MB (${modelProgress.percent}%)`
-                    : `${modelProgress.percent}%`}
-                </span>
+                {modelProgress.error ? (
+                  <button
+                    onClick={() => void autoSetupLocalAi(settings.ollamaModel)}
+                    className="rom-btn-primary px-2 py-0.5 text-[10px] shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                ) : (
+                  <span
+                    style={{ color: "var(--rom-accent)" }}
+                    className="font-mono text-[11px] shrink-0"
+                  >
+                    {modelProgress.totalMb > 0
+                      ? `${modelProgress.completedMb}/${modelProgress.totalMb} MB (${modelProgress.percent}%)`
+                      : modelProgress.completedMb > 0
+                        ? `${modelProgress.completedMb} MB`
+                        : `${modelProgress.percent}%`}
+                  </span>
+                )}
               </div>
-              <div
-                style={{ backgroundColor: "var(--rom-bg-input)" }}
-                className="h-1.5 w-full rounded-[2px] overflow-hidden"
-              >
+              {!modelProgress.error && (
                 <div
-                  style={{
-                    width: `${modelProgress.percent}%`,
-                    backgroundColor: "var(--rom-accent)",
-                  }}
-                  className="h-full transition-all duration-200"
-                />
-              </div>
+                  style={{ backgroundColor: "var(--rom-bg-input)" }}
+                  className="h-1.5 w-full rounded-[2px] overflow-hidden"
+                >
+                  <div
+                    style={{
+                      width: `${modelProgress.percent}%`,
+                      backgroundColor: "var(--rom-accent)",
+                    }}
+                    className="h-full transition-all duration-200"
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -427,6 +451,7 @@ export const HudApp: React.FC = () => {
                 settings={settings}
                 hardware={hardware}
                 ollama={ollama}
+                modelProgress={modelProgress}
                 updateInfo={updateInfo}
                 onUpdateInfoChange={setUpdateInfo}
                 onUpdateSettings={handleUpdateSettings}
