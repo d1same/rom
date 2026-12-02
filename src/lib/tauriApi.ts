@@ -4,9 +4,12 @@ import type {
   ActiveWindowCapture,
   ActiveWindowContext,
   AudioStreamTelemetry,
+  CalculatorResult,
+  CalendarEventSummary,
   CallThreadRecord,
   ContextAnchor,
   DailyRecap,
+  DownloadedFileExcerpt,
   FixVaultEntry,
   FocusRadarItem,
   HardwareProfile,
@@ -19,9 +22,13 @@ import type {
   MonitorInfo,
   NetDiagResult,
   OllamaStatus,
+  OrganizeDownloadsResult,
   OutlookEmailSummary,
   RecentActivityItem,
+  ReminderItem,
   RomSettings,
+  ScreenRecallEntry,
+  ScreenRecallStats,
   SttStatus,
   UpdateInfo,
   VoiceStatus,
@@ -60,6 +67,8 @@ export const DEFAULT_SETTINGS: RomSettings = {
   memoryEnabled: true,
   memoryAutoLearn: true,
   autoWebSearch: true,
+  screenRecallEnabled: true,
+  screenRecallDays: 7,
   userStyleSamples: [],
   knownClients: [],
   rabbitHoleMinutes: 25,
@@ -240,6 +249,89 @@ export async function scanWorkspaceScreen(
   keywords: string[]
 ): Promise<WorkspaceReviewResult> {
   return invoke<WorkspaceReviewResult>("scan_workspace_screen", { keywords });
+}
+
+export async function readClassicOutlookCalendar(daysAhead = 2): Promise<CalendarEventSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CalendarEventSummary[]>("read_classic_outlook_calendar", { daysAhead });
+}
+
+export async function searchClassicOutlookEmails(
+  query: string,
+  limit = 6
+): Promise<OutlookEmailSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<OutlookEmailSummary[]>("search_classic_outlook_emails", { query, limit });
+}
+
+export async function runCalculatorTask(expression: string): Promise<CalculatorResult> {
+  return invoke<CalculatorResult>("run_calculator_task", { expression });
+}
+
+export async function arrangeWindowsSideBySide(
+  leftQuery: string,
+  rightQuery: string
+): Promise<string> {
+  return invoke<string>("arrange_windows_side_by_side", { leftQuery, rightQuery });
+}
+
+export async function readRecentDownloadText(query?: string): Promise<DownloadedFileExcerpt> {
+  return invoke<DownloadedFileExcerpt>("read_recent_download_text", { query: query ?? null });
+}
+
+export async function organizeDownloadsSafe(): Promise<OrganizeDownloadsResult> {
+  return invoke<OrganizeDownloadsResult>("organize_downloads_safe");
+}
+
+export async function searchScreenRecall(query: string, limit = 8): Promise<ScreenRecallEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ScreenRecallEntry[]>("search_screen_recall", { query, limit });
+}
+
+export async function clearScreenRecall(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("clear_screen_recall");
+}
+
+export async function getScreenRecallStats(): Promise<ScreenRecallStats> {
+  if (!isTauriRuntime()) return { totalSnapshots: 0, oldestAt: null, newestAt: null };
+  return invoke<ScreenRecallStats>("get_screen_recall_stats");
+}
+
+export async function addReminder(params: {
+  title: string;
+  notes?: string;
+  category?: "work" | "personal";
+  dueAt: string;
+  repeatRule?: string;
+}): Promise<ReminderItem> {
+  return invoke<ReminderItem>("add_reminder", {
+    title: params.title,
+    notes: params.notes ?? "",
+    category: params.category ?? "personal",
+    dueAt: params.dueAt,
+    repeatRule: params.repeatRule ?? "none",
+  });
+}
+
+export async function listReminders(includeCompleted = false): Promise<ReminderItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ReminderItem[]>("list_reminders", { includeCompleted });
+}
+
+export async function completeReminder(id: number, completed: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("complete_reminder", { id, completed });
+}
+
+export async function snoozeReminder(id: number, minutes = 15): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("snooze_reminder", { id, minutes });
+}
+
+export async function deleteReminder(id: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("delete_reminder", { id });
 }
 
 export async function saveMascotPosition(): Promise<void> {

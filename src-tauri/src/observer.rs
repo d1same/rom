@@ -10,8 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::state::{ActiveWindowContext, AppState, ContextAnchor, RecentActivityItem};
-use crate::{db, security, tray, win32};
+use crate::state::{
+    ActiveWindowContext, AppState, ContextAnchor, RecentActivityItem, RecentDownloadItem,
+};
+use crate::{db, ocr, policy, security, tray, win32};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -497,6 +499,18 @@ pub fn spawn_background_observer(app: AppHandle) {
 
         let mut last_toast_poll = Instant::now();
         let mut seen_toast_ids: HashSet<i64> = HashSet::new();
+        let mut last_recall_poll = Instant::now();
+        let mut last_reminder_poll = Instant::now();
+        let mut last_download_poll = Instant::now();
+        let mut seen_downloads: HashSet<String> = HashSet::new();
+        // Seed existing Downloads so we only notice newly downloaded files
+        if let Some(dl_dir) = dirs::download_dir() {
+            if let Ok(entries) = fs::read_dir(&dl_dir) {
+                for e in entries.flatten() {
+                    seen_downloads.insert(e.file_name().to_string_lossy().to_string());
+                }
+            }
+        }
 
         let mut prev_teams_in_call = false;
         let mut prev_teams_on_hold = false;
@@ -505,7 +519,7 @@ pub fn spawn_background_observer(app: AppHandle) {
         loop {
             thread::sleep(Duration::from_millis(1500));
 
-            let (known_clients, rabbit_min, toast_enabled, teams_enabled) = {
+            let (known_clients, rabbit_min, toast_enabled, teams_enabled, recall_enabled, recall_days) = {
                 let st = app.state::<AppState>();
                 let cfg = match st.settings.lock() {
                     Ok(s) => (
@@ -513,8 +527,10 @@ pub fn spawn_background_observer(app: AppHandle) {
                         s.rabbit_hole_minutes.max(5) as u64,
                         s.toast_watcher_enabled,
                         s.teams_watcher_enabled,
+                        s.screen_recall_enabled,
+                        s.screen_recall_days.clamp(1, 30),
                     ),
-                    Err(_) => (vec![], 25, true, true),
+                    Err(_) => (vec![], 25, true, true, true, 7),
                 };
                 cfg
             };
@@ -682,6 +698,7 @@ pub fn spawn_background_observer(app: AppHandle) {
                             preview,
                             full_text,
                             radar_id,
+                            reminder_id: None,
                             app_hint: Some(app_hint),
                             source: Some(src),
                         });
@@ -768,6 +785,126 @@ pub fn spawn_background_observer(app: AppHandle) {
                     prev_teams_in_call = teams.in_call;
                     prev_teams_on_hold = teams.on_hold;
                     prev_active_caller = teams.active_caller;
+                }
+            }
+
+            // 4. Rolling Local Screen Recall (~18s, Privacy-Blackout Protected, Secret-Redacted)
+            if recall_enabled
+                && last_recall_poll.elapsed().as_secs() >= 18
+                && !current_app.is_empty()
+                && !current_title.is_empty()
+                && !policy::is_private_window(&current_app, &current_title)
+            {
+                last_recall_poll = Instant::now();
+                if let Some(png_bytes) = win32::capture_foreground_window_png() {
+                    if let Ok(raw_text) = ocr::recognize_png_bytes(&png_bytes) {
+                        let safe_text = policy::redact_sensitive_text(&raw_text);
+                        let _ = db::record_screen_recall(
+                            &current_app,
+                            &current_title,
+                            current_client.as_deref(),
+                            &safe_text,
+                            recall_days,
+                        );
+                    }
+                }
+            }
+
+            // 5. Real Timed Work & Personal Reminder Scheduler (every 10s)
+            if last_reminder_poll.elapsed().as_secs() >= 10 {
+                last_reminder_poll = Instant::now();
+                let due_list = db::take_due_reminders();
+                if !due_list.is_empty() {
+                    for rem in due_list {
+                        let badge = if rem.category == "work" {
+                            "WORK REMINDER"
+                        } else {
+                            "REMINDER"
+                        };
+                        let preview = if rem.notes.is_empty() {
+                            format!("Scheduled for {}", rem.due_at)
+                        } else {
+                            rem.notes.chars().take(72).collect()
+                        };
+                        let full = if rem.notes.is_empty() {
+                            rem.title.clone()
+                        } else {
+                            format!("{}: {}", rem.title, rem.notes)
+                        };
+                        let _ = win32::show_thought_cloud_anchored(
+                            &app,
+                            win32::ThoughtCloudPayload {
+                                kind: "reminder".to_string(),
+                                title: format!("{} · {}", badge, rem.title.chars().take(42).collect::<String>()),
+                                preview,
+                                full_text: full,
+                                radar_id: None,
+                                reminder_id: Some(rem.id),
+                                app_hint: None,
+                                source: Some(rem.category),
+                            },
+                        );
+                    }
+                    let _ = app.emit("rom://reminders-updated", true);
+                }
+            }
+
+            // 6. Quiet Downloads Folder Watcher (every 15s — spots new PDFs/CSVs/Docs!)
+            if last_download_poll.elapsed().as_secs() >= 15 {
+                last_download_poll = Instant::now();
+                if let Some(dl_dir) = dirs::download_dir() {
+                    if let Ok(entries) = fs::read_dir(&dl_dir) {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name().to_string_lossy().to_string();
+                            if fname.starts_with('.')
+                                || fname.ends_with(".crdownload")
+                                || fname.ends_with(".tmp")
+                                || fname.ends_with(".part")
+                                || seen_downloads.contains(&fname)
+                            {
+                                continue;
+                            }
+                            let path = entry.path();
+                            if !path.is_file() {
+                                continue;
+                            }
+                            seen_downloads.insert(fname.clone());
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let size_kb = entry.metadata().map(|m| m.len() / 1024).unwrap_or(0);
+                            let item = RecentDownloadItem {
+                                file_name: fname.clone(),
+                                full_path: path.to_string_lossy().to_string(),
+                                extension: ext.clone(),
+                                size_kb,
+                                detected_at: Local::now().format("%H:%M").to_string(),
+                            };
+                            if let Ok(mut dl_list) = app.state::<AppState>().recent_downloads.lock() {
+                                dl_list.insert(0, item.clone());
+                                dl_list.truncate(12);
+                                let _ = app.emit("rom://downloads-updated", dl_list.clone());
+                            }
+                            // Gently offer to summarize new documents/PDFs/spreadsheets!
+                            if matches!(ext.as_str(), "pdf" | "docx" | "txt" | "csv" | "md" | "log") {
+                                let _ = win32::show_thought_cloud_anchored(
+                                    &app,
+                                    win32::ThoughtCloudPayload {
+                                        kind: "download".to_string(),
+                                        title: format!("Downloaded · {}", fname.chars().take(40).collect::<String>()),
+                                        preview: format!("{} KB .{} — want me to summarize it?", size_kb, ext),
+                                        full_text: format!("Summarize the file I just downloaded: {}", fname),
+                                        radar_id: None,
+                                        reminder_id: None,
+                                        app_hint: None,
+                                        source: Some("downloads".to_string()),
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

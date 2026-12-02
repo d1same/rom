@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{security, win32};
+use crate::{policy, security, win32};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +61,41 @@ pub struct WorkspaceReviewResult {
     pub ocr_text: String,
     pub image_base64: Option<String>,
     pub black_frame_detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEventSummary {
+    pub subject: String,
+    pub start: String,
+    pub end: String,
+    pub location: String,
+    pub organizer: String,
+    pub is_all_day: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalculatorResult {
+    pub expression: String,
+    pub result: String,
+    pub calculator_opened: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedFileExcerpt {
+    pub file_name: String,
+    pub extension: String,
+    pub size_kb: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeDownloadsResult {
+    pub moved_count: usize,
+    pub summary_lines: Vec<String>,
 }
 
 // =========================================================================
@@ -835,6 +870,473 @@ pub fn scan_workspace_screen(
     })
 }
 
+/// Reads upcoming Calendar meetings/appointments directly from Classic Outlook via local COM (zero cloud auth).
+pub fn read_classic_outlook_calendar(days_ahead: u32) -> Result<Vec<CalendarEventSummary>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let days = days_ahead.clamp(1, 14);
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$days = [int]$env:ROM_CAL_DAYS
+$ol = $null
+try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
+if (-not $ol) {
+  try { $ol = New-Object -ComObject Outlook.Application } catch {}
+}
+if (-not $ol) { Write-Output 'ERR:Classic Outlook is not running.'; exit 0 }
+
+$ns = $ol.GetNamespace('MAPI')
+$cal = $ns.GetDefaultFolder(9)
+if (-not $cal) { Write-Output '[]'; exit 0 }
+
+$startDt = (Get-Date).Date
+$endDt = $startDt.AddDays($days)
+$items = $cal.Items
+$items.Sort('[Start]')
+$items.IncludeRecurrences = $true
+
+$filter = "[Start] >= '" + $startDt.ToString('g') + "' AND [Start] < '" + $endDt.ToString('g') + "'"
+$restricted = $items.Restrict($filter)
+$list = New-Object System.Collections.ArrayList
+
+foreach ($ev in $restricted) {
+  if (-not $ev) { continue }
+  $subj = ($ev.Subject + '').Trim()
+  if (-not $subj) { continue }
+  $st = ''
+  $en = ''
+  try { $st = $ev.Start.ToString('yyyy-MM-dd HH:mm') } catch {}
+  try { $en = $ev.End.ToString('HH:mm') } catch {}
+  [void]$list.Add([PSCustomObject]@{
+    subject = $subj
+    start = $st
+    end = $en
+    location = ($ev.Location + '').Trim()
+    organizer = ($ev.Organizer + '').Trim()
+    isAllDay = [bool]$ev.AllDayEvent
+  })
+  if ($list.Count -ge 20) { break }
+}
+
+if ($list.Count -eq 0) {
+  Write-Output '[]'
+} else {
+  Write-Output (ConvertTo-Json -InputObject @($list) -Depth 3 -Compress)
+}
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_CAL_DAYS", days.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to read Classic Outlook Calendar: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(err) = stdout.strip_prefix("ERR:") {
+            return Err(err.trim().to_string());
+        }
+        if stdout.is_empty() || stdout == "[]" {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str::<Vec<CalendarEventSummary>>(&stdout)
+            .map_err(|e| format!("Could not parse calendar events: {}", e))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = days_ahead;
+        Err("Classic Outlook Calendar is Windows-only.".to_string())
+    }
+}
+
+/// Searches Classic Outlook Inbox & Sent Items locally by keyword/sender/subject (zero cloud auth).
+pub fn search_classic_outlook_emails(
+    query: &str,
+    limit: usize,
+) -> Result<Vec<OutlookEmailSummary>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let q = query.trim();
+        if q.is_empty() {
+            return read_classic_outlook_emails(limit, false);
+        }
+        let max_items = limit.clamp(1, 10);
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$q = ($env:ROM_MAIL_SEARCH_Q + '').Trim().ToLower()
+$max = [int]$env:ROM_MAIL_LIMIT
+$tokens = @($q -split '\s+' | Where-Object { $_.Length -ge 2 })
+
+$ol = $null
+try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
+if (-not $ol) {
+  try { $ol = New-Object -ComObject Outlook.Application } catch {}
+}
+if (-not $ol) { Write-Output 'ERR:Classic Outlook is not running.'; exit 0 }
+
+$ns = $ol.GetNamespace('MAPI')
+$hits = New-Object System.Collections.ArrayList
+
+function Search-Folder($folder, $label) {
+  if (-not $folder) { return }
+  $items = $folder.Items
+  if (-not $items -or $items.Count -eq 0) { return }
+  try { $items.Sort('[ReceivedTime]', $true) } catch {}
+  $scanMax = [Math]::Min(120, $items.Count)
+  for ($i = 1; $i -le $scanMax; $i++) {
+    $it = $items.Item($i)
+    if (-not $it -or $it.Class -ne 43) { continue }
+    $subj = ($it.Subject + '').Trim()
+    $sender = ($it.SenderName + '').Trim()
+    $bodyRaw = ($it.Body + '') -replace '\r?\n+', ' '
+    $bodyShort = ($bodyRaw -replace '\s+', ' ').Trim()
+    if ($bodyShort.Length -gt 260) { $bodyShort = $bodyShort.Substring(0, 260) }
+    $hay = ($subj + ' ' + $sender + ' ' + $bodyShort).ToLower()
+
+    $matched = $true
+    foreach ($tk in $tokens) {
+      if (-not $hay.Contains($tk)) { $matched = $false; break }
+    }
+    if (-not $matched) { continue }
+
+    $recv = ''
+    try { $recv = $it.ReceivedTime.ToString('yyyy-MM-dd HH:mm') } catch {}
+    $storeId = ''
+    try { $storeId = ($folder.StoreID + '') } catch {}
+    [void]$hits.Add([PSCustomObject]@{
+      entryId = ($it.EntryID + '')
+      storeId = $storeId
+      folderName = $label
+      senderName = $sender
+      senderEmail = ($it.SenderEmailAddress + '').Trim()
+      subject = $subj
+      receivedTime = $recv
+      unread = [bool]$it.UnRead
+      preview = $bodyShort
+    })
+    if ($hits.Count -ge $max) { break }
+  }
+}
+
+foreach ($store in $ns.Stores) {
+  try { Search-Folder ($store.GetDefaultFolder(6)) ($store.DisplayName + ' Inbox') } catch {}
+  if ($hits.Count -ge $max) { break }
+}
+if ($hits.Count -lt $max) {
+  try { Search-Folder ($ns.GetDefaultFolder(5)) 'Sent Items' } catch {}
+}
+
+if ($hits.Count -eq 0) {
+  Write-Output '[]'
+} else {
+  Write-Output (ConvertTo-Json -InputObject @($hits) -Depth 3 -Compress)
+}
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_MAIL_SEARCH_Q", q)
+            .env("ROM_MAIL_LIMIT", max_items.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to search Classic Outlook: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(err) = stdout.strip_prefix("ERR:") {
+            return Err(err.trim().to_string());
+        }
+        if stdout.is_empty() || stdout == "[]" {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str::<Vec<OutlookEmailSummary>>(&stdout)
+            .map_err(|e| format!("Could not parse Outlook search results: {}", e))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (query, limit);
+        Err("Classic Outlook search is Windows-only.".to_string())
+    }
+}
+
+/// Hands-on Windows Calculator Assistant:
+/// Validates a clean arithmetic expression, computes the exact result safely, AND opens Windows Calculator
+/// and punches the expression in live so you see it happen right on your desktop!
+pub fn run_calculator_task(raw_expr: &str) -> Result<CalculatorResult, String> {
+    // Normalize common math words/symbols into strict arithmetic chars only (zero injection!)
+    let normalized = raw_expr
+        .replace(',', "")
+        .replace(['×', 'x', 'X'], "*")
+        .replace('÷', "/")
+        .replace('$', "");
+
+    // Convert "X% of Y" or "Y + X%" cleanly if present
+    let expr: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '*' | '/' | '(' | ')' | ' '))
+        .collect::<String>()
+        .trim()
+        .to_string();
+
+    if expr.is_empty() || !expr.chars().any(|c| c.is_ascii_digit()) {
+        return Err("Couldn't find a valid math expression to calculate.".to_string());
+    }
+    if expr.len() > 80 {
+        return Err("Math expression is too long.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        // Safe DataTable.Compute evaluates pure arithmetic with ZERO PowerShell code execution!
+        let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$expr = ($env:ROM_CALC_EXPR + '').Trim()
+$dt = New-Object System.Data.DataTable
+$val = $dt.Compute($expr, '')
+if ($null -eq $val) { Write-Output 'ERR:Invalid math expression.'; exit 0 }
+$numStr = [string]$val
+
+# Launch Windows Calculator and punch the math in live so the user sees it!
+Start-Process calc.exe
+Start-Sleep -Milliseconds 650
+$wshell = New-Object -ComObject WScript.Shell
+$focused = $wshell.AppActivate('Calculator')
+if ($focused) {
+  Start-Sleep -Milliseconds 180
+  $keys = $expr.Replace(' ', '').Replace('+', '{+}').Replace('(', '{(}').Replace(')', '{)}')
+  $wshell.SendKeys('{ESC}' + $keys + '=')
+}
+Write-Output ("OK:" + $numStr + "|OPENED:" + $(if ($focused) { '1' } else { '0' }))
+"#;
+
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("ROM_CALC_EXPR", &expr)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Calculator task failed: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(err) = stdout.strip_prefix("ERR:") {
+            return Err(err.trim().to_string());
+        }
+        let mut result_str = String::new();
+        let mut opened = false;
+        if let Some(rest) = stdout.strip_prefix("OK:") {
+            let mut parts = rest.split("|OPENED:");
+            result_str = parts.next().unwrap_or("").trim().to_string();
+            opened = parts.next().unwrap_or("0").trim() == "1";
+        }
+        if result_str.is_empty() {
+            return Err("Could not evaluate that math expression.".to_string());
+        }
+        Ok(CalculatorResult {
+            expression: expr,
+            result: result_str,
+            calculator_opened: opened,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Calculator automation is Windows-only.".to_string())
+    }
+}
+
+/// Reads and extracts clean text from the newest (or matching) file in `%USERPROFILE%\Downloads`.
+/// Strictly read-only, validated by `policy::validate_safe_user_file_path` and scrubbed of secrets!
+pub fn read_recent_download_text(query: Option<&str>) -> Result<DownloadedFileExcerpt, String> {
+    let dl_dir = dirs::download_dir().ok_or_else(|| "Downloads folder not found.".to_string())?;
+    let needle = query.unwrap_or("").trim().to_lowercase();
+
+    let mut files: Vec<(std::time::SystemTime, PathBuf, String, u64)> = Vec::new();
+    let entries = fs::read_dir(&dl_dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') || fname.ends_with(".crdownload") || fname.ends_with(".tmp") {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "txt" | "md" | "csv" | "log" | "json" | "xml" | "html" | "docx" | "pdf"
+        ) {
+            continue;
+        }
+        if !needle.is_empty() && !fname.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let size_kb = meta.map(|m| m.len() / 1024).unwrap_or(0);
+        files.push((modified, p, fname, size_kb));
+    }
+
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let (_, path, fname, size_kb) = files
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No readable downloaded document (PDF, DOCX, TXT, CSV, LOG) found in Downloads.".to_string())?;
+
+    policy::validate_safe_user_file_path(&path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let extracted = if matches!(ext.as_str(), "txt" | "md" | "csv" | "log" | "json" | "xml" | "html") {
+        let raw = fs::read(&path).map_err(|e| e.to_string())?;
+        let capped = &raw[..raw.len().min(200 * 1024)];
+        String::from_utf8_lossy(capped).to_string()
+    } else if ext == "docx" {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let ps = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($env:ROM_DOC_PATH)
+$entry = $zip.GetEntry('word/document.xml')
+if ($entry) {
+  $sr = New-Object System.IO.StreamReader($entry.Open())
+  $xml = $sr.ReadToEnd()
+  $sr.Close()
+  $zip.Dispose()
+  $plain = ($xml -replace '<[^>]+>', ' ') -replace '\s+', ' '
+  Write-Output $plain.Trim()
+} else { $zip.Dispose() }
+"#;
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                .env("ROM_DOC_PATH", path.to_string_lossy().as_ref())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| e.to_string())?;
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        #[cfg(not(target_os = "windows"))]
+        String::new()
+    } else {
+        // Basic text stream extraction for text-based PDFs (safe, offline, zero external deps)
+        let raw = fs::read(&path).map_err(|e| e.to_string())?;
+        let capped = &raw[..raw.len().min(600 * 1024)];
+        let lossy = String::from_utf8_lossy(capped);
+        let re = Regex::new(r#"\(([A-Za-z0-9 ,.;:!?$%@#&/'"\-_]{3,160})\)"#).unwrap();
+        let mut chunks = Vec::new();
+        for cap in re.captures_iter(&lossy) {
+            if let Some(m) = cap.get(1) {
+                chunks.push(m.as_str().trim());
+                if chunks.len() >= 180 {
+                    break;
+                }
+            }
+        }
+        if chunks.is_empty() {
+            "This PDF appears to be a scanned/compressed image PDF. Open it on screen and ask Rom to \"look at my screen\" to read it with Vision!".to_string()
+        } else {
+            chunks.join(" ")
+        }
+    };
+
+    let safe_text: String = policy::redact_sensitive_text(&extracted)
+        .chars()
+        .take(3600)
+        .collect();
+
+    Ok(DownloadedFileExcerpt {
+        file_name: fname,
+        extension: ext,
+        size_kb,
+        text: safe_text,
+    })
+}
+
+/// Safely organizes loose top-level files in `%USERPROFILE%\Downloads` into neat category folders.
+/// Strictly enforces Tier-0 safety: NEVER deletes files, NEVER overwrites, ONLY touches `%USERPROFILE%\Downloads`.
+pub fn organize_downloads_safe() -> Result<OrganizeDownloadsResult, String> {
+    let dl_dir = dirs::download_dir().ok_or_else(|| "Downloads folder not found.".to_string())?;
+    policy::validate_safe_user_file_path(&dl_dir)?;
+
+    let mut moved_count = 0usize;
+    let mut bucket_counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+
+    let entries = fs::read_dir(&dl_dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.')
+            || fname.ends_with(".crdownload")
+            || fname.ends_with(".tmp")
+            || fname.ends_with(".part")
+            || fname.eq_ignore_ascii_case("desktop.ini")
+        {
+            continue;
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let bucket: &'static str = match ext.as_str() {
+            "pdf" | "doc" | "docx" | "txt" | "md" | "rtf" | "ppt" | "pptx" => "Documents",
+            "xls" | "xlsx" | "csv" => "Spreadsheets",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => "Images",
+            "zip" | "7z" | "rar" | "tar" | "gz" => "Archives",
+            "exe" | "msi" | "msix" | "iso" => "Installers",
+            "mp4" | "mkv" | "mov" | "mp3" | "wav" | "m4a" => "Media",
+            _ => continue,
+        };
+
+        let dest_dir = dl_dir.join(bucket);
+        policy::validate_safe_user_file_path(&dest_dir)?;
+        let _ = fs::create_dir_all(&dest_dir);
+
+        let mut dest = dest_dir.join(&fname);
+        if dest.exists() {
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let suffix = chrono::Local::now().format("%H%M%S");
+            dest = dest_dir.join(format!("{}_{}.{}", stem, suffix, ext));
+        }
+        if fs::rename(&src, &dest).is_ok() {
+            moved_count += 1;
+            *bucket_counts.entry(bucket).or_insert(0) += 1;
+        }
+    }
+
+    let summary_lines = bucket_counts
+        .into_iter()
+        .map(|(folder, cnt)| format!("{}: {} file{}", folder, cnt, if cnt == 1 { "" } else { "s" }))
+        .collect();
+
+    Ok(OrganizeDownloadsResult {
+        moved_count,
+        summary_lines,
+    })
+}
+
 /// Focuses the exact app that sent a notification (or launches it if minimized/closed).
 /// Smartly detects Classic Outlook (`OUTLOOK.EXE`) vs New Outlook (`olk.exe`) and opens the exact email message!
 pub fn open_notification_app(
@@ -999,6 +1501,9 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
     let raw = query.trim();
     if raw.is_empty() {
         return Err("Tell Rom which app or tool to open.".to_string());
+    }
+    if policy::is_forbidden_system_command(raw) {
+        return Err("Blocked by Rom's OS Safety Policy: Registry and sensitive Windows system changes are disabled.".to_string());
     }
     let low = raw.to_lowercase();
 

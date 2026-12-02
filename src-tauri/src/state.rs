@@ -58,6 +58,16 @@ pub struct RecentActivityItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RecentDownloadItem {
+    pub file_name: String,
+    pub full_path: String,
+    pub extension: String,
+    pub size_kb: u64,
+    pub detected_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RomSettings {
     pub skin: String,
     pub theme: String, // "obsidian_sage" | "carbon_amber" | "nordic_slate" | "espresso_copper" | "monochrome_ink" | "paper_light"
@@ -88,6 +98,8 @@ pub struct RomSettings {
     pub memory_enabled: bool,
     pub memory_auto_learn: bool,
     pub auto_web_search: bool,
+    pub screen_recall_enabled: bool,
+    pub screen_recall_days: u32,
     pub user_style_samples: Vec<String>,
     pub known_clients: Vec<String>,
     pub rabbit_hole_minutes: u32,
@@ -133,6 +145,8 @@ impl Default for RomSettings {
             memory_enabled: true,
             memory_auto_learn: true,
             auto_web_search: true,
+            screen_recall_enabled: true,
+            screen_recall_days: 7,
             user_style_samples: Vec::new(),
             known_clients: Vec::new(),
             rabbit_hole_minutes: 25,
@@ -159,6 +173,7 @@ pub struct AppState {
     pub active_context: Mutex<Option<ActiveWindowContext>>,
     pub last_work_anchor: Mutex<Option<ContextAnchor>>,
     pub recent_activity: Mutex<Vec<RecentActivityItem>>,
+    pub recent_downloads: Mutex<Vec<RecentDownloadItem>>,
 }
 
 impl AppState {
@@ -175,6 +190,7 @@ impl AppState {
             active_context: Mutex::new(None),
             last_work_anchor: Mutex::new(None),
             recent_activity: Mutex::new(Vec::new()),
+            recent_downloads: Mutex::new(Vec::new()),
         }
     }
 }

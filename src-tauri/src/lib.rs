@@ -5,6 +5,7 @@ mod engine;
 mod observer;
 mod ocr;
 mod ollama;
+mod policy;
 mod security;
 mod state;
 mod tray;
@@ -1041,6 +1042,120 @@ async fn scan_workspace_screen(
 }
 
 #[tauri::command]
+async fn read_classic_outlook_calendar(
+    days_ahead: Option<u32>,
+) -> Result<Vec<actions::CalendarEventSummary>, String> {
+    let d = days_ahead.unwrap_or(2);
+    tokio::task::spawn_blocking(move || actions::read_classic_outlook_calendar(d))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn search_classic_outlook_emails(
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<actions::OutlookEmailSummary>, String> {
+    let lim = limit.unwrap_or(6);
+    tokio::task::spawn_blocking(move || actions::search_classic_outlook_emails(&query, lim))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_calculator_task(expression: String) -> Result<actions::CalculatorResult, String> {
+    tokio::task::spawn_blocking(move || actions::run_calculator_task(&expression))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn arrange_windows_side_by_side(
+    app: AppHandle,
+    left_query: String,
+    right_query: String,
+) -> Result<String, String> {
+    win32::arrange_windows_side_by_side(&app, &left_query, &right_query)
+}
+
+#[tauri::command]
+async fn read_recent_download_text(
+    query: Option<String>,
+) -> Result<actions::DownloadedFileExcerpt, String> {
+    tokio::task::spawn_blocking(move || actions::read_recent_download_text(query.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn organize_downloads_safe() -> Result<actions::OrganizeDownloadsResult, String> {
+    tokio::task::spawn_blocking(actions::organize_downloads_safe)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn search_screen_recall(query: String, limit: Option<usize>) -> Result<Vec<db::ScreenRecallEntry>, String> {
+    db::search_screen_recall(&query, limit.unwrap_or(8))
+}
+
+#[tauri::command]
+fn clear_screen_recall() -> Result<(), String> {
+    db::clear_screen_recall()
+}
+
+#[tauri::command]
+fn get_screen_recall_stats() -> Result<db::ScreenRecallStats, String> {
+    db::get_screen_recall_stats()
+}
+
+#[tauri::command]
+fn add_reminder(
+    app: AppHandle,
+    title: String,
+    notes: Option<String>,
+    category: Option<String>,
+    due_at: String,
+    repeat_rule: Option<String>,
+) -> Result<db::ReminderItem, String> {
+    let item = db::add_reminder(
+        &title,
+        notes.as_deref().unwrap_or(""),
+        category.as_deref().unwrap_or("personal"),
+        &due_at,
+        repeat_rule.as_deref().unwrap_or("none"),
+    )?;
+    let _ = app.emit("rom://reminders-updated", true);
+    Ok(item)
+}
+
+#[tauri::command]
+fn list_reminders(include_completed: Option<bool>) -> Result<Vec<db::ReminderItem>, String> {
+    db::list_reminders(include_completed.unwrap_or(false))
+}
+
+#[tauri::command]
+fn complete_reminder(app: AppHandle, id: i64, completed: bool) -> Result<(), String> {
+    db::complete_reminder(id, completed)?;
+    let _ = app.emit("rom://reminders-updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+fn snooze_reminder(app: AppHandle, id: i64, minutes: Option<i64>) -> Result<String, String> {
+    let next = db::snooze_reminder(id, minutes.unwrap_or(15))?;
+    let _ = app.emit("rom://reminders-updated", true);
+    Ok(next)
+}
+
+#[tauri::command]
+fn delete_reminder(app: AppHandle, id: i64) -> Result<(), String> {
+    db::delete_reminder(id)?;
+    let _ = app.emit("rom://reminders-updated", true);
+    Ok(())
+}
+
+#[tauri::command]
 fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
     actions::launch_app_or_tool(&query)
 }
@@ -1298,6 +1413,20 @@ pub fn run() {
             open_classic_outlook_by_id,
             create_classic_outlook_draft,
             scan_workspace_screen,
+            read_classic_outlook_calendar,
+            search_classic_outlook_emails,
+            run_calculator_task,
+            arrange_windows_side_by_side,
+            read_recent_download_text,
+            organize_downloads_safe,
+            search_screen_recall,
+            clear_screen_recall,
+            get_screen_recall_stats,
+            add_reminder,
+            list_reminders,
+            complete_reminder,
+            snooze_reminder,
+            delete_reminder,
             launch_app_or_tool,
             control_teams_call,
             run_safe_net_diag,

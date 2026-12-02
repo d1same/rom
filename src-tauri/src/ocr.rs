@@ -185,6 +185,7 @@ pub fn spawn_pinned_ocr_watcher(app: AppHandle) {
                                             preview: preview.chars().take(72).collect(),
                                             full_text: format!("{}: {}", title, preview),
                                             radar_id: saved_item.ok().map(|i| i.id),
+                                            reminder_id: None,
                                             app_hint: Some("halo".to_string()),
                                             source: Some("halo".to_string()),
                                         },

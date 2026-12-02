@@ -124,6 +124,8 @@ export interface RomSettings {
   memoryEnabled: boolean;
   memoryAutoLearn: boolean;
   autoWebSearch: boolean;
+  screenRecallEnabled: boolean;
+  screenRecallDays: number;
   userStyleSamples: string[];
   knownClients: string[];
   rabbitHoleMinutes: number;
@@ -333,6 +335,60 @@ export interface WorkspaceReviewResult {
   ocrText: string;
   imageBase64: string | null;
   blackFrameDetected: boolean;
+}
+
+export interface CalendarEventSummary {
+  subject: string;
+  start: string;
+  end: string;
+  location: string;
+  organizer: string;
+  isAllDay: boolean;
+}
+
+export interface CalculatorResult {
+  expression: string;
+  result: string;
+  calculatorOpened: boolean;
+}
+
+export interface DownloadedFileExcerpt {
+  fileName: string;
+  extension: string;
+  sizeKb: number;
+  text: string;
+}
+
+export interface OrganizeDownloadsResult {
+  movedCount: number;
+  summaryLines: string[];
+}
+
+export interface ScreenRecallEntry {
+  id: number;
+  appName: string;
+  windowTitle: string;
+  client: string | null;
+  extractedText: string;
+  capturedAt: string;
+}
+
+export interface ScreenRecallStats {
+  totalSnapshots: number;
+  oldestAt: string | null;
+  newestAt: string | null;
+}
+
+export interface ReminderItem {
+  id: number;
+  title: string;
+  notes: string;
+  category: "work" | "personal";
+  dueAt: string;
+  repeatRule: string;
+  fired: boolean;
+  completed: boolean;
+  createdAt: string;
 }
 
 export interface ActiveWindowCapture {

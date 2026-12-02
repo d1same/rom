@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Check,
+  Clock,
   Cloud,
   ExternalLink,
+  FileText,
   MessageSquare,
   Sparkles,
   Volume2,
@@ -14,20 +16,23 @@ import {
   DEFAULT_SETTINGS,
   acceptThoughtCloud,
   completeRadarItem,
+  completeReminder,
   getSettings,
   hideThoughtCloud,
   onRomEvent,
   openNotificationApp,
+  snoozeReminder,
   speakText,
 } from "../lib/tauriApi";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
 
 interface ThoughtCloudPayload {
-  kind: string; // "clipboard" | "notification" | "monitor" | "hint" | "update"
+  kind: string; // "clipboard" | "notification" | "reminder" | "download" | "monitor" | "hint" | "update"
   title: string;
   preview: string;
   fullText: string;
   radarId?: number | null;
+  reminderId?: number | null;
   appHint?: string | null;
   source?: string | null;
 }
@@ -62,9 +67,11 @@ export const ThoughtCloudApp: React.FC = () => {
     const ms =
       cloud.kind === "monitor"
         ? 3500
-        : cloud.kind === "notification"
-          ? 10000
-          : 7000;
+        : cloud.kind === "reminder"
+          ? 20000
+          : cloud.kind === "notification"
+            ? 10000
+            : 8000;
     timerRef.current = window.setTimeout(() => {
       setCloud(null);
       void hideThoughtCloud();
@@ -107,6 +114,18 @@ export const ThoughtCloudApp: React.FC = () => {
           <div className="flex items-center gap-1.5 min-w-0">
             {cloud.kind === "notification" ? (
               <Bell
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: "var(--rom-accent)" }}
+                strokeWidth={1.75}
+              />
+            ) : cloud.kind === "reminder" ? (
+              <Clock
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: "var(--rom-accent)" }}
+                strokeWidth={1.75}
+              />
+            ) : cloud.kind === "download" ? (
+              <FileText
                 className="w-3.5 h-3.5 shrink-0"
                 style={{ color: "var(--rom-accent)" }}
                 strokeWidth={1.75}
@@ -197,6 +216,76 @@ export const ThoughtCloudApp: React.FC = () => {
                 Done
               </button>
             )}
+          </div>
+        )}
+
+        {cloud.kind === "reminder" && (
+          <div className="flex items-center gap-1 pt-0.5 flex-wrap">
+            {cloud.reminderId != null && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = cloud.reminderId!;
+                  setCloud(null);
+                  await completeReminder(id, true);
+                  await hideThoughtCloud();
+                }}
+                className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+              >
+                <Check className="w-2.5 h-2.5" strokeWidth={2} />
+                Done
+              </button>
+            )}
+            {cloud.reminderId != null && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = cloud.reminderId!;
+                  setCloud(null);
+                  await snoozeReminder(id, 15);
+                  await hideThoughtCloud();
+                }}
+                className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+              >
+                <Clock className="w-2.5 h-2.5" strokeWidth={1.75} />
+                Snooze 15m
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void speakText(`Reminder: ${cloud.fullText}`)}
+              title="Read aloud"
+              className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] cursor-pointer"
+            >
+              <Volume2 className="w-2.5 h-2.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
+
+        {cloud.kind === "download" && (
+          <div className="flex items-center gap-1.5 pt-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                const txt = cloud.fullText;
+                setCloud(null);
+                void acceptThoughtCloud("ask", txt);
+              }}
+              className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+            >
+              <Sparkles className="w-2.5 h-2.5" strokeWidth={1.75} />
+              Summarize
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCloud(null);
+                void hideThoughtCloud();
+              }}
+              className="rom-btn px-2 py-0.5 text-[10px] cursor-pointer"
+            >
+              Later
+            </button>
           </div>
         )}
 

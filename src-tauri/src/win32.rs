@@ -281,6 +281,7 @@ pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
                     preview,
                     full_text: String::new(),
                     radar_id: None,
+                    reminder_id: None,
                     app_hint: None,
                     source: None,
                 },
@@ -1377,6 +1378,148 @@ pub fn move_rom_to_monitor(app: &AppHandle, monitor_index: usize) -> Result<Moni
     Ok(info)
 }
 
+/// Captures the active foreground window rectangle as raw PNG bytes for fast local WinRT OCR Screen Recall.
+pub fn capture_foreground_window_png() -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
+        let mut rect = RECT::default();
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
+                return None;
+            }
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return None;
+            }
+        }
+        let w = (rect.right - rect.left).clamp(160, 2560);
+        let h = (rect.bottom - rect.top).clamp(120, 1440);
+        let cap = capture_screen_region(rect.left, rect.top, w, h).ok()?;
+        if cap.black_frame_detected {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(&cap.image_base64)
+            .ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Arranges two open desktop apps cleanly side-by-side (50% left / 50% right) on Rom's current monitor!
+pub fn arrange_windows_side_by_side(
+    app: &AppHandle,
+    left_query: &str,
+    right_query: &str,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
+            SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER, SW_RESTORE,
+        };
+
+        let find_hwnd = |needle: &str| -> Option<(HWND, String)> {
+            struct Ctx {
+                needle: String,
+                found: Option<(HWND, String)>,
+            }
+            unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let len = GetWindowTextLengthW(hwnd);
+                if len <= 0 {
+                    return BOOL(1);
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                let title = String::from_utf16_lossy(&buf[..copied as usize]);
+                let low = title.to_lowercase();
+                if low.starts_with("rom") {
+                    return BOOL(1);
+                }
+                let ctx = &mut *(lparam.0 as *mut Ctx);
+                if low.contains(&ctx.needle) {
+                    ctx.found = Some((hwnd, title));
+                    return BOOL(0);
+                }
+                BOOL(1)
+            }
+            let mut ctx = Ctx {
+                needle: needle.trim().to_lowercase(),
+                found: None,
+            };
+            unsafe {
+                let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+            }
+            ctx.found
+        };
+
+        let mon = app
+            .get_webview_window("mascot")
+            .and_then(|m| m.current_monitor().ok().flatten())
+            .ok_or_else(|| "Could not determine active monitor.".to_string())?;
+        let scale = mon.scale_factor().max(1.0);
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let taskbar = (44.0 * scale).round() as i32;
+        let half_w = (mon_size.width as i32) / 2;
+        let full_h = (mon_size.height as i32 - taskbar).max(400);
+
+        let left_hit = find_hwnd(left_query);
+        let right_hit = find_hwnd(right_query);
+
+        let mut moved = Vec::new();
+        if let Some((hwnd, title)) = left_hit {
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(hwnd, None, mon_pos.x, mon_pos.y, half_w, full_h, SWP_NOZORDER);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            moved.push(format!("Left: {}", title.chars().take(36).collect::<String>()));
+        }
+        if let Some((hwnd, title)) = right_hit {
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    mon_pos.x + half_w,
+                    mon_pos.y,
+                    mon_size.width as i32 - half_w,
+                    full_h,
+                    SWP_NOZORDER,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+            moved.push(format!("Right: {}", title.chars().take(36).collect::<String>()));
+        }
+
+        if moved.is_empty() {
+            return Err(format!(
+                "Couldn't find open windows matching \"{}\" or \"{}\".",
+                left_query, right_query
+            ));
+        }
+        Ok(format!("Arranged side-by-side — {}", moved.join(" | ")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, left_query, right_query);
+        Err("Window arrangement is Windows-only.".to_string())
+    }
+}
+
 /// Smart Multi-Monitor Screen Capture:
 /// - If `monitor_index` (1-based) is provided, captures that exact monitor.
 /// - Otherwise automatically captures WHICHEVER monitor Rom is currently sitting on — so moving Rom
@@ -1425,11 +1568,12 @@ pub fn capture_last_work_window(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThoughtCloudPayload {
-    pub kind: String,     // "clipboard" | "notification" | "monitor" | "hint" | "update"
+    pub kind: String,     // "clipboard" | "notification" | "reminder" | "download" | "monitor" | "hint" | "update"
     pub title: String,
     pub preview: String,
     pub full_text: String,
     pub radar_id: Option<i64>,
+    pub reminder_id: Option<i64>,
     pub app_hint: Option<String>,
     pub source: Option<String>,
 }
@@ -1455,7 +1599,11 @@ pub fn show_thought_cloud_anchored(app: &AppHandle, payload: ThoughtCloudPayload
         return Ok(());
     }
 
-    let cloud_h = if payload.kind == "notification" { 132.0 } else { 114.0 };
+    let cloud_h = if payload.kind == "notification" || payload.kind == "reminder" {
+        134.0
+    } else {
+        114.0
+    };
     place_window_snug_near_mascot(&mascot, &cloud, 324.0, cloud_h, true);
 
     let stealth = app
@@ -1576,6 +1724,7 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                                         preview,
                                         full_text: trimmed.clone(),
                                         radar_id: None,
+                                        reminder_id: None,
                                         app_hint: None,
                                         source: None,
                                     },

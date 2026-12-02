@@ -36,7 +36,9 @@ import type {
   ModelProgressEvent,
   OllamaStatus,
   PopupStyle,
+  ReminderItem,
   RomSettings,
+  ScreenRecallStats,
   SettingsSection,
   SkinId,
   SttProgressEvent,
@@ -50,25 +52,32 @@ import type {
 } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  addReminder,
   autoSetupLocalAi,
   checkForUpdates,
   checkOllamaStatus,
+  clearScreenRecall,
+  completeReminder,
+  deleteReminder,
   getActiveContext,
   getAppVersion,
   getContextAnchor,
   getHardwareProfile,
   getModelProgress,
+  getScreenRecallStats,
   getSettings,
   getSttStatus,
   hideSettingsWindow,
   installUpdate,
   installWhisperStt,
   inspectTargetWindow,
+  listReminders,
   minimizeSettingsWindow,
   onRomEvent,
   openExternalUrl,
   pullLocalModel,
   setMascotState,
+  snoozeReminder,
   startRegionSnip,
   unloadOllamaModel,
   updateSettings,
@@ -155,7 +164,14 @@ export const SettingsHubApp: React.FC = () => {
 
   // Sub-views for Memory & Today
   const [memorySub, setMemorySub] = useState<"memory" | "vault">("memory");
-  const [todaySub, setTodaySub] = useState<"radar" | "calls" | "recap">("radar");
+  const [todaySub, setTodaySub] = useState<"radar" | "reminders" | "calls" | "recap">("radar");
+
+  // Screen Recall & Reminders state
+  const [recallStats, setRecallStats] = useState<ScreenRecallStats | null>(null);
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [newRemTitle, setNewRemTitle] = useState("");
+  const [newRemMinutes, setNewRemMinutes] = useState("30");
+  const [newRemCat, setNewRemCat] = useState<"work" | "personal">("personal");
 
   // Interactive controls state
   const [previewState, setPreviewState] = useState<MascotState>("idle");
@@ -180,16 +196,20 @@ export const SettingsHubApp: React.FC = () => {
   const [inspection, setInspection] = useState<WindowInspection | null>(null);
 
   const refreshDiagnostics = useCallback(async () => {
-    const [hw, ol, ctx, anchor, stt] = await Promise.all([
+    const [hw, ol, ctx, anchor, stt, rStats, rems] = await Promise.all([
       getHardwareProfile(),
       checkOllamaStatus(),
       getActiveContext(),
       getContextAnchor(),
       getSttStatus(),
+      getScreenRecallStats(),
+      listReminders(false),
     ]);
     setHardware(hw);
     setOllama(ol);
     setSttStatus(stt);
+    setRecallStats(rStats);
+    setReminders(rems);
     if (ctx) setActiveContext(ctx);
     if (anchor) setContextAnchor(anchor);
   }, []);
@@ -249,6 +269,9 @@ export const SettingsHubApp: React.FC = () => {
     void onRomEvent<boolean>("rom://trigger-update-check", () => {
       setSection("updates");
       void runUpdateCheck();
+    }).then((u) => unlisteners.push(u));
+    void onRomEvent<boolean>("rom://reminders-updated", () => {
+      void listReminders(false).then(setReminders);
     }).then((u) => unlisteners.push(u));
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1189,8 +1212,9 @@ export const SettingsHubApp: React.FC = () => {
                     {(
                       [
                         { id: "radar", label: "Priorities", icon: <Compass className="w-3.5 h-3.5" /> },
+                        { id: "reminders", label: "Reminders", icon: <Clock className="w-3.5 h-3.5" /> },
                         { id: "calls", label: "Calls", icon: <PhoneCall className="w-3.5 h-3.5" /> },
-                        { id: "recap", label: "Recap", icon: <Clock className="w-3.5 h-3.5" /> },
+                        { id: "recap", label: "Recap", icon: <Archive className="w-3.5 h-3.5" /> },
                       ] as const
                     ).map((t) => (
                       <button
@@ -1220,6 +1244,114 @@ export const SettingsHubApp: React.FC = () => {
                     onClearAnchor={() => setContextAnchor(null)}
                     onJumpToCalls={() => setTodaySub("calls")}
                   />
+                ) : todaySub === "reminders" ? (
+                  <section className="rom-panel p-3.5 space-y-3">
+                    <div className="flex gap-1.5">
+                      <input
+                        value={newRemTitle}
+                        onChange={(e) => setNewRemTitle(e.target.value)}
+                        placeholder="Add a work or personal reminder..."
+                        className="rom-input flex-1 px-2.5 py-1.5 text-xs select-text"
+                      />
+                      <select
+                        value={newRemMinutes}
+                        onChange={(e) => setNewRemMinutes(e.target.value)}
+                        className="rom-input px-2 py-1.5 text-xs"
+                      >
+                        <option value="15">In 15m</option>
+                        <option value="30">In 30m</option>
+                        <option value="60">In 1 hr</option>
+                        <option value="180">In 3 hrs</option>
+                        <option value="1440">Tomorrow</option>
+                      </select>
+                      <select
+                        value={newRemCat}
+                        onChange={(e) => setNewRemCat(e.target.value as "work" | "personal")}
+                        className="rom-input px-2 py-1.5 text-xs"
+                      >
+                        <option value="personal">Personal</option>
+                        <option value="work">Work</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!newRemTitle.trim()) return;
+                          const d = new Date(Date.now() + Number(newRemMinutes) * 60000);
+                          const pad = (n: number) => String(n).padStart(2, "0");
+                          const dueAt = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+                          await addReminder({ title: newRemTitle.trim(), category: newRemCat, dueAt });
+                          setNewRemTitle("");
+                          setReminders(await listReminders(false));
+                        }}
+                        className="rom-btn-primary px-3 py-1.5 text-xs cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+
+                    {reminders.length === 0 ? (
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-xs py-4 text-center">
+                        No active reminders. You can also just tell Rom &ldquo;remind me at 5pm to...&rdquo;
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {reminders.map((r) => (
+                          <div
+                            key={r.id}
+                            style={{ backgroundColor: "var(--rom-bg-input)", borderColor: "var(--rom-border)" }}
+                            className="rounded-[5px] border px-3 py-2 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  style={{ backgroundColor: "var(--rom-accent-soft)", color: "var(--rom-accent)" }}
+                                  className="rounded-[3px] px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                                >
+                                  {r.category}
+                                </span>
+                                <span className="font-mono text-[10px]" style={{ color: "var(--rom-text-muted)" }}>
+                                  {r.dueAt}
+                                </span>
+                              </div>
+                              <div className="text-xs font-medium truncate mt-0.5">{r.title}</div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await snoozeReminder(r.id, 15);
+                                  setReminders(await listReminders(false));
+                                }}
+                                className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
+                              >
+                                +15m
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await completeReminder(r.id, true);
+                                  setReminders(await listReminders(false));
+                                }}
+                                className="rom-btn-primary px-2 py-1 text-[10px] cursor-pointer"
+                              >
+                                Done
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await deleteReminder(r.id);
+                                  setReminders(await listReminders(false));
+                                }}
+                                className="p-1 text-[var(--rom-text-muted)] hover:text-rose-300 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
                 ) : (
                   <VaultTab initialSubTab={todaySub} />
                 )}
@@ -1516,7 +1648,7 @@ export const SettingsHubApp: React.FC = () => {
                   {updErr && <div className="text-[11px] text-rose-300">{updErr}</div>}
                 </section>
 
-                {/* Stealth on Screen Share */}
+                {/* Stealth on Screen Share & Local Screen Recall Privacy */}
                 <section className="rom-panel p-3.5 space-y-3">
                   <label className="flex items-center justify-between gap-4 cursor-pointer">
                     <div className="flex items-center gap-2.5">
@@ -1535,6 +1667,47 @@ export const SettingsHubApp: React.FC = () => {
                       className="accent-emerald-400 w-4 h-4 cursor-pointer shrink-0"
                     />
                   </label>
+
+                  <div className="pt-2.5 border-t border-[var(--rom-border)] space-y-2">
+                    <label className="flex items-center justify-between gap-4 cursor-pointer">
+                      <div>
+                        <div className="font-semibold">
+                          Local Screen Recall ({recallStats?.totalSnapshots ?? 0} snapshots indexed)
+                        </div>
+                        <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                          Quietly remembers what you saw across apps (100% local SQLite, auto-pauses on password managers, banking &amp; Incognito)
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.screenRecallEnabled}
+                        onChange={(e) => void patch({ screenRecallEnabled: e.target.checked })}
+                        className="accent-emerald-400 w-4 h-4 cursor-pointer shrink-0"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <select
+                        value={String(settings.screenRecallDays || 7)}
+                        onChange={(e) => void patch({ screenRecallDays: Number(e.target.value) })}
+                        className="rom-input px-2.5 py-1 text-[11px]"
+                      >
+                        <option value="3">Keep 3 days</option>
+                        <option value="7">Keep 7 days (Default)</option>
+                        <option value="14">Keep 14 days</option>
+                        <option value="30">Keep 30 days</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await clearScreenRecall();
+                          setRecallStats(await getScreenRecallStats());
+                        }}
+                        className="rom-btn px-2.5 py-1 text-[11px] hover:text-rose-300 cursor-pointer"
+                      >
+                        Clear Recall History
+                      </button>
+                    </div>
+                  </div>
                 </section>
 
                 {/* Wrong-Client / Tenant Guardrail */}

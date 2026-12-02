@@ -1,4 +1,4 @@
-use chrono::Local;
+use chrono::{Duration as ChronoDuration, Local};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -233,6 +233,43 @@ pub fn init_db() -> Result<(), String> {
             INSERT INTO rom_memory_fts(rowid, category, title, content, client, tags)
             VALUES (new.id, new.category, new.title, new.content, COALESCE(new.client, ''), new.tags);
         END;
+
+        CREATE TABLE IF NOT EXISTS screen_recall (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_name TEXT NOT NULL,
+            window_title TEXT NOT NULL,
+            client TEXT,
+            extracted_text TEXT NOT NULL,
+            captured_at TEXT NOT NULL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS screen_recall_fts USING fts5(
+            app_name, window_title, client, extracted_text,
+            content='screen_recall',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS screen_recall_ai AFTER INSERT ON screen_recall BEGIN
+            INSERT INTO screen_recall_fts(rowid, app_name, window_title, client, extracted_text)
+            VALUES (new.id, new.app_name, new.window_title, COALESCE(new.client, ''), new.extracted_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS screen_recall_ad AFTER DELETE ON screen_recall BEGIN
+            INSERT INTO screen_recall_fts(screen_recall_fts, rowid, app_name, window_title, client, extracted_text)
+            VALUES ('delete', old.id, old.app_name, old.window_title, COALESCE(old.client, ''), old.extracted_text);
+        END;
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'personal',
+            due_at TEXT NOT NULL,
+            repeat_rule TEXT NOT NULL DEFAULT 'none',
+            fired INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
         "#,
     )
     .map_err(|e| e.to_string())?;
@@ -1140,4 +1177,327 @@ pub fn get_memory_stats() -> Result<MemoryStats, String> {
         total_recalls,
         glossary_terms,
     })
+}
+
+// =========================================================================
+// LOCAL SCREEN RECALL TIMELINE (ROLLING FTS5 SEARCH, AUTO-PRUNED)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRecallEntry {
+    pub id: i64,
+    pub app_name: String,
+    pub window_title: String,
+    pub client: Option<String>,
+    pub extracted_text: String,
+    pub captured_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRecallStats {
+    pub total_snapshots: i64,
+    pub oldest_at: Option<String>,
+    pub newest_at: Option<String>,
+}
+
+pub fn record_screen_recall(
+    app_name: &str,
+    window_title: &str,
+    client: Option<&str>,
+    extracted_text: &str,
+    retention_days: u32,
+) -> Result<(), String> {
+    let clean_text = extracted_text.trim();
+    if clean_text.len() < 24 {
+        return Ok(());
+    }
+    let conn = open_conn()?;
+    let now = Local::now();
+    let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
+
+    // Skip duplicate back-to-back snapshot of the same window with near-identical text
+    let last_same: Option<(String, String)> = conn
+        .query_row(
+            "SELECT window_title, extracted_text FROM screen_recall ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    if let Some((prev_title, prev_text)) = last_same {
+        if prev_title == window_title {
+            let prefix_a: String = prev_text.chars().take(120).collect();
+            let prefix_b: String = clean_text.chars().take(120).collect();
+            if prefix_a == prefix_b {
+                return Ok(());
+            }
+        }
+    }
+
+    let capped: String = clean_text.chars().take(2400).collect();
+    conn.execute(
+        "INSERT INTO screen_recall (app_name, window_title, client, extracted_text, captured_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![app_name, window_title, client, capped, now_str],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Rolling retention pruning (default 7 days) + hard cap at 1500 snapshots (~3 MB max!)
+    let cutoff = (now - ChronoDuration::days(retention_days.clamp(1, 30) as i64))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let _ = conn.execute(
+        "DELETE FROM screen_recall WHERE captured_at < ?1",
+        params![cutoff],
+    );
+    let _ = conn.execute(
+        "DELETE FROM screen_recall WHERE id NOT IN (SELECT id FROM screen_recall ORDER BY id DESC LIMIT 1500)",
+        [],
+    );
+    Ok(())
+}
+
+pub fn search_screen_recall(query: &str, limit: usize) -> Result<Vec<ScreenRecallEntry>, String> {
+    let conn = open_conn()?;
+    let lim = limit.clamp(1, 25) as i64;
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .take(6)
+        .map(|w| format!("{}*", w))
+        .collect();
+
+    let mut out = Vec::new();
+    if !tokens.is_empty() {
+        let fts_q = tokens.join(" OR ");
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT r.id, r.app_name, r.window_title, r.client, r.extracted_text, r.captured_at
+             FROM screen_recall_fts f
+             JOIN screen_recall r ON r.id = f.rowid
+             WHERE screen_recall_fts MATCH ?1
+             ORDER BY bm25(screen_recall_fts), r.id DESC
+             LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![fts_q, lim], |r| {
+                Ok(ScreenRecallEntry {
+                    id: r.get(0)?,
+                    app_name: r.get(1)?,
+                    window_title: r.get(2)?,
+                    client: r.get(3)?,
+                    extracted_text: r.get(4)?,
+                    captured_at: r.get(5)?,
+                })
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            };
+        }
+    }
+
+    if out.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, app_name, window_title, client, extracted_text, captured_at
+                 FROM screen_recall
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(rows) = stmt.query_map(params![lim], |r| {
+            Ok(ScreenRecallEntry {
+                id: r.get(0)?,
+                app_name: r.get(1)?,
+                window_title: r.get(2)?,
+                client: r.get(3)?,
+                extracted_text: r.get(4)?,
+                captured_at: r.get(5)?,
+            })
+        }) {
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        };
+    }
+
+    Ok(out)
+}
+
+pub fn clear_screen_recall() -> Result<(), String> {
+    let conn = open_conn()?;
+    conn.execute("DELETE FROM screen_recall", [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get_screen_recall_stats() -> Result<ScreenRecallStats, String> {
+    let conn = open_conn()?;
+    let total_snapshots: i64 = conn
+        .query_row("SELECT COUNT(*) FROM screen_recall", [], |r| r.get(0))
+        .unwrap_or(0);
+    let oldest_at: Option<String> = conn
+        .query_row("SELECT MIN(captured_at) FROM screen_recall", [], |r| r.get(0))
+        .ok()
+        .flatten();
+    let newest_at: Option<String> = conn
+        .query_row("SELECT MAX(captured_at) FROM screen_recall", [], |r| r.get(0))
+        .ok()
+        .flatten();
+    Ok(ScreenRecallStats {
+        total_snapshots,
+        oldest_at,
+        newest_at,
+    })
+}
+
+// =========================================================================
+// TIMED WORK & PERSONAL REMINDERS
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderItem {
+    pub id: i64,
+    pub title: String,
+    pub notes: String,
+    pub category: String, // "work" | "personal"
+    pub due_at: String,   // "YYYY-MM-DD HH:MM"
+    pub repeat_rule: String,
+    pub fired: bool,
+    pub completed: bool,
+    pub created_at: String,
+}
+
+pub fn add_reminder(
+    title: &str,
+    notes: &str,
+    category: &str,
+    due_at: &str,
+    repeat_rule: &str,
+) -> Result<ReminderItem, String> {
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let cat = if category.eq_ignore_ascii_case("work") {
+        "work"
+    } else {
+        "personal"
+    };
+    conn.execute(
+        "INSERT INTO reminders (title, notes, category, due_at, repeat_rule, fired, completed, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
+        params![title.trim(), notes.trim(), cat, due_at.trim(), repeat_rule.trim(), now],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = conn.last_insert_rowid();
+    Ok(ReminderItem {
+        id,
+        title: title.trim().to_string(),
+        notes: notes.trim().to_string(),
+        category: cat.to_string(),
+        due_at: due_at.trim().to_string(),
+        repeat_rule: repeat_rule.trim().to_string(),
+        fired: false,
+        completed: false,
+        created_at: now,
+    })
+}
+
+pub fn list_reminders(include_completed: bool) -> Result<Vec<ReminderItem>, String> {
+    let conn = open_conn()?;
+    let sql = if include_completed {
+        "SELECT id, title, notes, category, due_at, repeat_rule, fired, completed, created_at
+         FROM reminders ORDER BY completed ASC, due_at ASC LIMIT 60"
+    } else {
+        "SELECT id, title, notes, category, due_at, repeat_rule, fired, completed, created_at
+         FROM reminders WHERE completed = 0 ORDER BY due_at ASC LIMIT 40"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok(ReminderItem {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            notes: r.get(2)?,
+            category: r.get(3)?,
+            due_at: r.get(4)?,
+            repeat_rule: r.get(5)?,
+            fired: r.get::<_, i64>(6)? != 0,
+            completed: r.get::<_, i64>(7)? != 0,
+            created_at: r.get(8)?,
+        })
+    }) {
+        for row in rows.flatten() {
+            out.push(row);
+        }
+    };
+    Ok(out)
+}
+
+pub fn complete_reminder(id: i64, completed: bool) -> Result<(), String> {
+    let conn = open_conn()?;
+    conn.execute(
+        "UPDATE reminders SET completed = ?1, fired = 1 WHERE id = ?2",
+        params![if completed { 1 } else { 0 }, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn snooze_reminder(id: i64, minutes: i64) -> Result<String, String> {
+    let conn = open_conn()?;
+    let next_due = (Local::now() + ChronoDuration::minutes(minutes.clamp(1, 1440)))
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    conn.execute(
+        "UPDATE reminders SET due_at = ?1, fired = 0, completed = 0 WHERE id = ?2",
+        params![next_due, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(next_due)
+}
+
+pub fn delete_reminder(id: i64) -> Result<(), String> {
+    let conn = open_conn()?;
+    conn.execute("DELETE FROM reminders WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Returns all unfired, incomplete reminders whose `due_at <= now` and marks them `fired = 1`.
+pub fn take_due_reminders() -> Vec<ReminderItem> {
+    let Ok(conn) = open_conn() else {
+        return vec![];
+    };
+    let now_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let mut due = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, title, notes, category, due_at, repeat_rule, fired, completed, created_at
+         FROM reminders
+         WHERE completed = 0 AND fired = 0 AND due_at <= ?1
+         ORDER BY due_at ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![now_str], |r| {
+            Ok(ReminderItem {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                notes: r.get(2)?,
+                category: r.get(3)?,
+                due_at: r.get(4)?,
+                repeat_rule: r.get(5)?,
+                fired: r.get::<_, i64>(6)? != 0,
+                completed: r.get::<_, i64>(7)? != 0,
+                created_at: r.get(8)?,
+            })
+        }) {
+            for row in rows.flatten() {
+                due.push(row);
+            }
+        };
+    }
+
+    for r in &due {
+        let _ = conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![r.id]);
+    }
+    due
 }
