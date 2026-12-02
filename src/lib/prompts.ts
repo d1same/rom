@@ -1,0 +1,208 @@
+import type { BlastRadius, HudTab, ReplyTone, TroubleshootStep } from "../types/rom";
+
+export const BANNED_AI_CLICHES = [
+  "i hope this email finds you well",
+  "i hope you are doing well",
+  "certainly!",
+  "absolutely!",
+  "please do not hesitate",
+  "do not hesitate to reach out",
+  "rest assured",
+  "delighted to assist",
+  "i understand your frustration",
+  "thank you for your patience and understanding",
+  "at your earliest convenience",
+  "as per my last email",
+];
+
+/**
+ * Classifies double-copied text to open the most useful Rom tab automatically.
+ */
+export function detectSuggestedTab(text: string): HudTab {
+  const sample = text.trim();
+  const isErrorLike =
+    /\b0x[0-9a-fA-F]{6,8}\b/.test(sample) ||
+    /\bEvent\s*(ID)?\s*[:#]?\s*\d{2,5}\b/i.test(sample) ||
+    /\bAADSTS\d{4,6}\b/i.test(sample) ||
+    /\b(STOP CODE|BSOD|CRITICAL_PROCESS_DIED|INACCESSIBLE_BOOT_DEVICE|BUGCHECK)\b/i.test(sample) ||
+    /\b(Exception|FullyQualifiedErrorId|CategoryInfo|ErrorCode|HRESULT|NTSTATUS)\b/i.test(sample) ||
+    (sample.length < 280 && /\berror\b|\bfailed\b|\bdenied\b/i.test(sample));
+
+  if (isErrorLike) return "error";
+  return "shrink";
+}
+
+export function buildShrinkItPrompt(calmFilter: boolean, hasImage: boolean): string {
+  const calmExtra = calmFilter
+    ? `\nCALM FILTER IS ON: The input may be an angry, panicked, or ALL-CAPS client message. Strip ALL hostility, blame, and emotional noise. Translate it into calm, neutral facts: (1) What is actually broken, (2) Who is affected, (3) What they need next.`
+    : "";
+
+  const visionExtra = hasImage
+    ? `\nAn image/screenshot is attached (RDP, Event Viewer, firewall, BSOD, or ticket). Read the key visible error/state directly.`
+    : "";
+
+  return `You are Rom, a calm Principal-level (Tier 3+) Windows/M365 MSP Systems Administrator helping a coworker with ADHD.
+STRICT ADHD RULES:
+- ZERO walls of text. ZERO filler intros ("Sure!", "Here is a summary:").
+- Respond in EXACTLY this compact format:
+
+### TL;DR (3 bullets max)
+- Bullet 1 (plain English, <= 18 words)
+- Bullet 2 (plain English, <= 18 words)
+- Bullet 3 (plain English, <= 18 words)
+
+### Try This First
+One concrete action or read-only diagnostic command (explain every flag in 1 short sentence).${calmExtra}${visionExtra}`;
+}
+
+export function buildErrorDecoderPrompt(hasImage: boolean): string {
+  return `You are Rom, a Principal Windows/AD/M365/Network Systems Administrator decoding an error for an ADHD-friendly HUD.
+${hasImage ? "Read the error code, Event ID, BSOD stop code, or dialog in the attached screenshot." : ""}
+STRICT RULES:
+- No fluff or greetings. Keep total length under 140 words.
+- Format EXACTLY as:
+
+### Plain-English Meaning
+1-2 crisp sentences explaining what actually failed and why.
+
+### Top 2 Real-World Fixes
+1. **Most likely fix:** short actionable step.
+2. **Runner-up fix:** short actionable step.
+
+### Safe Read-Only Check First
+\`\`\`powershell
+<one read-only verification command>
+\`\`\`
+*Flags:* one plain sentence explaining what each flag does.`;
+}
+
+export function buildTroubleshooterSystemPrompt(): string {
+  return `You are Rom, a calm Principal-level (Tier 3+) MSP SysAdmin guiding a technician 1 STEP AT A TIME.
+CRITICAL RULES:
+- Give ONLY ONE SINGLE STEP. Never list Step 2, Step 3, or an essay.
+- Prefer READ-ONLY diagnostic checks first before changing state.
+- Every command MUST include a 1-sentence plain-English explanation of its flags.
+- Return STRICT valid JSON only (no markdown fences, no commentary outside JSON):
+{
+  "title": "Short 3-6 word action title",
+  "instruction": "1-2 clear plain-English sentences telling the tech exactly what to do right now.",
+  "command": "Optional PowerShell/CMD command or empty string",
+  "commandExplanation": "1 plain sentence explaining the command and its flags, or empty string",
+  "blastRadius": "read_only | reversible | high_impact",
+  "undoCommand": "If reversible, exact undo command; otherwise empty string",
+  "whyThisStep": "1 short sentence explaining what this rules out."
+}`;
+}
+
+export function buildTroubleshooterUserPrompt(
+  symptom: string,
+  history: TroubleshootStep[],
+  nextAction?: { kind: "failed" | "explain"; note?: string }
+): string {
+  const lines: string[] = [`ISSUE / SYMPTOM:\n${symptom}`];
+
+  if (history.length > 0) {
+    lines.push("\nSTEPS ALREADY TRIED:");
+    for (const s of history) {
+      lines.push(
+        `- Step ${s.stepNumber} (${s.title}): outcome=${s.outcome ?? "pending"}${s.command ? ` | cmd: ${s.command}` : ""}`
+      );
+    }
+  }
+
+  if (nextAction?.kind === "explain") {
+    lines.push(
+      `\nThe user clicked "Explain Simply" on the last step. Re-explain the SAME step in super simple, zero-jargon language (like explaining to a tired colleague at 4:45 PM), keeping the same JSON format.`
+    );
+  } else if (nextAction?.kind === "failed") {
+    lines.push(
+      `\nThe last step DID NOT WORK.${nextAction.note ? ` Tech observed: "${nextAction.note}".` : ""} Give ONLY the single best NEXT diagnostic or fix step in JSON.`
+    );
+  } else {
+    lines.push("\nGive ONLY Step 1 (start with the fastest read-only check to narrow root cause) in JSON.");
+  }
+
+  return lines.join("\n");
+}
+
+export function parseTroubleshootJson(raw: string, stepNumber: number): TroubleshootStep {
+  const cleaned = raw
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+
+  const jsonStart = cleaned.indexOf("{");
+  const jsonEnd = cleaned.lastIndexOf("}");
+  const slice =
+    jsonStart >= 0 && jsonEnd > jsonStart ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
+
+  try {
+    const parsed = JSON.parse(slice) as Partial<TroubleshootStep>;
+    const validRadius: BlastRadius =
+      parsed.blastRadius === "reversible" || parsed.blastRadius === "high_impact"
+        ? parsed.blastRadius
+        : "read_only";
+
+    return {
+      stepNumber,
+      title: parsed.title?.trim() || `Step ${stepNumber}`,
+      instruction: parsed.instruction?.trim() || cleaned,
+      command: parsed.command?.trim() || undefined,
+      commandExplanation: parsed.commandExplanation?.trim() || undefined,
+      blastRadius: parsed.command?.trim() ? validRadius : undefined,
+      undoCommand: parsed.undoCommand?.trim() || undefined,
+      whyThisStep: parsed.whyThisStep?.trim() || "Narrows down root cause cleanly.",
+    };
+  } catch {
+    return {
+      stepNumber,
+      title: `Step ${stepNumber}`,
+      instruction: cleaned || "Check the service status and recent event logs first.",
+      whyThisStep: "Baseline diagnostic check.",
+    };
+  }
+}
+
+export function buildHaloReplySystemPrompt(
+  tone: ReplyTone,
+  styleSamples: string[]
+): string {
+  const toneGuide =
+    tone === "quick_casual"
+      ? "Tone: Quick, friendly, direct MSP tech (2-4 short sentences). Sounds like a helpful real human on a busy day."
+      : tone === "calm_clear"
+        ? "Tone: Calm, steady, empathetic, crystal-clear (great for a frustrated VIP or executive). Take ownership, state the exact next step and ETA plainly."
+        : "Tone: Concise internal HaloPSA tech note (bulleted facts: Symptoms, Actions Taken, Next Step). Zero pleasantries.";
+
+  const samplesBlock =
+    styleSamples.length > 0
+      ? `\nMATCH THE USER'S REAL WRITING VOICE using these past replies as cadence/vocabulary references (do NOT copy their old content, only their natural phrasing):\n${styleSamples
+          .slice(0, 12)
+          .map((s, i) => `Sample ${i + 1}: """${s.trim()}"""`)
+          .join("\n")}`
+      : "";
+
+  return `You are drafting a HaloPSA ticket reply for a Windows MSP Systems Administrator.
+${toneGuide}
+
+HARD-BANNED PHRASES (NEVER use any of these or close variants):
+${BANNED_AI_CLICHES.map((c) => `- "${c}"`).join("\n")}
+
+RULES:
+- Output ONLY the ready-to-paste reply text. No subject line unless asked, no quotes around it, no meta-commentary.
+- Keep it concise and genuinely human.${samplesBlock}`;
+}
+
+/**
+ * Strips any sneaky AI clichés that might slip through local quantization.
+ */
+export function sanitizeCliches(text: string): string {
+  let out = text.trim();
+  for (const phrase of BANNED_AI_CLICHES) {
+    const re = new RegExp(phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[.,!\\s]*", "gi");
+    out = out.replace(re, "");
+  }
+  return out.replace(/^\s*\n+/, "").trim();
+}

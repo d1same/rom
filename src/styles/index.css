@@ -1,0 +1,185 @@
+@import "tailwindcss";
+
+:root {
+  --rom-bg: #151b21;
+  --rom-surface: #1c242c;
+  --rom-surface-elevated: #232d37;
+  --rom-border: rgba(107, 245, 197, 0.16);
+  --rom-mint: #6bf5c5;
+  --rom-cyan: #5ce1e6;
+  --rom-amber: #ffb347;
+  --rom-rose: #ff6b7a;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom sleek dark scrollbar for HUD panels */
+.rom-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.rom-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.rom-scroll::-webkit-scrollbar-thumb {
+  background: rgba(107, 245, 197, 0.22);
+  border-radius: 9999px;
+}
+.rom-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(107, 245, 197, 0.4);
+}
+
+/* Mascot 60fps keyframe animations */
+@keyframes rom-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes rom-bounce-alert {
+  0%,
+  100% {
+    transform: translateY(0px) scale(1);
+  }
+  30% {
+    transform: translateY(-7px) scale(1.03);
+  }
+  60% {
+    transform: translateY(-2px) scale(0.99);
+  }
+}
+
+@keyframes rom-radar-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rom-radar-sweep {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scaleX(0.95);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scaleX(1.05);
+  }
+}
+
+@keyframes rom-wave-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes rom-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.12);
+  }
+}
+
+@keyframes rom-speak-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes rom-tail-wag {
+  0%,
+  100% {
+    transform: rotate(-10deg);
+  }
+  50% {
+    transform: rotate(14deg);
+  }
+}
+
+.anim-float {
+  animation: rom-float 3.4s ease-in-out infinite;
+}
+
+.anim-alert {
+  animation: rom-bounce-alert 1.4s ease-in-out infinite;
+}
+
+.anim-radar-spin {
+  animation: rom-radar-spin 2.4s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-radar-sweep {
+  animation: rom-radar-sweep 1.6s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: left center;
+}
+
+.anim-wave {
+  animation: rom-wave-pulse 1.3s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-wave-delay {
+  animation: rom-wave-pulse 1.3s ease-in-out 0.25s infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-blink {
+  animation: rom-blink 4.5s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-wag {
+  animation: rom-tail-wag 0.9s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: bottom right;
+}
+
+.anim-speak-1 {
+  animation: rom-speak-bar 0.42s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.anim-speak-2 {
+  animation: rom-speak-bar 0.34s ease-in-out 0.1s infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.anim-speak-3 {
+  animation: rom-speak-bar 0.48s ease-in-out 0.2s infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}

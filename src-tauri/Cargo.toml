@@ -1,0 +1,58 @@
+[package]
+name = "rom"
+version = "0.1.0"
+description = "Local-first, ADHD-friendly MSP AI Desktop Companion for Windows 11"
+authors = ["d1same"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "rom_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+sysinfo = "0.33"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+arboard = "3"
+dirs = "6"
+log = "0.4"
+env_logger = "0.11"
+
+# Optional pure-Rust Kokoro-82M TTS via sherpa-onnx (enable with --features sherpa-tts)
+sherpa-onnx = { version = "0.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+sherpa-tts = ["dep:sherpa-onnx"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

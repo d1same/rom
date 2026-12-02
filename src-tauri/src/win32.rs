@@ -1,0 +1,587 @@
+use base64::Engine;
+use serde::Serialize;
+use std::io::Cursor;
+use std::thread;
+use std::time::{Duration, Instant};
+use sysinfo::System;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+
+use crate::state::{save_settings_to_disk, AppState, MonitorAnchor};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub total_ram_gb: f64,
+    pub available_ram_gb: f64,
+    pub cpu_cores: usize,
+    pub recommended_model: String,
+    pub recommended_reason: String,
+    pub ram_guardrail_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureResult {
+    pub image_base64: String,
+    pub black_frame_detected: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoubleCopyEvent {
+    pub text: String,
+}
+
+/// Inspects workstation RAM & CPU and computes the optimal Gemma 4 tier + 16GB RAM guardrail.
+pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
+    let mut sys = System::new_all();
+    sys.refresh_memory();
+
+    let total_gb = (sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
+    let avail_gb = (sys.available_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
+    let cpu_cores = sys.cpus().len().max(1);
+
+    let (recommended_model, recommended_reason) = if total_gb >= 30.0 {
+        (
+            "gemma4:26b-a4b".to_string(),
+            format!(
+                "{:.0} GB RAM detected — Gemma 4 26B-A4B MoE (~4B active params) gives server-grade reasoning locally.",
+                total_gb
+            ),
+        )
+    } else if total_gb >= 20.0 {
+        (
+            "gemma4:e4b".to_string(),
+            format!(
+                "{:.0} GB RAM detected — Gemma 4 E4B (~4.5 GB) is the sweet spot for speed & reasoning.",
+                total_gb
+            ),
+        )
+    } else {
+        (
+            "gemma4:e2b".to_string(),
+            format!(
+                "{:.0} GB RAM workstation — Gemma 4 E2B (~2.5 GB Q4) keeps Cordon, Teams & Outlook butter-smooth.",
+                total_gb
+            ),
+        )
+    };
+
+    let ram_guardrail_warning = if avail_gb < min_free_gb {
+        Some(format!(
+            "RAM Guardrail: Only {:.1} GB free (threshold {:.1} GB). Close a few tabs or use gemma4:e2b to prevent lag.",
+            avail_gb, min_free_gb
+        ))
+    } else {
+        None
+    };
+
+    HardwareProfile {
+        total_ram_gb: (total_gb * 10.0).round() / 10.0,
+        available_ram_gb: (avail_gb * 10.0).round() / 10.0,
+        cpu_cores,
+        recommended_model,
+        recommended_reason,
+        ram_guardrail_warning,
+    }
+}
+
+/// Applies or removes WDA_EXCLUDEFROMCAPTURE so Rom & HUD stay invisible on Teams/Take Control screen shares.
+pub fn apply_stealth_affinity(window: &WebviewWindow, enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = HWND(raw_hwnd.0);
+            let affinity = if enabled {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, affinity);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, enabled);
+    }
+}
+
+/// Sets WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW on the floating mascot so it never steals keyboard focus
+/// from RDP, Take Control, or PowerShell.
+pub fn apply_mascot_window_styles(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+        };
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = HWND(raw_hwnd.0);
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let new_style =
+                    ex_style | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Mitigates the Windows 11 mixed-DPI WebView2 transparent window black-box glitch by forcing a DWM frame sync.
+pub fn force_dwm_repaint(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(raw_hwnd.0),
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Saves the mascot's position as a normalized (x_ratio, y_ratio) anchored to its current monitor name,
+/// so docking/undocking or changing DPI across 3-5 monitors never loses Rom off-screen.
+pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
+    let mascot = app
+        .get_webview_window("mascot")
+        .ok_or_else(|| "Mascot window missing".to_string())?;
+    let pos = mascot.outer_position().map_err(|e| e.to_string())?;
+    let monitor = mascot
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No monitor found".to_string())?;
+
+    let m_pos = monitor.position();
+    let m_size = monitor.size();
+    let m_name = monitor
+        .name()
+        .cloned()
+        .unwrap_or_else(|| "primary".to_string());
+
+    let x_ratio = ((pos.x - m_pos.x) as f64 / (m_size.width.max(1) as f64)).clamp(0.0, 0.96);
+    let y_ratio = ((pos.y - m_pos.y) as f64 / (m_size.height.max(1) as f64)).clamp(0.0, 0.94);
+
+    let state = app.state::<AppState>();
+    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+    settings.monitor_anchor = Some(MonitorAnchor {
+        monitor_name: m_name,
+        x_ratio,
+        y_ratio,
+    });
+    save_settings_to_disk(&settings)?;
+    Ok(())
+}
+
+/// Restores Rom to its remembered monitor + normalized position (or bottom-right of primary monitor).
+pub fn restore_mascot_anchor(app: &AppHandle) {
+    let Some(mascot) = app.get_webview_window("mascot") else {
+        return;
+    };
+    let anchor = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .ok()
+        .and_then(|s| s.monitor_anchor.clone());
+
+    let monitors = mascot.available_monitors().unwrap_or_default();
+    let target_monitor = anchor
+        .as_ref()
+        .and_then(|a| {
+            monitors
+                .iter()
+                .find(|m| m.name().map(|n| n == &a.monitor_name).unwrap_or(false))
+                .cloned()
+        })
+        .or_else(|| mascot.primary_monitor().ok().flatten())
+        .or_else(|| monitors.into_iter().next());
+
+    if let Some(mon) = target_monitor {
+        let m_pos = mon.position();
+        let m_size = mon.size();
+        let (rx, ry) = match anchor {
+            Some(a) => (a.x_ratio, a.y_ratio),
+            None => (0.88, 0.78),
+        };
+        let x = m_pos.x + ((m_size.width as f64) * rx) as i32;
+        let y = m_pos.y + ((m_size.height as f64) * ry) as i32;
+        let _ = mascot.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+/// Opens the separate Command HUD anchored neatly beside Rom on whichever monitor Rom currently sits on.
+pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), String> {
+    let mascot = app
+        .get_webview_window("mascot")
+        .ok_or_else(|| "Mascot window missing".to_string())?;
+    let hud = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window missing".to_string())?;
+
+    let m_pos = mascot.outer_position().map_err(|e| e.to_string())?;
+    let m_size = mascot.outer_size().map_err(|e| e.to_string())?;
+    let hud_size = hud.outer_size().map_err(|e| e.to_string())?;
+
+    if let Ok(Some(mon)) = mascot.current_monitor() {
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let gap = 14i32;
+
+        // Prefer opening to the left of Rom if Rom is on the right half; otherwise open to the right
+        let mut target_x = if m_pos.x - mon_pos.x > (mon_size.width as i32) / 2 {
+            m_pos.x - (hud_size.width as i32) - gap
+        } else {
+            m_pos.x + (m_size.width as i32) + gap
+        };
+
+        // Clamp strictly inside the active monitor's bounds
+        let min_x = mon_pos.x + 12;
+        let max_x = mon_pos.x + (mon_size.width as i32) - (hud_size.width as i32) - 12;
+        target_x = target_x.clamp(min_x, max_x.max(min_x));
+
+        let mut target_y = m_pos.y + (m_size.height as i32) - (hud_size.height as i32);
+        let min_y = mon_pos.y + 12;
+        let max_y = mon_pos.y + (mon_size.height as i32) - (hud_size.height as i32) - 48;
+        target_y = target_y.clamp(min_y, max_y.max(min_y));
+
+        let _ = hud.set_position(PhysicalPosition::new(target_x, target_y));
+    }
+
+    if let Some(t) = tab {
+        let _ = app.emit("rom://switch-tab", t);
+    }
+
+    let stealth = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.stealth_on_screen_share)
+        .unwrap_or(true);
+    apply_stealth_affinity(&hud, stealth);
+
+    let _ = hud.show();
+    let _ = hud.set_focus();
+    Ok(())
+}
+
+/// Sizes the transparent Region Snip overlay across the entire multi-monitor virtual desktop and displays it.
+pub fn open_snip_overlay(app: &AppHandle) -> Result<(), String> {
+    let snip = app
+        .get_webview_window("snip")
+        .ok_or_else(|| "Snip window missing".to_string())?;
+
+    let (vx, vy, vw, vh) = get_virtual_screen_bounds();
+    let _ = snip.set_position(PhysicalPosition::new(vx, vy));
+    let _ = snip.set_size(PhysicalSize::new(vw as u32, vh as u32));
+    apply_stealth_affinity(&snip, true);
+    let _ = snip.show();
+    let _ = snip.set_focus();
+    let _ = app.emit("rom://snip-started", (vx, vy, vw, vh));
+    Ok(())
+}
+
+pub fn get_virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1080);
+            (x, y, w, h)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (0, 0, 1920, 1080)
+    }
+}
+
+/// Captures a rectangular region across the multi-monitor Windows virtual desktop as a PNG base64 string,
+/// and detects all-black frames (e.g., when Cordon Screen-Capture Protection is enabled).
+pub fn capture_screen_region(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<CaptureResult, String> {
+    let w = width.clamp(16, 3840);
+    let h = height.clamp(16, 2160);
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+
+        unsafe {
+            let hdc_screen = GetDC(None);
+            if hdc_screen.is_invalid() {
+                return Err("Failed to acquire screen DC".to_string());
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+            let old_obj = SelectObject(hdc_mem, hbm);
+
+            let blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY).is_ok();
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            if blt_ok {
+                GetDIBits(
+                    hdc_mem,
+                    hbm,
+                    0,
+                    h as u32,
+                    Some(bgra.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
+
+            SelectObject(hdc_mem, old_obj);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+
+            if !blt_ok {
+                return Err("Screen capture failed".to_string());
+            }
+
+            // Convert BGRA -> RGBA and check if the frame is solid black (Cordon capture protection!)
+            let mut non_black_pixels = 0usize;
+            for chunk in bgra.chunks_exact_mut(4) {
+                let b = chunk[0];
+                let g = chunk[1];
+                let r = chunk[2];
+                chunk[0] = r;
+                chunk[1] = g;
+                chunk[2] = b;
+                chunk[3] = 255;
+                if r > 4 || g > 4 || b > 4 {
+                    non_black_pixels += 1;
+                }
+            }
+
+            let black_frame_detected = non_black_pixels < ((w as usize * h as usize) / 200);
+
+            let img = image::RgbaImage::from_raw(w as u32, h as u32, bgra)
+                .ok_or_else(|| "Failed to construct RGBA image".to_string())?;
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+            Ok(CaptureResult {
+                image_base64: b64,
+                black_frame_detected,
+                width: w as u32,
+                height: h as u32,
+            })
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        Err(format!("Screen capture is Windows-only ({}x{})", w, h))
+    }
+}
+
+/// Checks if a Windows communications / microphone capture audio session is currently active (e.g., Teams call),
+/// so Rom automatically silences TTS and never talks over a client.
+pub fn is_call_audio_active() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Media::Audio::{
+            eCapture, eCommunications, IAudioSessionManager2, IMMDeviceEnumerator,
+            MMDeviceEnumerator,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        };
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut active = false;
+
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            {
+                if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) {
+                    if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                        if let Ok(sessions) = mgr.GetSessionEnumerator() {
+                            active = has_active_session(&sessions);
+                        }
+                    }
+                }
+            }
+
+            if hr.is_ok() {
+                CoUninitialize();
+            }
+            active
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn has_active_session(
+    sessions: &windows::Win32::Media::Audio::IAudioSessionEnumerator,
+) -> bool {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionControl2};
+
+    let count = sessions.GetCount().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(ctrl) = sessions.GetSession(i) {
+            if let Ok(state) = ctrl.GetState() {
+                if state == AudioSessionStateActive {
+                    if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                        if ctrl2.IsSystemSoundsSession().is_err() {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ultra-lightweight Double-Copy (Ctrl+C twice within 650ms) detector using Win32 GetClipboardSequenceNumber().
+/// Runs at ~0% CPU, needs zero browser extensions, and works even with Cordon Screen-Capture Protection ON.
+pub fn spawn_double_copy_watcher(app: AppHandle) {
+    thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        let mut last_seq = unsafe {
+            windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut last_seq: u32 = 0;
+
+        let mut last_copy_time: Option<Instant> = None;
+        let mut last_text = String::new();
+
+        loop {
+            thread::sleep(Duration::from_millis(120));
+
+            let enabled = app
+                .state::<AppState>()
+                .settings
+                .lock()
+                .map(|s| s.double_copy_enabled)
+                .unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+
+            #[cfg(target_os = "windows")]
+            let seq = unsafe {
+                windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
+            };
+            #[cfg(not(target_os = "windows"))]
+            let seq = last_seq;
+
+            if seq != last_seq {
+                last_seq = seq;
+                let now = Instant::now();
+
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(text) = cb.get_text() {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let is_double = last_copy_time
+                                .map(|t| now.duration_since(t) <= Duration::from_millis(650))
+                                .unwrap_or(false)
+                                && trimmed == last_text;
+
+                            if is_double {
+                                last_copy_time = None;
+                                // Auto-peek mascot & open HUD straight into Shrink It / Error Decoder
+                                if let Some(mascot) = app.get_webview_window("mascot") {
+                                    let _ = mascot.show();
+                                }
+                                let _ = show_hud_anchored(&app, None);
+                                let _ = app.emit(
+                                    "rom://double-copy",
+                                    DoubleCopyEvent {
+                                        text: trimmed.clone(),
+                                    },
+                                );
+                            } else {
+                                last_copy_time = Some(now);
+                                last_text = trimmed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}

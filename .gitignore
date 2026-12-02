@@ -1,0 +1,27 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Local AI Models & User Data (never commit client data or weights!)
+models/
+*.onnx
+*.gguf
+*.bin
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
