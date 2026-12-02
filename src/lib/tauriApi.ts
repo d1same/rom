@@ -29,7 +29,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   visibilityMode: "always",
   stealthOnScreenShare: true,
   toggleHotkey: "Ctrl+Shift+Space",
-  snipHotkey: "Ctrl+Shift+X",
+  snipHotkey: "Ctrl+Alt+S",
   brainDumpHotkey: "Ctrl+Alt+V",
   doubleCopyEnabled: true,
   clipboardSecretAutoClearSec: 30,

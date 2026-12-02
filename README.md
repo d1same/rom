@@ -22,7 +22,7 @@
 - **Ask Rom Desktop & Web Actions:** Type or speak natural commands like *"search the web for Windows 11 0x800f0922"*, *"open Event Viewer"*, *"open Teams"*, *"answer call"*, *"mute mic"*, *"hang up"*, *"check my IP"*, or *"ping 1.1.1.1"*.
 - **Right-Click Mascot:** Open the **Quick Command Menu** to jump to Chat, Today, 1-Step Fix, start a Focus Sprint, swap color themes, or cycle mascot skins.
 - **Drag Mascot:** Smoothly move across 3–5 mixed-DPI monitors (`PerMonitorV2`); position is remembered per monitor layout.
-- **Double-Click Mascot** (or `Ctrl + Shift + X`): Launch multi-monitor **Region Snip** -> local Vision AI right inside Chat.
+- **Double-Click Mascot** (or `Ctrl + Alt + S`): Launch multi-monitor **Region Snip** -> local Vision AI right inside Chat.
 - **Double-Copy (`Ctrl + C` twice):** Instantly pulls highlighted errors, emails, or docs straight into Chat (works even with Cordon Screen-Capture Protection ON).
 - **Voice Brain-Dump (`Ctrl + Alt + V`):** Capture a quick spoken reminder into your Top-3 Focus Radar without Alt-Tabbing out of RDP.
 - **Hide / Summon (`Ctrl + Shift + Space`):** Instantly show or tuck Rom into the system tray.

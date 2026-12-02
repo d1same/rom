@@ -91,7 +91,7 @@ impl Default for RomSettings {
             visibility_mode: "always".to_string(),
             stealth_on_screen_share: true,
             toggle_hotkey: "Ctrl+Shift+Space".to_string(),
-            snip_hotkey: "Ctrl+Shift+X".to_string(),
+            snip_hotkey: "Ctrl+Alt+S".to_string(),
             brain_dump_hotkey: "Ctrl+Alt+V".to_string(),
             double_copy_enabled: true,
             clipboard_secret_auto_clear_sec: 30,
@@ -179,6 +179,11 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
     // Enforce local loopback-only Ollama URL even if settings.json was externally modified
     settings.ollama_url = security::validate_loopback_url(&settings.ollama_url)
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    // Migrate legacy Ctrl+Shift+X (conflicts with MSP RMM tools) to Ctrl+Alt+S automatically
+    if settings.snip_hotkey.eq_ignore_ascii_case("Ctrl+Shift+X") {
+        settings.snip_hotkey = "Ctrl+Alt+S".to_string();
+        let _ = save_settings_to_disk(&settings);
+    }
     Some(settings)
 }
 

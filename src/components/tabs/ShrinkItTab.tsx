@@ -150,7 +150,7 @@ export const ShrinkItTab: React.FC<Props> = ({
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           rows={4}
-          placeholder="Paste a wall of text, Microsoft Learn doc, angry VIP email — or press Ctrl+C twice / Ctrl+Shift+X anywhere..."
+          placeholder="Paste a wall of text, Microsoft Learn doc, angry VIP email — or press Ctrl+C twice / Ctrl+Alt+S anywhere..."
           className="w-full rounded-[5px] bg-[var(--rom-bg-panel)] border border-[var(--rom-border-strong)] focus:border-emerald-400/60 focus:outline-none p-3 text-xs text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] resize-none select-text"
         />
 
@@ -174,7 +174,7 @@ export const ShrinkItTab: React.FC<Props> = ({
               type="button"
               onClick={() => void startRegionSnip()}
               className="inline-flex items-center gap-1.5 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700/80 border border-[var(--rom-border-strong)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] transition cursor-pointer"
-              title="Region Snip (Ctrl+Shift+X)"
+              title="Region Snip (Ctrl+Alt+S)"
             >
               <Camera className="w-3.5 h-3.5 text-cyan-300" />
               Snip

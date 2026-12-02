@@ -288,7 +288,7 @@ export const HudApp: React.FC = () => {
             )}
             <button
               onClick={() => void startRegionSnip("vision")}
-              title="Snip Screen Area (Ctrl+Shift+X)"
+              title={`Snip Screen Area (${settings.snipHotkey || "Off"})`}
               style={{ color: "var(--rom-text-sec)" }}
               className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
@@ -500,7 +500,7 @@ export const HudApp: React.FC = () => {
           <span>
             <kbd className="rom-kbd">Ctrl+Shift+K</kbd> Ask ·{" "}
             <kbd className="rom-kbd">Ctrl+C×2</kbd> Explain ·{" "}
-            <kbd className="rom-kbd">Ctrl+Shift+X</kbd> Snip
+            <kbd className="rom-kbd">{settings.snipHotkey === "off" ? "Double-Click" : settings.snipHotkey}</kbd> Snip
           </span>
           <span>
             <kbd className="rom-kbd">Ctrl+Shift+Space</kbd> Hide

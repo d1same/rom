@@ -151,7 +151,7 @@ pub fn update_tray_visuals(app: &AppHandle) {
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let toggle_item = MenuItem::with_id(app, "toggle_mascot", "Show / Hide Rom (Ctrl+Shift+Space)", true, None::<&str>).map_err(|e| e.to_string())?;
     let hud_item = MenuItem::with_id(app, "open_hud", "Open Focus Radar HUD", true, None::<&str>).map_err(|e| e.to_string())?;
-    let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Shift+X)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Alt+S)", true, None::<&str>).map_err(|e| e.to_string())?;
     let dump_item = MenuItem::with_id(app, "brain_dump", "Voice Brain-Dump (Ctrl+Alt+V)", true, None::<&str>).map_err(|e| e.to_string())?;
 
     let skin_rom = MenuItem::with_id(app, "skin:rom_classic", "1. Rom Classic (Pocket-CRT)", true, None::<&str>).map_err(|e| e.to_string())?;

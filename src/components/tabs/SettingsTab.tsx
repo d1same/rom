@@ -536,6 +536,20 @@ export const SettingsTab: React.FC<Props> = ({
             <option value="hidden">Hidden in Tray</option>
           </select>
         </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[var(--rom-text-sec)]">Screen Snip Shortcut</span>
+          <select
+            value={settings.snipHotkey}
+            onChange={(e) => patch({ snipHotkey: e.target.value })}
+            className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
+          >
+            <option value="Ctrl+Alt+S">Ctrl+Alt+S (Default — RMM Safe)</option>
+            <option value="Ctrl+Alt+Z">Ctrl+Alt+Z</option>
+            <option value="Alt+Shift+S">Alt+Shift+S</option>
+            <option value="off">Disabled (Use Double-Click / Button)</option>
+          </select>
+        </div>
       </section>
 
       {/* === 7. 100% BUILT-IN LOCAL AI (HUGGING FACE GGUF — ZERO OLLAMA!) === */}

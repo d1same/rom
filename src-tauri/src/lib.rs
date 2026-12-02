@@ -61,15 +61,22 @@ fn update_settings(
     updated.mascot_size = clamped_size;
     updated.ollama_url = validated_ollama_url;
 
-    {
+    let hotkeys_changed = {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
         // If frontend echoes the masked sentinel, preserve the real decrypted token in Rust state
         if updated.github_update_token == security::TOKEN_MASK_SENTINEL {
             updated.github_update_token = guard.github_update_token.clone();
         }
+        let changed = guard.toggle_hotkey != updated.toggle_hotkey
+            || guard.snip_hotkey != updated.snip_hotkey
+            || guard.brain_dump_hotkey != updated.brain_dump_hotkey;
         *guard = updated.clone();
-    }
+        changed
+    };
     save_settings_to_disk(&updated)?;
+    if hotkeys_changed {
+        register_global_hotkeys(&app);
+    }
 
     if let Some(mascot) = app.get_webview_window("mascot") {
         // Use LogicalSize so 125%/150%/175% Windows DPI scaling never clips the mascot frame!
@@ -762,34 +769,41 @@ fn register_global_hotkeys(app: &AppHandle) {
         let s = st.settings.lock().ok();
         (
             s.as_ref().map(|x| x.toggle_hotkey.clone()).unwrap_or_else(|| "Ctrl+Shift+Space".to_string()),
-            s.as_ref().map(|x| x.snip_hotkey.clone()).unwrap_or_else(|| "Ctrl+Shift+X".to_string()),
+            s.as_ref().map(|x| x.snip_hotkey.clone()).unwrap_or_else(|| "Ctrl+Alt+S".to_string()),
             s.as_ref().map(|x| x.brain_dump_hotkey.clone()).unwrap_or_else(|| "Ctrl+Alt+V".to_string()),
         )
     };
 
     let gs = app.global_shortcut();
-    let _ = gs.on_shortcut(toggle_hk.as_str(), |app_handle, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-            toggle_mascot_and_hud(app_handle);
-        }
-    });
-    let _ = gs.on_shortcut(snip_hk.as_str(), |app_handle, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-            if let Ok(mut m) = app_handle.state::<AppState>().snip_mode.lock() {
-                *m = "vision".to_string();
+    let _ = gs.unregister_all();
+    if !toggle_hk.trim().is_empty() && !toggle_hk.eq_ignore_ascii_case("off") {
+        let _ = gs.on_shortcut(toggle_hk.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                toggle_mascot_and_hud(app_handle);
             }
-            let _ = win32::open_snip_overlay(app_handle);
-        }
-    });
-    let _ = gs.on_shortcut(dump_hk.as_str(), |app_handle, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-            if let Some(mascot) = app_handle.get_webview_window("mascot") {
-                let _ = mascot.show();
+        });
+    }
+    if !snip_hk.trim().is_empty() && !snip_hk.eq_ignore_ascii_case("off") {
+        let _ = gs.on_shortcut(snip_hk.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                if let Ok(mut m) = app_handle.state::<AppState>().snip_mode.lock() {
+                    *m = "vision".to_string();
+                }
+                let _ = win32::open_snip_overlay(app_handle);
             }
-            let _ = win32::show_hud_anchored(app_handle, Some("radar"));
-            let _ = app_handle.emit("rom://trigger-brain-dump", true);
-        }
-    });
+        });
+    }
+    if !dump_hk.trim().is_empty() && !dump_hk.eq_ignore_ascii_case("off") {
+        let _ = gs.on_shortcut(dump_hk.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                if let Some(mascot) = app_handle.get_webview_window("mascot") {
+                    let _ = mascot.show();
+                }
+                let _ = win32::show_hud_anchored(app_handle, Some("radar"));
+                let _ = app_handle.emit("rom://trigger-brain-dump", true);
+            }
+        });
+    }
     let _ = gs.on_shortcut("Ctrl+Shift+K", |app_handle, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
             if let Some(mascot) = app_handle.get_webview_window("mascot") {
