@@ -9,11 +9,14 @@ import type {
   FixVaultEntry,
   FocusRadarItem,
   HardwareProfile,
+  LaunchResult,
   MascotState,
+  NetDiagResult,
   OllamaStatus,
   RomSettings,
   UpdateInfo,
   VoiceStatus,
+  WebSearchResponse,
   WindowInspection,
 } from "../types/rom";
 
@@ -396,6 +399,44 @@ export async function installUpdate(downloadUrl: string): Promise<void> {
 export async function getAppVersion(): Promise<string> {
   if (!isTauriRuntime()) return "1.0.0";
   return invoke<string>("get_app_version");
+}
+
+// === ASK ROM ACTIONS (WEB SEARCH, APP LAUNCHER, TEAMS CALLS, NET DIAG) ===
+export async function webSearch(query: string, maxResults = 5): Promise<WebSearchResponse> {
+  if (!isTauriRuntime()) {
+    return { query, results: [] };
+  }
+  return invoke<WebSearchResponse>("web_search", { query, maxResults });
+}
+
+export async function launchAppOrTool(query: string): Promise<LaunchResult> {
+  return invoke<LaunchResult>("launch_app_or_tool", { query });
+}
+
+export async function controlTeamsCall(
+  action: "answer" | "answer_video" | "decline" | "mute" | "hangup" | "video"
+): Promise<string> {
+  return invoke<string>("control_teams_call", { action });
+}
+
+export async function runSafeNetDiag(
+  kind: "ping" | "dns" | "ip" | "port",
+  target = ""
+): Promise<NetDiagResult> {
+  return invoke<NetDiagResult>("run_safe_net_diag", { kind, target });
+}
+
+export async function lockWorkstation(): Promise<string> {
+  return invoke<string>("lock_workstation");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-shell");
+    await open(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 export async function copyToClipboard(text: string): Promise<void> {

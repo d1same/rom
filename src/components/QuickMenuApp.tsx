@@ -6,6 +6,8 @@ import {
   FileText,
   Layers,
   Mic,
+  MicOff,
+  PhoneIncoming,
   Settings,
   Timer,
   Wrench,
@@ -13,6 +15,7 @@ import {
 import type { RomSettings, SkinId, ThemeId } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  controlTeamsCall,
   getSettings,
   hideAllToTray,
   hideQuickMenu,
@@ -126,6 +129,18 @@ export const QuickMenuApp: React.FC = () => {
               kbd: "Ctrl+Alt+V",
               icon: <Mic className="w-3.5 h-3.5" strokeWidth={1.75} />,
               onClick: () => runAction(() => toggleHud("radar")),
+            },
+            {
+              label: "Answer Teams Call",
+              kbd: "Accept",
+              icon: <PhoneIncoming className="w-3.5 h-3.5" strokeWidth={1.75} />,
+              onClick: () => runAction(() => controlTeamsCall("answer")),
+            },
+            {
+              label: "Mute / Unmute Mic",
+              kbd: "Teams",
+              icon: <MicOff className="w-3.5 h-3.5" strokeWidth={1.75} />,
+              onClick: () => runAction(() => controlTeamsCall("mute")),
             },
             {
               label: "Start 25m Focus Sprint",

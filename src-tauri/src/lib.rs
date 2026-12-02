@@ -1,3 +1,4 @@
+mod actions;
 mod audio;
 mod db;
 mod engine;
@@ -673,6 +674,39 @@ fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+// =========================================================================
+// ASK ROM ACTION ENGINE (WEB SEARCH, APP LAUNCHER, TEAMS CALL CONTROLS, NET)
+// =========================================================================
+
+#[tauri::command]
+async fn web_search(query: String, max_results: Option<usize>) -> Result<actions::WebSearchResponse, String> {
+    actions::web_search(&query, max_results.unwrap_or(5)).await
+}
+
+#[tauri::command]
+fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
+    actions::launch_app_or_tool(&query)
+}
+
+#[tauri::command]
+async fn control_teams_call(action: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || actions::control_teams_call(&action))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_safe_net_diag(kind: String, target: String) -> Result<actions::NetDiagResult, String> {
+    tokio::task::spawn_blocking(move || actions::run_safe_net_diag(&kind, &target))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn lock_workstation() -> Result<String, String> {
+    actions::lock_workstation()
+}
+
 fn register_global_hotkeys(app: &AppHandle) {
     let (toggle_hk, snip_hk, dump_hk) = {
         let st = app.state::<AppState>();
@@ -705,6 +739,15 @@ fn register_global_hotkeys(app: &AppHandle) {
             }
             let _ = win32::show_hud_anchored(app_handle, Some("radar"));
             let _ = app_handle.emit("rom://trigger-brain-dump", true);
+        }
+    });
+    let _ = gs.on_shortcut("Ctrl+Shift+K", |app_handle, _shortcut, event| {
+        if event.state() == ShortcutState::Pressed {
+            if let Some(mascot) = app_handle.get_webview_window("mascot") {
+                let _ = mascot.show();
+            }
+            let _ = win32::show_hud_anchored(app_handle, None);
+            let _ = app_handle.emit("rom://focus-command-bar", true);
         }
     });
 }
@@ -825,6 +868,11 @@ pub fn run() {
             check_for_updates,
             install_update,
             get_app_version,
+            web_search,
+            launch_app_or_tool,
+            control_teams_call,
+            run_safe_net_diag,
+            lock_workstation,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rom");

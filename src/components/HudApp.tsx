@@ -39,6 +39,7 @@ import {
 import { detectSuggestedAssistSubTab } from "../lib/prompts";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
 import { MascotRenderer } from "../skins/MascotRenderer";
+import { CommandBar } from "./CommandBar";
 import { RadarTab } from "./tabs/RadarTab";
 import { AssistTab } from "./tabs/AssistTab";
 import { HaloReplyTab } from "./tabs/HaloReplyTab";
@@ -287,6 +288,9 @@ export const HudApp: React.FC = () => {
           </div>
         </header>
 
+        {/* === ASK ROM COMMAND BAR (WEB SEARCH, OPEN APPS, CALL CONTROLS, NET DIAG) === */}
+        <CommandBar onSecretDetected={handleSecretDetected} />
+
         {/* === STRAIGHT 5-TAB NAVIGATION BAR === */}
         <nav
           style={{
@@ -471,9 +475,9 @@ export const HudApp: React.FC = () => {
           className="flex items-center justify-between px-3 py-1.5 border-t text-[10px]"
         >
           <span>
+            <kbd className="rom-kbd">Ctrl+Shift+K</kbd> Ask ·{" "}
             <kbd className="rom-kbd">Ctrl+C×2</kbd> Assist ·{" "}
-            <kbd className="rom-kbd">Ctrl+Shift+X</kbd> Snip ·{" "}
-            <kbd className="rom-kbd">Ctrl+Alt+V</kbd> Voice
+            <kbd className="rom-kbd">Ctrl+Shift+X</kbd> Snip
           </span>
           <span>
             <kbd className="rom-kbd">Ctrl+Shift+Space</kbd> Hide

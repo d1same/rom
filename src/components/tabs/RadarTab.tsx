@@ -4,7 +4,9 @@ import {
   CheckCircle2,
   Compass,
   Mic,
+  MicOff,
   PhoneCall,
+  PhoneIncoming,
   PhoneOff,
   Play,
   Plus,
@@ -25,6 +27,7 @@ import {
   captureVoiceBrainDump,
   clearContextAnchor,
   completeRadarItem,
+  controlTeamsCall,
   deleteRadarItem,
   focusWindowBeacon,
   listRadarItems,
@@ -243,19 +246,40 @@ export const RadarTab: React.FC<Props> = ({
                 ` · On Hold: ${teamsState.heldCallers.join(", ")}`}
             </div>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={() => void controlTeamsCall("answer")}
+              title="Answer Teams Call (Ctrl+Shift+S)"
+              className="rom-btn-primary px-1.5 py-1 text-[10px] inline-flex items-center cursor-pointer"
+            >
+              <PhoneIncoming className="w-3 h-3" strokeWidth={1.75} />
+            </button>
+            <button
+              onClick={() => void controlTeamsCall("mute")}
+              title="Toggle Mute (Ctrl+Shift+M)"
+              className="rom-btn px-1.5 py-1 text-[10px] inline-flex items-center cursor-pointer"
+            >
+              <MicOff className="w-3 h-3" strokeWidth={1.75} />
+            </button>
+            <button
+              onClick={() => void controlTeamsCall("hangup")}
+              title="Hang Up (Ctrl+Shift+H)"
+              className="rounded-[4px] bg-rose-500/20 border border-rose-500/40 px-1.5 py-1 text-[10px] text-rose-300 inline-flex items-center cursor-pointer"
+            >
+              <PhoneOff className="w-3 h-3" strokeWidth={1.75} />
+            </button>
             <button
               onClick={() => void setRamCallMonitor(!audioTel?.active)}
-              className="rounded-[4px] bg-slate-900/70 border border-[var(--rom-border-strong)] px-2 py-1 text-[10px] text-[var(--rom-text)] hover:border-emerald-400/40 cursor-pointer"
+              className="rom-btn px-1.5 py-1 text-[10px] cursor-pointer"
               title="Toggle RAM-only WASAPI dual-stream monitor (zero disk audio)"
             >
-              {audioTel?.active ? <PhoneOff className="w-3 h-3 text-amber-300" /> : "RAM Audio"}
+              {audioTel?.active ? "RAM ON" : "RAM"}
             </button>
             <button
               onClick={onJumpToCalls}
-              className="rounded-[4px] bg-emerald-400/20 hover:bg-emerald-400/30 border border-emerald-400/40 px-2 py-1 text-[11px] font-semibold text-emerald-200 cursor-pointer"
+              className="rom-btn px-2 py-1 text-[10px] font-semibold cursor-pointer"
             >
-              Call Notes
+              Notes
             </button>
           </div>
         </div>

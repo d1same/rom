@@ -259,3 +259,26 @@ export interface UpdateProgressEvent {
   percent: number;
   status: string;
 }
+
+export interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export interface WebSearchResponse {
+  query: string;
+  results: WebSearchResult[];
+}
+
+export interface LaunchResult {
+  launched: boolean;
+  target: string;
+  message: string;
+}
+
+export interface NetDiagResult {
+  commandLabel: string;
+  output: string;
+  ok: boolean;
+}
