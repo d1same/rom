@@ -85,9 +85,9 @@ export const MascotApp: React.FC = () => {
       onDoubleClick={(e) => void handleDoubleClick(e)}
       onContextMenu={(e) => e.preventDefault()}
       title="Left-Click: Talk to Rom · Right-Click: Quick Menu · Drag: Move Across Monitors · Double-Click: Snip Screen"
-      className="w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-2"
+      className="w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-3 overflow-visible"
     >
-      <div className="transition-transform duration-150 group-hover:scale-[1.04]">
+      <div className="transition-transform duration-150 group-hover:scale-[1.03]">
         <MascotRenderer
           skin={settings.skin}
           state={mascotState}

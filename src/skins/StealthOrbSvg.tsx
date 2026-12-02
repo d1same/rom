@@ -31,7 +31,7 @@ export const StealthOrbSvg: React.FC<Props> = ({
   const ey = (lookY * 5).toFixed(1);
 
   return (
-    <svg viewBox="0 0 220 210" className="w-full h-full overflow-visible">
+    <svg viewBox="-24 -24 268 258" className="w-full h-full">
       <defs>
         <filter id="orb-glow" x="-45%" y="-45%" width="190%" height="190%">
           <feGaussianBlur stdDeviation="4.5" result="blur" />

@@ -274,6 +274,45 @@ pub fn restore_mascot_anchor(app: &AppHandle) {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static HUD_LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
+static HUD_LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+static MENU_LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
+static MENU_LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn hud_shown_recently_ms(within_ms: u64) -> bool {
+    now_epoch_ms().saturating_sub(HUD_LAST_SHOWN_MS.load(Ordering::Relaxed)) < within_ms
+}
+
+pub fn hud_hidden_recently_ms(within_ms: u64) -> bool {
+    now_epoch_ms().saturating_sub(HUD_LAST_HIDDEN_MS.load(Ordering::Relaxed)) < within_ms
+}
+
+pub fn mark_hud_hidden() {
+    HUD_LAST_HIDDEN_MS.store(now_epoch_ms(), Ordering::Relaxed);
+}
+
+pub fn menu_shown_recently_ms(within_ms: u64) -> bool {
+    now_epoch_ms().saturating_sub(MENU_LAST_SHOWN_MS.load(Ordering::Relaxed)) < within_ms
+}
+
+pub fn menu_hidden_recently_ms(within_ms: u64) -> bool {
+    now_epoch_ms().saturating_sub(MENU_LAST_HIDDEN_MS.load(Ordering::Relaxed)) < within_ms
+}
+
+pub fn mark_menu_hidden() {
+    MENU_LAST_HIDDEN_MS.store(now_epoch_ms(), Ordering::Relaxed);
+}
+
 /// Opens the separate Command HUD anchored neatly beside Rom on whichever monitor Rom currently sits on.
 pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), String> {
     let mascot = app
@@ -324,6 +363,7 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
         .unwrap_or(true);
     apply_stealth_affinity(&hud, stealth);
 
+    HUD_LAST_SHOWN_MS.store(now_epoch_ms(), Ordering::Relaxed);
     let _ = hud.show();
     let _ = hud.set_focus();
     Ok(())
@@ -373,6 +413,7 @@ pub fn show_quick_menu_anchored(app: &AppHandle) -> Result<(), String> {
         .unwrap_or(true);
     apply_stealth_affinity(&menu, stealth);
 
+    MENU_LAST_SHOWN_MS.store(now_epoch_ms(), Ordering::Relaxed);
     let _ = menu.show();
     let _ = menu.set_focus();
     Ok(())

@@ -85,6 +85,11 @@ export async function toggleHud(tab?: string): Promise<boolean> {
   return invoke<boolean>("toggle_hud", { tab: tab ?? null });
 }
 
+export async function setHudPinned(pinned: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return pinned;
+  return invoke<boolean>("set_hud_pinned", { pinned });
+}
+
 export async function hideHud(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("hide_hud");

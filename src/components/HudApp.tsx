@@ -5,6 +5,8 @@ import {
   Download,
   EyeOff,
   MessageSquare,
+  Pin,
+  PinOff,
   Settings,
   X,
 } from "lucide-react";
@@ -32,6 +34,7 @@ import {
   getSettings,
   hideHud,
   onRomEvent,
+  setHudPinned,
   startRegionSnip,
   updateSettings,
 } from "../lib/tauriApi";
@@ -52,6 +55,7 @@ export const HudApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
   const [mascotState, setMascotState] = useState<MascotState>("idle");
   const [activeTab, setActiveTab] = useState<HudTab>("chat");
+  const [hudPinned, setHudPinnedState] = useState(false);
   const [chatMode, setChatMode] = useState<ChatMode>("ask");
   const [todaySection, setTodaySection] = useState<"radar" | VaultSubTab>("radar");
 
@@ -289,6 +293,29 @@ export const HudApp: React.FC = () => {
               className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
               <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+            <button
+              onClick={async () => {
+                const next = !hudPinned;
+                setHudPinnedState(next);
+                await setHudPinned(next);
+              }}
+              title={
+                hudPinned
+                  ? "Pinned open — click to auto-close when clicking away"
+                  : "Auto-closes when you click away — click to pin open"
+              }
+              style={{
+                color: hudPinned ? "var(--rom-accent)" : "var(--rom-text-muted)",
+                backgroundColor: hudPinned ? "var(--rom-accent-soft)" : "transparent",
+              }}
+              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+            >
+              {hudPinned ? (
+                <Pin className="w-3.5 h-3.5" strokeWidth={1.75} />
+              ) : (
+                <PinOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+              )}
             </button>
             <button
               onClick={() => void hideHud()}

@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from "react";
 import {
-  Camera,
+  ChevronRight,
   Compass,
   EyeOff,
-  FileText,
   Layers,
-  Mic,
+  MessageSquare,
   MicOff,
+  Monitor,
   PhoneIncoming,
   Settings,
   Timer,
@@ -27,6 +27,7 @@ import {
 } from "../lib/tauriApi";
 import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
 import { SKIN_REGISTRY } from "../skins/registry";
+import { MascotRenderer } from "../skins/MascotRenderer";
 
 export const QuickMenuApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
@@ -37,9 +38,14 @@ export const QuickMenuApp: React.FC = () => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") void hideQuickMenu();
     };
+    const onBlur = () => {
+      void hideQuickMenu();
+    };
     window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", onBlur);
       void unlisten.then((u) => u());
     };
   }, []);
@@ -76,122 +82,151 @@ export const QuickMenuApp: React.FC = () => {
           borderColor: "var(--rom-border-strong)",
           color: "var(--rom-text)",
         }}
-        className="w-full h-full flex flex-col rounded-[6px] border shadow-[0_12px_32px_rgba(0,0,0,0.48)] overflow-hidden"
+        className="w-full h-full flex flex-col rounded-[6px] border shadow-[0_14px_36px_rgba(0,0,0,0.52)] overflow-hidden"
       >
-        {/* Crisp Header */}
+        {/* Friendly Greeting Header with Live Mini Mascot */}
         <div
           style={{
             backgroundColor: "var(--rom-bg-header)",
             borderColor: "var(--rom-border)",
           }}
-          className="px-3 py-2 border-b flex items-center justify-between"
+          className="px-3 py-2 border-b flex items-center gap-2.5 shrink-0"
         >
-          <span className="text-[11px] font-semibold tracking-wide uppercase">
-            Rom Quick Actions
-          </span>
-          <span
-            style={{ color: "var(--rom-text-muted)" }}
-            className="text-[10px] font-mono"
-          >
-            {activeSkinName}
-          </span>
-        </div>
-
-        {/* Action Rows — Straight, Crisp, Uniform Lucide Icons */}
-        <div className="p-1.5 space-y-0.5 flex-1">
-          {[
-            {
-              label: "Talk to Rom (Chat)",
-              kbd: "Click",
-              icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("chat")),
-            },
-            {
-              label: "Today & Priorities",
-              kbd: "",
-              icon: <FileText className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("today")),
-            },
-            {
-              label: "1-Step Fix Helper",
-              kbd: "",
-              icon: <Wrench className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("fix")),
-            },
-            {
-              label: "Region Snip Vision",
-              kbd: "Ctrl+Shift+X",
-              icon: <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => startRegionSnip("vision")),
-            },
-            {
-              label: "Voice Brain-Dump",
-              kbd: "Ctrl+Alt+V",
-              icon: <Mic className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("radar")),
-            },
-            {
-              label: "Answer Teams Call",
-              kbd: "Accept",
-              icon: <PhoneIncoming className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => controlTeamsCall("answer")),
-            },
-            {
-              label: "Mute / Unmute Mic",
-              kbd: "Teams",
-              icon: <MicOff className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => controlTeamsCall("mute")),
-            },
-            {
-              label: "Start 25m Focus Sprint",
-              kbd: "",
-              icon: <Timer className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => setFocusSprintActive(true)),
-            },
-            {
-              label: "Settings & Models",
-              kbd: "",
-              icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} />,
-              onClick: () => runAction(() => toggleHud("settings")),
-            },
-          ].map((row) => (
-            <button
-              key={row.label}
-              onClick={() => void row.onClick()}
-              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[4px] text-left text-[11px] font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+          <MascotRenderer skin={settings.skin} state="idle" size={30} />
+          <div className="min-w-0 flex-1 leading-tight">
+            <div className="text-xs font-semibold">Hi! How can I help?</div>
+            <div
+              style={{ color: "var(--rom-text-muted)" }}
+              className="text-[10px] truncate"
             >
-              <span className="flex items-center gap-2 min-w-0">
-                <span style={{ color: "var(--rom-accent)" }}>{row.icon}</span>
-                <span className="truncate">{row.label}</span>
-              </span>
-              {row.kbd && (
-                <span
-                  style={{ color: "var(--rom-text-muted)" }}
-                  className="text-[9px] font-mono shrink-0"
-                >
-                  {row.kbd}
-                </span>
-              )}
-            </button>
-          ))}
+              {activeSkinName} · Click outside to close
+            </div>
+          </div>
         </div>
 
-        {/* Inline Color Theme Picker + Mascot Cycler */}
+        {/* Scroll-safe Body */}
+        <div className="flex-1 overflow-y-auto rom-scroll p-2 space-y-2.5">
+          {/* 3 Friendly Primary Action Cards */}
+          <div className="space-y-1.5">
+            {[
+              {
+                title: "Chat with Rom",
+                desc: "Ask anything, search web, or open apps",
+                icon: <MessageSquare className="w-4 h-4" strokeWidth={1.75} />,
+                onClick: () => runAction(() => toggleHud("chat")),
+              },
+              {
+                title: "Look at My Screen",
+                desc: "Snip an error or window for instant help",
+                icon: <Monitor className="w-4 h-4" strokeWidth={1.75} />,
+                onClick: () => runAction(() => startRegionSnip("vision")),
+              },
+              {
+                title: "Today & Priorities",
+                desc: "Top 3 tasks, calls, Fix Vault & recap",
+                icon: <Compass className="w-4 h-4" strokeWidth={1.75} />,
+                onClick: () => runAction(() => toggleHud("today")),
+              },
+            ].map((item) => (
+              <button
+                key={item.title}
+                onClick={() => void item.onClick()}
+                style={{
+                  backgroundColor: "var(--rom-bg-panel)",
+                  borderColor: "var(--rom-border)",
+                }}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[5px] border text-left hover:bg-[var(--rom-bg-hover)] transition cursor-pointer group"
+              >
+                <span
+                  style={{
+                    backgroundColor: "var(--rom-accent-soft)",
+                    color: "var(--rom-accent)",
+                  }}
+                  className="p-1.5 rounded-[4px] shrink-0"
+                >
+                  {item.icon}
+                </span>
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div className="text-[11px] font-semibold truncate">{item.title}</div>
+                  <div
+                    style={{ color: "var(--rom-text-muted)" }}
+                    className="text-[10px] truncate"
+                  >
+                    {item.desc}
+                  </div>
+                </div>
+                <ChevronRight
+                  className="w-3.5 h-3.5 shrink-0 opacity-50 group-hover:opacity-100 transition"
+                  strokeWidth={1.75}
+                />
+              </button>
+            ))}
+          </div>
+
+          {/* 2x2 Quick Controls Grid */}
+          <div className="space-y-1">
+            <div
+              style={{ color: "var(--rom-text-muted)" }}
+              className="px-0.5 text-[10px] font-semibold uppercase tracking-wider"
+            >
+              Quick Controls
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {[
+                {
+                  label: "Answer Call",
+                  icon: <PhoneIncoming className="w-3.5 h-3.5" strokeWidth={1.75} />,
+                  onClick: () => runAction(() => controlTeamsCall("answer")),
+                },
+                {
+                  label: "Mute Mic",
+                  icon: <MicOff className="w-3.5 h-3.5" strokeWidth={1.75} />,
+                  onClick: () => runAction(() => controlTeamsCall("mute")),
+                },
+                {
+                  label: "1-Step Fix",
+                  icon: <Wrench className="w-3.5 h-3.5" strokeWidth={1.75} />,
+                  onClick: () => runAction(() => toggleHud("fix")),
+                },
+                {
+                  label: "25m Focus",
+                  icon: <Timer className="w-3.5 h-3.5" strokeWidth={1.75} />,
+                  onClick: () => runAction(() => setFocusSprintActive(true)),
+                },
+              ].map((btn) => (
+                <button
+                  key={btn.label}
+                  onClick={() => void btn.onClick()}
+                  style={{
+                    backgroundColor: "var(--rom-bg-panel)",
+                    borderColor: "var(--rom-border)",
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1.5 text-[11px] font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+                >
+                  <span style={{ color: "var(--rom-accent)" }}>{btn.icon}</span>
+                  <span className="truncate">{btn.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Friendly Theme Bar + Bottom Actions */}
         <div
           style={{
             backgroundColor: "var(--rom-bg-header)",
             borderColor: "var(--rom-border)",
           }}
-          className="px-2.5 py-2 border-t space-y-2"
+          className="px-2.5 py-2 border-t space-y-2 shrink-0"
         >
-          <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center justify-between gap-2">
             <span
               style={{ color: "var(--rom-text-muted)" }}
-              className="text-[10px] font-semibold uppercase tracking-wider"
+              className="text-[10px] font-medium truncate"
             >
-              Theme
+              Theme: <strong style={{ color: "var(--rom-text)" }}>{theme.name}</strong>
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               {ROM_THEMES.map((t) => {
                 const active = theme.id === t.id;
                 return (
@@ -211,17 +246,28 @@ export const QuickMenuApp: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-3 gap-1.5">
             <button
               onClick={() => void cycleSkin()}
               style={{
                 backgroundColor: "var(--rom-bg-panel)",
                 borderColor: "var(--rom-border)",
               }}
-              className="inline-flex items-center justify-center gap-1.5 rounded-[4px] border px-2 py-1 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
+              className="inline-flex items-center justify-center gap-1 rounded-[4px] border px-1.5 py-1.5 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
             >
               <Layers className="w-3 h-3" style={{ color: "var(--rom-accent)" }} />
-              Next Skin
+              Skin
+            </button>
+            <button
+              onClick={() => void runAction(() => toggleHud("settings"))}
+              style={{
+                backgroundColor: "var(--rom-bg-panel)",
+                borderColor: "var(--rom-border)",
+              }}
+              className="inline-flex items-center justify-center gap-1 rounded-[4px] border px-1.5 py-1.5 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
+            >
+              <Settings className="w-3 h-3" style={{ color: "var(--rom-accent)" }} />
+              Settings
             </button>
             <button
               onClick={() => void hideAllToTray()}
@@ -229,10 +275,10 @@ export const QuickMenuApp: React.FC = () => {
                 backgroundColor: "var(--rom-bg-panel)",
                 borderColor: "var(--rom-border)",
               }}
-              className="inline-flex items-center justify-center gap-1.5 rounded-[4px] border px-2 py-1 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
+              className="inline-flex items-center justify-center gap-1 rounded-[4px] border px-1.5 py-1.5 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
             >
               <EyeOff className="w-3 h-3" style={{ color: "var(--rom-text-muted)" }} />
-              Hide Rom
+              Hide
             </button>
           </div>
         </div>

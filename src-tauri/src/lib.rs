@@ -16,7 +16,7 @@ use state::{
     save_settings_to_disk, ActiveWindowContext, AppState, ContextAnchor, PinnedOcrZone, RomSettings,
 };
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Emitter, Manager, PhysicalSize, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub fn toggle_mascot_and_hud(app: &AppHandle) {
@@ -72,8 +72,9 @@ fn update_settings(
     save_settings_to_disk(&updated)?;
 
     if let Some(mascot) = app.get_webview_window("mascot") {
-        let pad_size = clamped_size + 32;
-        let _ = mascot.set_size(PhysicalSize::new(pad_size, pad_size));
+        // Use LogicalSize so 125%/150%/175% Windows DPI scaling never clips the mascot frame!
+        let pad_size = (clamped_size + 48) as f64;
+        let _ = mascot.set_size(LogicalSize::new(pad_size, pad_size));
         win32::apply_stealth_affinity(&mascot, updated.stealth_on_screen_share);
         if updated.visibility_mode == "hidden" {
             let _ = mascot.hide();
@@ -148,7 +149,11 @@ fn toggle_hud(app: AppHandle, tab: Option<String>) -> Result<bool, String> {
     };
     let is_vis = hud.is_visible().unwrap_or(false);
     if is_vis && tab.is_none() {
+        win32::mark_hud_hidden();
         let _ = hud.hide();
+        Ok(false)
+    } else if !is_vis && win32::hud_hidden_recently_ms(260) {
+        // Clicking mascot immediately after focus-blur hid the HUD should stay closed (no bounce)
         Ok(false)
     } else {
         win32::show_hud_anchored(&app, tab.as_deref())?;
@@ -157,8 +162,15 @@ fn toggle_hud(app: AppHandle, tab: Option<String>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn set_hud_pinned(state: tauri::State<'_, AppState>, pinned: bool) -> bool {
+    state.hud_pinned.store(pinned, Ordering::SeqCst);
+    pinned
+}
+
+#[tauri::command]
 fn hide_hud(app: AppHandle) -> Result<(), String> {
     if let Some(hud) = app.get_webview_window("hud") {
+        win32::mark_hud_hidden();
         let _ = hud.hide();
     }
     let vis = app
@@ -181,7 +193,10 @@ fn toggle_quick_menu(app: AppHandle) -> Result<bool, String> {
         return Err("Quick menu window missing".to_string());
     };
     if menu.is_visible().unwrap_or(false) {
+        win32::mark_menu_hidden();
         let _ = menu.hide();
+        Ok(false)
+    } else if win32::menu_hidden_recently_ms(260) {
         Ok(false)
     } else {
         win32::show_quick_menu_anchored(&app)?;
@@ -192,6 +207,7 @@ fn toggle_quick_menu(app: AppHandle) -> Result<bool, String> {
 #[tauri::command]
 fn hide_quick_menu(app: AppHandle) -> Result<(), String> {
     if let Some(menu) = app.get_webview_window("quickmenu") {
+        win32::mark_menu_hidden();
         let _ = menu.hide();
     }
     Ok(())
@@ -811,8 +827,8 @@ pub fn run() {
             };
 
             if let Some(mascot) = handle.get_webview_window("mascot") {
-                let pad_size = mascot_size + 32;
-                let _ = mascot.set_size(PhysicalSize::new(pad_size, pad_size));
+                let pad_size = (mascot_size + 48) as f64;
+                let _ = mascot.set_size(LogicalSize::new(pad_size, pad_size));
                 win32::apply_mascot_window_styles(&mascot);
                 win32::apply_stealth_affinity(&mascot, stealth);
                 win32::restore_mascot_anchor(&handle);
@@ -831,13 +847,30 @@ pub fn run() {
 
             if let Some(hud) = handle.get_webview_window("hud") {
                 win32::apply_stealth_affinity(&hud, stealth);
+                let h_clone = hud.clone();
+                let h_app = handle.clone();
+                hud.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        let pinned = h_app
+                            .state::<AppState>()
+                            .hud_pinned
+                            .load(Ordering::Relaxed);
+                        if !pinned && !win32::hud_shown_recently_ms(260) {
+                            win32::mark_hud_hidden();
+                            let _ = h_clone.hide();
+                        }
+                    }
+                });
             }
             if let Some(menu) = handle.get_webview_window("quickmenu") {
                 win32::apply_stealth_affinity(&menu, stealth);
                 let m_clone = menu.clone();
                 menu.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
-                        let _ = m_clone.hide();
+                        if !win32::menu_shown_recently_ms(220) {
+                            win32::mark_menu_hidden();
+                            let _ = m_clone.hide();
+                        }
                     }
                 });
             }
@@ -862,6 +895,7 @@ pub fn run() {
             set_mascot_state,
             set_focus_sprint_active,
             toggle_hud,
+            set_hud_pinned,
             hide_hud,
             toggle_quick_menu,
             hide_quick_menu,

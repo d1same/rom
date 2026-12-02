@@ -31,7 +31,7 @@ export const RomClassicSvg: React.FC<Props> = ({
   const ey = (lookY * 3.2).toFixed(1);
 
   return (
-    <svg viewBox="0 0 220 210" className="w-full h-full overflow-visible">
+    <svg viewBox="-24 -24 268 258" className="w-full h-full">
       <defs>
         <filter id="rom-glow" x="-40%" y="-40%" width="180%" height="180%">
           <feGaussianBlur stdDeviation="3.5" result="blur" />

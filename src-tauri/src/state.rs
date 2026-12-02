@@ -126,6 +126,7 @@ pub struct AppState {
     pub alert_count: Mutex<u32>,
     pub is_speaking: AtomicBool,
     pub focus_sprint_active: AtomicBool,
+    pub hud_pinned: AtomicBool,
     pub snip_mode: Mutex<String>, // "vision" | "pin_ocr"
     pub active_context: Mutex<Option<ActiveWindowContext>>,
     pub last_work_anchor: Mutex<Option<ContextAnchor>>,
@@ -140,6 +141,7 @@ impl AppState {
             alert_count: Mutex::new(0),
             is_speaking: AtomicBool::new(false),
             focus_sprint_active: AtomicBool::new(false),
+            hud_pinned: AtomicBool::new(false),
             snip_mode: Mutex::new("vision".to_string()),
             active_context: Mutex::new(None),
             last_work_anchor: Mutex::new(None),

@@ -120,11 +120,11 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
     }
   };
 
-  // Smooth head-turn & parallax lean following your cursor across all monitors!
+  // Smooth head-turn & parallax lean following your cursor across all monitors (bounded to avoid clipping)
   const tiltStyle: React.CSSProperties =
     interactive || externalGaze
       ? {
-          transform: `rotate(${(look.x * 6.5).toFixed(2)}deg) translate(${(look.x * 4.5).toFixed(1)}px, ${(look.y * 3.5).toFixed(1)}px)`,
+          transform: `rotate(${(look.x * 5.2).toFixed(2)}deg) translate(${(look.x * 3.2).toFixed(1)}px, ${(look.y * 2.4).toFixed(1)}px)`,
           transition: "transform 130ms ease-out",
         }
       : {};
