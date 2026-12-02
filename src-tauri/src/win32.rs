@@ -306,6 +306,55 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
+/// Anchors the compact right-click Quick Command Menu neatly beside Rom on whichever monitor Rom sits on.
+pub fn show_quick_menu_anchored(app: &AppHandle) -> Result<(), String> {
+    let mascot = app
+        .get_webview_window("mascot")
+        .ok_or_else(|| "Mascot window missing".to_string())?;
+    let menu = app
+        .get_webview_window("quickmenu")
+        .ok_or_else(|| "Quick menu window missing".to_string())?;
+
+    let m_pos = mascot.outer_position().map_err(|e| e.to_string())?;
+    let m_size = mascot.outer_size().map_err(|e| e.to_string())?;
+    let menu_size = menu.outer_size().map_err(|e| e.to_string())?;
+
+    if let Ok(Some(mon)) = mascot.current_monitor() {
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let gap = 10i32;
+
+        let mut target_x = if m_pos.x - mon_pos.x > (mon_size.width as i32) / 2 {
+            m_pos.x - (menu_size.width as i32) - gap
+        } else {
+            m_pos.x + (m_size.width as i32) + gap
+        };
+
+        let min_x = mon_pos.x + 10;
+        let max_x = mon_pos.x + (mon_size.width as i32) - (menu_size.width as i32) - 10;
+        target_x = target_x.clamp(min_x, max_x.max(min_x));
+
+        let mut target_y = m_pos.y + (m_size.height as i32) - (menu_size.height as i32);
+        let min_y = mon_pos.y + 10;
+        let max_y = mon_pos.y + (mon_size.height as i32) - (menu_size.height as i32) - 48;
+        target_y = target_y.clamp(min_y, max_y.max(min_y));
+
+        let _ = menu.set_position(PhysicalPosition::new(target_x, target_y));
+    }
+
+    let stealth = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.stealth_on_screen_share)
+        .unwrap_or(true);
+    apply_stealth_affinity(&menu, stealth);
+
+    let _ = menu.show();
+    let _ = menu.set_focus();
+    Ok(())
+}
+
 /// Sizes the transparent Region Snip overlay across the entire multi-monitor virtual desktop and displays it.
 pub fn open_snip_overlay(app: &AppHandle) -> Result<(), String> {
     let snip = app

@@ -82,7 +82,7 @@ export const SnipApp: React.FC = () => {
       onMouseUp={() => void handleMouseUp()}
       className="w-screen h-screen bg-slate-950/35 cursor-crosshair relative select-none"
     >
-      <div className="fixed top-5 left-1/2 -translate-x-1/2 rounded-full bg-[#12181f]/95 border border-emerald-400/40 px-4 py-1.5 text-xs font-medium text-emerald-200 shadow-lg pointer-events-none">
+      <div className="fixed top-5 left-1/2 -translate-x-1/2 rounded-[3px] bg-[var(--rom-bg-panel)]/95 border border-emerald-400/40 px-4 py-1.5 text-xs font-medium text-emerald-200 shadow-lg pointer-events-none">
         Drag to snip any error, RDP window, or ticket for Rom Vision · Press{" "}
         <kbd className="px-1.5 py-0.5 rounded bg-slate-800 font-mono">Esc</kbd> to cancel
       </div>
@@ -97,7 +97,7 @@ export const SnipApp: React.FC = () => {
           }}
           className="fixed border-2 border-emerald-400 bg-emerald-400/10 shadow-[0_0_24px_rgba(107,245,197,0.35)] pointer-events-none"
         >
-          <span className="absolute -bottom-6 right-0 rounded bg-[#12181f] px-1.5 py-0.5 text-[10px] font-mono text-emerald-300 border border-emerald-400/30">
+          <span className="absolute -bottom-6 right-0 rounded bg-[var(--rom-bg-panel)] px-1.5 py-0.5 text-[10px] font-mono text-emerald-300 border border-emerald-400/30">
             {Math.round(rect.w)} × {Math.round(rect.h)}
           </span>
         </div>

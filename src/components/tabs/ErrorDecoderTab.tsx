@@ -92,13 +92,13 @@ export const ErrorDecoderTab: React.FC<Props> = ({
         onChange={(e) => setErrorInput(e.target.value)}
         rows={3}
         placeholder="Paste Event ID (e.g. Event 4625 / 10016), PowerShell error, BSOD stop code, or Entra AADSTS50076..."
-        className="w-full rounded-xl bg-[#13191f] border border-slate-700/80 focus:border-cyan-400/60 focus:outline-none p-3 text-xs font-mono text-slate-100 placeholder:text-slate-500 resize-none select-text"
+        className="w-full rounded-[5px] bg-[var(--rom-bg-panel)] border border-[var(--rom-border-strong)] focus:border-cyan-400/60 focus:outline-none p-3 text-xs font-mono text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] resize-none select-text"
       />
 
       <div className="flex items-center justify-between gap-2">
         <button
           onClick={() => void startRegionSnip()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700/80 border border-[var(--rom-border-strong)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] cursor-pointer"
         >
           <Camera className="w-3.5 h-3.5 text-cyan-300" />
           Snip Event Viewer / BSOD
@@ -107,7 +107,7 @@ export const ErrorDecoderTab: React.FC<Props> = ({
         <button
           disabled={loading || (!errorInput.trim() && !imageBase64)}
           onClick={() => void decodeError()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-45 text-slate-950 font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-[4px] bg-cyan-400 hover:bg-cyan-300 disabled:opacity-45 text-[var(--rom-accent-fg)] font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
         >
           <Bug className="w-3.5 h-3.5" />
           {loading ? "Decoding..." : "Decode Error"}
@@ -115,13 +115,13 @@ export const ErrorDecoderTab: React.FC<Props> = ({
       </div>
 
       {errMsg && (
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+        <div className="rounded-[5px] border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
           {errMsg}
         </div>
       )}
 
       {output && (
-        <div className="rounded-xl border border-cyan-400/25 bg-[#121920] p-3.5 space-y-2.5">
+        <div className="rounded-[5px] border border-cyan-400/25 bg-[var(--rom-bg-panel)] p-3.5 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
               Decoded Error
@@ -129,7 +129,7 @@ export const ErrorDecoderTab: React.FC<Props> = ({
             <div className="flex items-center gap-1.5">
               <button
                 onClick={() => void speakText(output)}
-                className="inline-flex items-center gap-1 rounded-md bg-slate-800/80 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700 px-2 py-1 text-[11px] text-[var(--rom-text)] cursor-pointer"
               >
                 <Volume2 className="w-3.5 h-3.5 text-cyan-300" />
                 Speak
@@ -140,14 +140,14 @@ export const ErrorDecoderTab: React.FC<Props> = ({
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1500);
                 }}
-                className="inline-flex items-center gap-1 rounded-md bg-slate-800/80 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700 px-2 py-1 text-[11px] text-[var(--rom-text)] cursor-pointer"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? "Copied" : "Copy"}
               </button>
             </div>
           </div>
-          <div className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed select-text">
+          <div className="text-xs text-[var(--rom-text)] whitespace-pre-wrap leading-relaxed select-text">
             {output}
           </div>
         </div>

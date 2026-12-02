@@ -122,23 +122,23 @@ export const ShrinkItTab: React.FC<Props> = ({
   return (
     <div className="space-y-3">
       {blackFrameWarning && (
-        <div className="rounded-xl border border-amber-400/35 bg-amber-500/12 px-3 py-2 text-xs text-amber-200">
+        <div className="rounded-[5px] border border-amber-400/35 bg-amber-500/12 px-3 py-2 text-xs text-amber-200">
           <strong>Cordon Capture Protection detected:</strong> The snipped frame was solid black.
           Highlight the text and press <kbd className="px-1.5 py-0.5 rounded bg-slate-800 font-mono">Ctrl+C</kbd> twice instead!
         </div>
       )}
 
       {imageBase64 && (
-        <div className="relative rounded-xl border border-emerald-400/25 bg-[#12181e] p-2">
+        <div className="relative rounded-[5px] border border-emerald-400/25 bg-[#12181e] p-2">
           <img
             src={`data:image/png;base64,${imageBase64}`}
             alt="Snipped region"
-            className="max-h-32 w-full object-contain rounded-lg"
+            className="max-h-32 w-full object-contain rounded-[4px]"
           />
           <button
             onClick={() => setImageBase64(null)}
             title="Remove screenshot"
-            className="absolute top-2.5 right-2.5 rounded-full bg-slate-900/90 p-1 text-slate-300 hover:text-white cursor-pointer"
+            className="absolute top-2.5 right-2.5 rounded-[3px] bg-slate-900/90 p-1 text-[var(--rom-text-sec)] hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -151,17 +151,17 @@ export const ShrinkItTab: React.FC<Props> = ({
           onChange={(e) => setInputText(e.target.value)}
           rows={4}
           placeholder="Paste a wall of text, Microsoft Learn doc, angry VIP email — or press Ctrl+C twice / Ctrl+Shift+X anywhere..."
-          className="w-full rounded-xl bg-[#13191f] border border-slate-700/80 focus:border-emerald-400/60 focus:outline-none p-3 text-xs text-slate-100 placeholder:text-slate-500 resize-none select-text"
+          className="w-full rounded-[5px] bg-[var(--rom-bg-panel)] border border-[var(--rom-border-strong)] focus:border-emerald-400/60 focus:outline-none p-3 text-xs text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] resize-none select-text"
         />
 
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <button
             type="button"
             onClick={() => setCalmFilter((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium border transition cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1.5 text-xs font-medium border transition cursor-pointer ${
               calmFilter
                 ? "bg-amber-400/15 border-amber-400/45 text-amber-200"
-                : "bg-slate-800/70 border-slate-700 text-slate-300 hover:border-slate-600"
+                : "bg-[var(--rom-bg-panel)] border-[var(--rom-border-strong)] text-[var(--rom-text-sec)] hover:border-slate-600"
             }`}
             title="Strips hostile/ALL-CAPS anger into calm factual bullets"
           >
@@ -173,7 +173,7 @@ export const ShrinkItTab: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => void startRegionSnip()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700/80 border border-[var(--rom-border-strong)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] transition cursor-pointer"
               title="Region Snip (Ctrl+Shift+X)"
             >
               <Camera className="w-3.5 h-3.5 text-cyan-300" />
@@ -184,7 +184,7 @@ export const ShrinkItTab: React.FC<Props> = ({
               type="button"
               disabled={loading || (!inputText.trim() && !imageBase64)}
               onClick={() => void runShrink(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-45 text-slate-950 font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[4px] bg-[var(--rom-accent)] hover:brightness-110 disabled:opacity-45 text-[var(--rom-accent-fg)] font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
               {loading ? "Shrinking..." : "Shrink It"}
@@ -194,7 +194,7 @@ export const ShrinkItTab: React.FC<Props> = ({
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200 space-y-2">
+        <div className="rounded-[5px] border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200 space-y-2">
           <p>{error}</p>
           {error.includes("RAM Guardrail") && (
             <button
@@ -208,7 +208,7 @@ export const ShrinkItTab: React.FC<Props> = ({
       )}
 
       {output && (
-        <div className="rounded-xl border border-emerald-400/25 bg-[#121920] p-3.5 space-y-2.5">
+        <div className="rounded-[5px] border border-emerald-400/25 bg-[var(--rom-bg-panel)] p-3.5 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
               Rom Rescue Summary
@@ -216,7 +216,7 @@ export const ShrinkItTab: React.FC<Props> = ({
             <div className="flex items-center gap-1.5">
               <button
                 onClick={() => void handleSpeak()}
-                className="inline-flex items-center gap-1 rounded-md bg-slate-800/80 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700 px-2 py-1 text-[11px] text-[var(--rom-text)] cursor-pointer"
               >
                 {speaking ? (
                   <VolumeX className="w-3.5 h-3.5 text-amber-300" />
@@ -231,14 +231,14 @@ export const ShrinkItTab: React.FC<Props> = ({
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1500);
                 }}
-                className="inline-flex items-center gap-1 rounded-md bg-slate-800/80 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-bg-panel)] hover:bg-slate-700 px-2 py-1 text-[11px] text-[var(--rom-text)] cursor-pointer"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? "Copied" : "Copy"}
               </button>
             </div>
           </div>
-          <div className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed select-text">
+          <div className="text-xs text-[var(--rom-text)] whitespace-pre-wrap leading-relaxed select-text">
             {output}
           </div>
         </div>

@@ -179,18 +179,18 @@ export const SettingsTab: React.FC<Props> = ({
   return (
     <div className="space-y-4 text-xs">
       {/* === 1. IN-APP AUTO-UPDATER (GITHUB RELEASES) === */}
-      <section className="rounded-xl border border-[var(--rom-border)] bg-[#12181f] p-3 space-y-2">
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Download className="w-4 h-4 text-[var(--rom-accent)]" />
             <div>
-              <div className="font-semibold text-slate-100">
+              <div className="font-semibold text-[var(--rom-text)]">
                 In-App Auto-Updater{" "}
-                <span className="font-mono text-[10px] text-slate-400">
+                <span className="font-mono text-[10px] text-[var(--rom-text-muted)]">
                   (v{updateInfo?.currentVersion ?? "1.0.0"})
                 </span>
               </div>
-              <div className="text-[10px] text-slate-400">
+              <div className="text-[10px] text-[var(--rom-text-muted)]">
                 Automatically pulls new GitHub releases from d1same/rom
               </div>
             </div>
@@ -198,7 +198,7 @@ export const SettingsTab: React.FC<Props> = ({
           <button
             disabled={checkingUpd}
             onClick={() => void runUpdateCheck()}
-            className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-100 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-[4px] bg-slate-800 hover:bg-slate-700 border border-[var(--rom-border-strong)] px-2.5 py-1 text-[11px] font-semibold text-[var(--rom-text)] cursor-pointer"
           >
             <RefreshCw className={`w-3 h-3 ${checkingUpd ? "animate-spin" : ""}`} />
             {checkingUpd ? "Checking..." : "Check Now"}
@@ -206,7 +206,7 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
 
         {updateInfo && (
-          <div className="rounded-lg bg-[#0d1217] border border-slate-800 p-2.5 space-y-2">
+          <div className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] p-2.5 space-y-2">
             {updateInfo.updateAvailable ? (
               <>
                 <div className="flex items-center justify-between">
@@ -216,14 +216,14 @@ export const SettingsTab: React.FC<Props> = ({
                   <button
                     disabled={Boolean(updProgress)}
                     onClick={() => void runInstallUpdate()}
-                    className="rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold px-3 py-1 text-[11px] cursor-pointer"
+                    className="rounded-[4px] bg-[var(--rom-accent)] hover:brightness-110 text-[var(--rom-accent-fg)] font-bold px-3 py-1 text-[11px] cursor-pointer"
                   >
                     Update & Restart
                   </button>
                 </div>
                 {updProgress && (
                   <div className="space-y-1">
-                    <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div className="h-1.5 w-full rounded-[3px] bg-slate-800 overflow-hidden">
                       <div
                         style={{ width: `${updProgress.percent}%` }}
                         className="h-full bg-emerald-400 transition-all duration-200"
@@ -234,7 +234,7 @@ export const SettingsTab: React.FC<Props> = ({
                 )}
               </>
             ) : (
-              <div className="text-[11px] text-slate-300">
+              <div className="text-[11px] text-[var(--rom-text-sec)]">
                 {updateInfo.needsTokenHint
                   ? updateInfo.releaseNotes
                   : `You're up to date (v${updateInfo.currentVersion}). Auto-checks every hour on GitHub!`}
@@ -248,19 +248,22 @@ export const SettingsTab: React.FC<Props> = ({
             value={settings.githubUpdateToken}
             onChange={(e) => patch({ githubUpdateToken: e.target.value })}
             placeholder="Optional GitHub PAT (only needed while d1same/rom is private)"
-            className="flex-1 rounded-lg bg-[#0d1217] border border-slate-800 px-2.5 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 select-text"
+            className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] select-text"
           />
         </div>
         {updErr && <div className="text-[11px] text-rose-300">{updErr}</div>}
       </section>
 
-      {/* === 2. HUD COLOR THEMES (5 CURATED PALETTES) === */}
+      {/* === 2. COLOR THEMES (6 ARCHITECTURAL PALETTES FOR HUD & MENU) === */}
       <section className="space-y-2">
-        <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-          <Palette className="w-3.5 h-3.5 text-[var(--rom-accent)]" />
-          HUD & Tray Color Theme
+        <h3
+          style={{ color: "var(--rom-text-sec)" }}
+          className="text-[11px] font-semibold uppercase tracking-wider flex items-center gap-1.5"
+        >
+          <Palette className="w-3.5 h-3.5" style={{ color: "var(--rom-accent)" }} strokeWidth={1.75} />
+          Color Theme (HUD, Menu & Tray)
         </h3>
-        <div className="grid grid-cols-5 gap-1.5">
+        <div className="grid grid-cols-3 gap-1.5">
           {ROM_THEMES.map((t) => {
             const active = settings.theme === t.id;
             return (
@@ -268,22 +271,18 @@ export const SettingsTab: React.FC<Props> = ({
                 key={t.id}
                 onClick={() => patch({ theme: t.id as ThemeId })}
                 title={`${t.name} — ${t.tagline}`}
-                className={`rounded-xl p-2 border flex flex-col items-center gap-1.5 transition cursor-pointer ${
-                  active
-                    ? "bg-slate-800/90 border-slate-300/70"
-                    : "bg-[#12181f] border-slate-800 hover:border-slate-600"
-                }`}
+                style={{
+                  backgroundColor: active ? "var(--rom-accent-soft)" : "var(--rom-bg-panel)",
+                  borderColor: active ? "var(--rom-accent)" : "var(--rom-border)",
+                  color: "var(--rom-text)",
+                }}
+                className="rounded-[4px] px-2 py-1.5 border flex items-center gap-2 transition cursor-pointer hover:bg-[var(--rom-bg-hover)]"
               >
                 <span
-                  style={{
-                    backgroundColor: t.swatch,
-                    boxShadow: active ? `0 0 10px ${t.swatch}` : "none",
-                  }}
-                  className="w-4 h-4 rounded-full"
+                  style={{ backgroundColor: t.swatch }}
+                  className="w-3 h-3 rounded-[2px] shrink-0 border border-black/20"
                 />
-                <span className="text-[9px] font-semibold text-slate-200 truncate max-w-full">
-                  {t.name.split(" ")[0]}
-                </span>
+                <span className="text-[10px] font-medium truncate">{t.name}</span>
               </button>
             );
           })}
@@ -298,7 +297,7 @@ export const SettingsTab: React.FC<Props> = ({
           </h3>
           <button
             onClick={() => setDemoCycling((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold border cursor-pointer ${
+            className={`inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[10px] font-semibold border cursor-pointer ${
               demoCycling
                 ? "bg-amber-400/20 border-amber-400/45 text-amber-200"
                 : "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
@@ -314,10 +313,10 @@ export const SettingsTab: React.FC<Props> = ({
             <button
               key={st.id}
               onClick={() => selectPreviewState(st.id)}
-              className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition cursor-pointer ${
+              className={`px-2 py-0.5 rounded-[4px] text-[10px] font-medium transition cursor-pointer ${
                 previewState === st.id
                   ? "bg-[var(--rom-accent-soft)] text-[var(--rom-accent)] border border-[var(--rom-border)]"
-                  : "bg-slate-800/70 text-slate-400 hover:text-slate-200 border border-transparent"
+                  : "bg-[var(--rom-bg-panel)] text-[var(--rom-text-muted)] hover:text-[var(--rom-text)] border border-transparent"
               }`}
             >
               {st.label}
@@ -332,10 +331,10 @@ export const SettingsTab: React.FC<Props> = ({
               <button
                 key={skin.id}
                 onClick={() => patch({ skin: skin.id as SkinId })}
-                className={`rounded-xl p-2 border text-left transition flex items-center gap-2 cursor-pointer ${
+                className={`rounded-[5px] p-2 border text-left transition flex items-center gap-2 cursor-pointer ${
                   active
                     ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)]"
-                    : "bg-[#12181f] border-slate-800 hover:border-slate-600"
+                    : "bg-[var(--rom-bg-panel)] border-[var(--rom-border)] hover:border-slate-600"
                 }`}
               >
                 <MascotRenderer skin={skin.id} state={previewState} alertCount={3} size={52} interactive />
@@ -343,8 +342,8 @@ export const SettingsTab: React.FC<Props> = ({
                   <div className="text-[9px] font-bold uppercase tracking-wider text-[var(--rom-accent)]">
                     Pack #{skin.packNumber}
                   </div>
-                  <div className="font-semibold text-slate-100 text-xs truncate">{skin.name}</div>
-                  <div className="text-[10px] text-slate-400 truncate">{skin.subtitle}</div>
+                  <div className="font-semibold text-[var(--rom-text)] text-xs truncate">{skin.name}</div>
+                  <div className="text-[10px] text-[var(--rom-text-muted)] truncate">{skin.subtitle}</div>
                 </div>
               </button>
             );
@@ -358,16 +357,16 @@ export const SettingsTab: React.FC<Props> = ({
               <button
                 key={skin.id}
                 onClick={() => patch({ skin: skin.id as SkinId })}
-                className={`rounded-xl p-2 border text-left transition flex items-center gap-2 cursor-pointer ${
+                className={`rounded-[5px] p-2 border text-left transition flex items-center gap-2 cursor-pointer ${
                   active
                     ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)]"
-                    : "bg-[#12181f] border-slate-800 hover:border-slate-600"
+                    : "bg-[var(--rom-bg-panel)] border-[var(--rom-border)] hover:border-slate-600"
                 }`}
               >
                 <MascotRenderer skin={skin.id} state={previewState} alertCount={3} size={42} interactive />
                 <div className="min-w-0">
-                  <div className="text-[9px] uppercase text-slate-500 font-semibold">Bonus</div>
-                  <div className="font-semibold text-slate-100 text-[11px] truncate">{skin.name}</div>
+                  <div className="text-[9px] uppercase text-[var(--rom-text-muted)] font-semibold">Bonus</div>
+                  <div className="font-semibold text-[var(--rom-text)] text-[11px] truncate">{skin.name}</div>
                 </div>
               </button>
             );
@@ -376,13 +375,13 @@ export const SettingsTab: React.FC<Props> = ({
       </section>
 
       {/* === 4. PINNED-ZONE OCR HALO QUEUE + CORDON WINDOW INSPECTOR === */}
-      <section className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2.5">
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ScanSearch className="w-4 h-4 text-cyan-300" />
             <div>
-              <div className="font-semibold text-slate-100">Pinned Halo Queue WinRT OCR</div>
-              <div className="text-[10px] text-slate-400">
+              <div className="font-semibold text-[var(--rom-text)]">Pinned Halo Queue WinRT OCR</div>
+              <div className="text-[10px] text-[var(--rom-text-muted)]">
                 {settings.pinnedOcrZone
                   ? `Pinned (${settings.pinnedOcrZone.width}×${settings.pinnedOcrZone.height}) — watches for New / Customer Replied / SLA`
                   : "Pin your Halo queue region on any monitor (<30 MB RAM, 0% GPU)"}
@@ -391,18 +390,18 @@ export const SettingsTab: React.FC<Props> = ({
           </div>
           <button
             onClick={() => void startRegionSnip("pin_ocr")}
-            className="rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer shrink-0"
+            className="rounded-[4px] bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer shrink-0"
           >
             {settings.pinnedOcrZone ? "Re-Pin" : "Pin Zone"}
           </button>
         </div>
 
-        <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+        <div className="flex items-center justify-between pt-1 border-t border-[var(--rom-border)]">
           <div className="flex items-center gap-2">
             <Crosshair className="w-4 h-4 text-emerald-300" />
             <div>
-              <div className="font-semibold text-slate-100">Inspect Cordon / Teams Window</div>
-              <div className="text-[10px] text-slate-400">
+              <div className="font-semibold text-[var(--rom-text)]">Inspect Cordon / Teams Window</div>
+              <div className="text-[10px] text-[var(--rom-text-muted)]">
                 Click, then focus Cordon for 3s to verify tenant & ticket parsing
               </div>
             </div>
@@ -418,14 +417,14 @@ export const SettingsTab: React.FC<Props> = ({
                 setInspecting(false);
               }
             }}
-            className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer shrink-0"
+            className="rounded-[4px] bg-slate-800 hover:bg-slate-700 border border-[var(--rom-border-strong)] px-2.5 py-1 text-[11px] text-[var(--rom-text)] cursor-pointer shrink-0"
           >
             {inspecting ? "Focus window (3s)..." : "Inspect (3s)"}
           </button>
         </div>
 
         {inspection && (
-          <div className="rounded-lg bg-[#0d1217] border border-slate-800 p-2 text-[10px] text-slate-300 space-y-0.5 select-text">
+          <div className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] p-2 text-[10px] text-[var(--rom-text-sec)] space-y-0.5 select-text">
             <div><strong>Process:</strong> {inspection.appName}</div>
             <div className="truncate"><strong>Title:</strong> {inspection.windowTitle}</div>
             <div>
@@ -436,12 +435,12 @@ export const SettingsTab: React.FC<Props> = ({
       </section>
 
       {/* === 5. WRONG-CLIENT GUARDRAIL CLIENT LIST === */}
-      <section className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2">
-        <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
+        <div className="flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
           <Shield className="w-4 h-4 text-rose-300" />
           Wrong-Client / Tenant Guardrail List ({settings.knownClients.length})
         </div>
-        <p className="text-[10px] text-slate-400">
+        <p className="text-[10px] text-[var(--rom-text-muted)]">
           Add client names so Rom warns immediately if your Halo reply mentions Client A while Cordon is focused on Client B.
         </p>
         <div className="flex gap-1.5">
@@ -449,11 +448,11 @@ export const SettingsTab: React.FC<Props> = ({
             value={newClient}
             onChange={(e) => setNewClient(e.target.value)}
             placeholder="e.g. Contoso, Fabrikam, Northwind..."
-            className="flex-1 rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1 text-xs text-slate-100 select-text"
+            className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2.5 py-1 text-xs text-[var(--rom-text)] select-text"
           />
           <button
             onClick={addKnownClient}
-            className="rounded-lg bg-rose-500/20 border border-rose-400/40 px-2.5 py-1 text-xs font-semibold text-rose-200 cursor-pointer"
+            className="rounded-[4px] bg-rose-500/20 border border-rose-400/40 px-2.5 py-1 text-xs font-semibold text-rose-200 cursor-pointer"
           >
             Add
           </button>
@@ -463,14 +462,14 @@ export const SettingsTab: React.FC<Props> = ({
             {settings.knownClients.map((c) => (
               <span
                 key={c}
-                className="inline-flex items-center gap-1 rounded-full bg-slate-800 border border-slate-700 px-2 py-0.5 text-[10px] text-slate-200"
+                className="inline-flex items-center gap-1 rounded-[3px] bg-slate-800 border border-[var(--rom-border-strong)] px-2 py-0.5 text-[10px] text-[var(--rom-text)]"
               >
                 {c}
                 <button
                   onClick={() =>
                     patch({ knownClients: settings.knownClients.filter((x) => x !== c) })
                   }
-                  className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                  className="text-[var(--rom-text-muted)] hover:text-rose-300 cursor-pointer"
                 >
                   ×
                 </button>
@@ -481,13 +480,13 @@ export const SettingsTab: React.FC<Props> = ({
       </section>
 
       {/* === 6. STEALTH, SIZE & VISIBILITY === */}
-      <section className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2.5">
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <EyeOff className="w-4 h-4 text-[var(--rom-accent)]" />
             <div>
-              <div className="font-semibold text-slate-100">Stealth on Screen Share</div>
-              <div className="text-[10px] text-slate-400">Invisible in Teams / Take Control (WDA_EXCLUDEFROMCAPTURE)</div>
+              <div className="font-semibold text-[var(--rom-text)]">Stealth on Screen Share</div>
+              <div className="text-[10px] text-[var(--rom-text-muted)]">Invisible in Teams / Take Control (WDA_EXCLUDEFROMCAPTURE)</div>
             </div>
           </div>
           <input
@@ -499,7 +498,7 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center justify-between gap-3">
-          <span className="text-slate-300">Mascot Size ({settings.mascotSize}px)</span>
+          <span className="text-[var(--rom-text-sec)]">Mascot Size ({settings.mascotSize}px)</span>
           <input
             type="range"
             min={64}
@@ -512,11 +511,11 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="text-slate-300">Visibility Mode</span>
+          <span className="text-[var(--rom-text-sec)]">Visibility Mode</span>
           <select
             value={settings.visibilityMode}
             onChange={(e) => patch({ visibilityMode: e.target.value as VisibilityMode })}
-            className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100"
+            className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
           >
             <option value="always">Always Visible</option>
             <option value="auto_peek">Auto-Peek (Focus Friendly)</option>
@@ -526,9 +525,9 @@ export const SettingsTab: React.FC<Props> = ({
       </section>
 
       {/* === 7. 100% BUILT-IN LOCAL AI (HUGGING FACE GGUF — ZERO OLLAMA!) === */}
-      <section className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2.5">
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2.5">
         <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
             <Cpu className="w-4 h-4 text-cyan-300" />
             100% Built-in AI (Hugging Face · Zero Ollama)
           </span>
@@ -545,20 +544,20 @@ export const SettingsTab: React.FC<Props> = ({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => patch({ aiBackend: "builtin_llama" })}
-            className={`rounded-lg py-1.5 px-2 text-[11px] font-semibold border cursor-pointer ${
+            className={`rounded-[4px] py-1.5 px-2 text-[11px] font-semibold border cursor-pointer ${
               settings.aiBackend === "builtin_llama"
                 ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
-                : "bg-slate-900 border-slate-800 text-slate-400"
+                : "bg-[var(--rom-bg-input)] border-[var(--rom-border)] text-[var(--rom-text-muted)]"
             }`}
           >
             Built-in Engine (No Ollama)
           </button>
           <button
             onClick={() => patch({ aiBackend: "external_ollama" })}
-            className={`rounded-lg py-1.5 px-2 text-[11px] font-semibold border cursor-pointer ${
+            className={`rounded-[4px] py-1.5 px-2 text-[11px] font-semibold border cursor-pointer ${
               settings.aiBackend === "external_ollama"
                 ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
-                : "bg-slate-900 border-slate-800 text-slate-400"
+                : "bg-[var(--rom-bg-input)] border-[var(--rom-border)] text-[var(--rom-text-muted)]"
             }`}
           >
             External Ollama (Optional)
@@ -566,20 +565,20 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
 
         {hardware && (
-          <div className="rounded-lg bg-[#0d1217] border border-slate-800 p-2 text-[11px] text-slate-300 space-y-1">
+          <div className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] p-2 text-[11px] text-[var(--rom-text-sec)] space-y-1">
             <div className="flex justify-between">
               <span>RAM Free / Total:</span>
               <span className="font-mono text-emerald-300">
                 {hardware.availableRamGb} GB / {hardware.totalRamGb} GB
               </span>
             </div>
-            <div className="text-[10px] text-slate-400">{hardware.recommendedReason}</div>
+            <div className="text-[10px] text-[var(--rom-text-muted)]">{hardware.recommendedReason}</div>
           </div>
         )}
 
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-[10px] text-slate-400">Active Hugging Face Model</span>
+            <span className="text-[10px] text-[var(--rom-text-muted)]">Active Hugging Face Model</span>
             <select
               value={settings.ollamaModel}
               onChange={(e) => {
@@ -590,7 +589,7 @@ export const SettingsTab: React.FC<Props> = ({
                   void pullLocalModel(chosen);
                 }
               }}
-              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-100"
+              className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1.5 text-xs text-[var(--rom-text)]"
             >
               {BUILTIN_MODELS.map((m) => (
                 <option key={m.id} value={m.id}>{m.label}</option>
@@ -604,11 +603,11 @@ export const SettingsTab: React.FC<Props> = ({
           </label>
 
           <label className="space-y-1">
-            <span className="text-[10px] text-slate-400">Idle RAM Unload</span>
+            <span className="text-[10px] text-[var(--rom-text-muted)]">Idle RAM Unload</span>
             <select
               value={settings.ollamaKeepAlive}
               onChange={(e) => patch({ ollamaKeepAlive: e.target.value })}
-              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-100"
+              className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1.5 text-xs text-[var(--rom-text)]"
             >
               <option value="1m">1 min (Ultra-lean)</option>
               <option value="3m">3 min (Recommended)</option>
@@ -619,7 +618,7 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
-          <span className="text-[11px] text-slate-400">
+          <span className="text-[11px] text-[var(--rom-text-muted)]">
             Status:{" "}
             {ollama?.activeModelInstalled ? (
               <span className="text-emerald-300 font-medium">
@@ -635,7 +634,7 @@ export const SettingsTab: React.FC<Props> = ({
             {!ollama?.activeModelInstalled && (
               <button
                 onClick={() => void autoSetupLocalAi(settings.ollamaModel)}
-                className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 Download from HF
@@ -652,7 +651,7 @@ export const SettingsTab: React.FC<Props> = ({
                   setUnloading(false);
                 }
               }}
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[4px] bg-slate-800 hover:bg-slate-700 border border-[var(--rom-border-strong)] px-2 py-1 text-[11px] text-[var(--rom-text)] cursor-pointer"
             >
               <HardDrive className="w-3 h-3 text-emerald-300" />
               {unloading ? "Freeing..." : "Free RAM Now"}
@@ -662,9 +661,9 @@ export const SettingsTab: React.FC<Props> = ({
       </section>
 
       {/* === 8. VOICE & "SOUNDS LIKE ME" STYLE SAMPLES === */}
-      <section className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2.5">
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2.5">
         <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
             <Volume2 className="w-4 h-4 text-[var(--rom-accent)]" />
             Local Voice (Auto-Mutes on Teams Calls)
           </span>
@@ -676,8 +675,8 @@ export const SettingsTab: React.FC<Props> = ({
           />
         </div>
 
-        <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
-          <div className="font-semibold text-slate-200">
+        <div className="space-y-1.5 pt-1 border-t border-[var(--rom-border)]">
+          <div className="font-semibold text-[var(--rom-text)]">
             "Sounds Like Me" Style Samples ({settings.userStyleSamples.length}/15)
           </div>
           <div className="flex gap-1.5">
@@ -686,11 +685,11 @@ export const SettingsTab: React.FC<Props> = ({
               value={newSample}
               onChange={(e) => setNewSample(e.target.value)}
               placeholder="Paste one real past ticket reply..."
-              className="flex-1 rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 select-text"
+              className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] select-text"
             />
             <button
               onClick={addStyleSample}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--rom-accent)] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--rom-accent)] cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               Add
@@ -701,7 +700,7 @@ export const SettingsTab: React.FC<Props> = ({
               {settings.userStyleSamples.map((sample, idx) => (
                 <div
                   key={idx}
-                  className="flex items-center justify-between gap-2 rounded-lg bg-[#0d1217] px-2 py-1 text-[11px] text-slate-300"
+                  className="flex items-center justify-between gap-2 rounded-[4px] bg-[var(--rom-bg-input)] px-2 py-1 text-[11px] text-[var(--rom-text-sec)]"
                 >
                   <span className="truncate">{sample}</span>
                   <button
@@ -710,7 +709,7 @@ export const SettingsTab: React.FC<Props> = ({
                         userStyleSamples: settings.userStyleSamples.filter((_, i) => i !== idx),
                       })
                     }
-                    className="text-slate-500 hover:text-rose-300 cursor-pointer"
+                    className="text-[var(--rom-text-muted)] hover:text-rose-300 cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>

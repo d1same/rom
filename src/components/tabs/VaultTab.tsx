@@ -178,10 +178,10 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
           <button
             key={t.id}
             onClick={() => setSubTab(t.id)}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-1.5 px-2 text-[11px] font-semibold border transition cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-[5px] py-1.5 px-2 text-[11px] font-semibold border transition cursor-pointer ${
               subTab === t.id
                 ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
-                : "bg-[#12181f] border-slate-800 text-slate-400 hover:text-slate-200"
+                : "bg-[var(--rom-bg-panel)] border-[var(--rom-border)] text-[var(--rom-text-muted)] hover:text-[var(--rom-text)]"
             }`}
           >
             {t.icon}
@@ -195,18 +195,18 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
         <div className="space-y-2.5">
           <div className="flex gap-1.5">
             <div className="relative flex-1">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-[var(--rom-text-muted)] absolute left-2.5 top-2.5" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search past fixes, Event IDs, 0x8007..., tags..."
-                className="w-full rounded-xl bg-[#11171d] border border-slate-700/80 focus:border-[var(--rom-accent)] focus:outline-none pl-8 pr-3 py-1.5 text-xs text-slate-100 select-text"
+                className="w-full rounded-[5px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] focus:border-[var(--rom-accent)] focus:outline-none pl-8 pr-3 py-1.5 text-xs text-[var(--rom-text)] select-text"
               />
             </div>
             <button
               onClick={() => setShowAddFix((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-xl bg-[var(--rom-accent)] text-slate-950 font-semibold px-2.5 text-xs cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] font-semibold px-2.5 text-xs cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               Save Fix
@@ -214,40 +214,40 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
           </div>
 
           {showAddFix && (
-            <form onSubmit={(e) => void handleSaveFix(e)} className="rounded-xl border border-slate-700 bg-[#12181f] p-3 space-y-2">
+            <form onSubmit={(e) => void handleSaveFix(e)} className="rounded-[5px] border border-[var(--rom-border-strong)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
               <input
                 value={fixForm.title}
                 onChange={(e) => setFixForm({ ...fixForm, title: e.target.value })}
                 placeholder="Short title (e.g. SonicWall NetExtender cert error after 24H2)"
-                className="w-full rounded-lg bg-[#0d1217] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100 select-text"
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] select-text"
                 required
               />
               <input
                 value={fixForm.errorCodes}
                 onChange={(e) => setFixForm({ ...fixForm, errorCodes: e.target.value })}
                 placeholder="Error codes / Event IDs (e.g. Event 4625, 0x80070005)"
-                className="w-full rounded-lg bg-[#0d1217] border border-slate-800 px-2.5 py-1.5 text-xs font-mono text-slate-100 select-text"
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1.5 text-xs font-mono text-[var(--rom-text)] select-text"
               />
               <textarea
                 value={fixForm.symptom}
                 onChange={(e) => setFixForm({ ...fixForm, symptom: e.target.value })}
                 rows={2}
                 placeholder="Symptom..."
-                className="w-full rounded-lg bg-[#0d1217] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100 resize-none select-text"
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] resize-none select-text"
               />
               <textarea
                 value={fixForm.resolution}
                 onChange={(e) => setFixForm({ ...fixForm, resolution: e.target.value })}
                 rows={2}
                 placeholder="Exact resolution / PowerShell fix that worked..."
-                className="w-full rounded-lg bg-[#0d1217] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100 resize-none select-text"
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] resize-none select-text"
                 required
               />
               <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setShowAddFix(false)} className="text-xs text-slate-400 px-2 cursor-pointer">
+                <button type="button" onClick={() => setShowAddFix(false)} className="text-xs text-[var(--rom-text-muted)] px-2 cursor-pointer">
                   Cancel
                 </button>
-                <button type="submit" className="rounded-lg bg-emerald-400 text-slate-950 font-semibold px-3 py-1 text-xs cursor-pointer">
+                <button type="submit" className="rounded-[4px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] font-semibold px-3 py-1 text-xs cursor-pointer">
                   Save to Local Vault
                 </button>
               </div>
@@ -255,16 +255,16 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
           )}
 
           {fixes.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-400">
+            <div className="rounded-[5px] border border-dashed border-[var(--rom-border)] p-4 text-center text-xs text-[var(--rom-text-muted)]">
               No saved fixes yet. Save your hard-won fixes here and Rom will proactively resurface them whenever that error shows up again!
             </div>
           ) : (
             <div className="space-y-2">
               {fixes.map((fix) => (
-                <div key={fix.id} className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-1.5">
+                <div key={fix.id} className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-1.5">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="text-xs font-semibold text-slate-100">{fix.title}</div>
+                      <div className="text-xs font-semibold text-[var(--rom-text)]">{fix.title}</div>
                       {fix.errorCodes && (
                         <div className="text-[10px] font-mono text-cyan-300">{fix.errorCodes}</div>
                       )}
@@ -278,7 +278,7 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                           setTimeout(() => setCopiedId(null), 1500);
                           await loadFixes(query);
                         }}
-                        className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[10px] text-slate-200 cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-[4px] bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[10px] text-[var(--rom-text)] cursor-pointer"
                       >
                         {copiedId === fix.id ? <Check className="w-3 h-3 text-emerald-300" /> : <Copy className="w-3 h-3" />}
                         {copiedId === fix.id ? "Copied" : `Copy (${fix.timesReused})`}
@@ -288,13 +288,13 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                           await deleteFixVaultEntry(fix.id);
                           await loadFixes(query);
                         }}
-                        className="text-slate-500 hover:text-rose-300 p-1 cursor-pointer"
+                        className="text-[var(--rom-text-muted)] hover:text-rose-300 p-1 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
                   </div>
-                  <p className="text-[11px] text-slate-300 whitespace-pre-wrap select-text">{fix.resolution}</p>
+                  <p className="text-[11px] text-[var(--rom-text-sec)] whitespace-pre-wrap select-text">{fix.resolution}</p>
                 </div>
               ))}
             </div>
@@ -306,30 +306,30 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
       {subTab === "recap" && recap && (
         <div className="space-y-3">
           {/* Daily Wins Victory Receipt */}
-          <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3 space-y-2">
+          <div className="rounded-[5px] border border-emerald-400/30 bg-emerald-500/10 p-3 space-y-2">
             <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
               <Trophy className="w-3.5 h-3.5" />
               Today's Victory Receipt ({recap.date})
             </div>
             <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="rounded-lg bg-[#10161c]/80 p-2">
-                <div className="text-base font-bold text-slate-100">{recap.ticketsCompleted}</div>
-                <div className="text-[10px] text-slate-400">Radar Wins</div>
+              <div className="rounded-[4px] bg-[var(--rom-bg-input)] p-2">
+                <div className="text-base font-bold text-[var(--rom-text)]">{recap.ticketsCompleted}</div>
+                <div className="text-[10px] text-[var(--rom-text-muted)]">Radar Wins</div>
               </div>
-              <div className="rounded-lg bg-[#10161c]/80 p-2">
-                <div className="text-base font-bold text-slate-100">{recap.callsHandled}</div>
-                <div className="text-[10px] text-slate-400">Calls Logged</div>
+              <div className="rounded-[4px] bg-[var(--rom-bg-input)] p-2">
+                <div className="text-base font-bold text-[var(--rom-text)]">{recap.callsHandled}</div>
+                <div className="text-[10px] text-[var(--rom-text-muted)]">Calls Logged</div>
               </div>
-              <div className="rounded-lg bg-[#10161c]/80 p-2">
-                <div className="text-base font-bold text-slate-100">{recap.fixesVaulted}</div>
-                <div className="text-[10px] text-slate-400">Fixes Vaulted</div>
+              <div className="rounded-[4px] bg-[var(--rom-bg-input)] p-2">
+                <div className="text-base font-bold text-[var(--rom-text)]">{recap.fixesVaulted}</div>
+                <div className="text-[10px] text-[var(--rom-text-muted)]">Fixes Vaulted</div>
               </div>
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2">
+          <div className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-100">
+              <span className="text-xs font-semibold text-[var(--rom-text)]">
                 Halo Time-Entry Bullets ({recap.totalTrackedMinutes}m tracked)
               </span>
               <button
@@ -338,13 +338,13 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                   setCopiedRecap(true);
                   setTimeout(() => setCopiedRecap(false), 1600);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] font-semibold text-[var(--rom-accent)] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1 text-[11px] font-semibold text-[var(--rom-accent)] cursor-pointer"
               >
                 {copiedRecap ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 {copiedRecap ? "Copied!" : "Copy for Halo"}
               </button>
             </div>
-            <pre className="text-[11px] text-slate-200 whitespace-pre-wrap leading-relaxed bg-[#0c1116] border border-slate-800 rounded-lg p-2.5 select-text">
+            <pre className="text-[11px] text-[var(--rom-text)] whitespace-pre-wrap leading-relaxed bg-[var(--rom-bg-input)] border border-[var(--rom-border)] rounded-[4px] p-2.5 select-text">
               {recap.haloMarkdown}
             </pre>
           </div>
@@ -359,22 +359,22 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
               value={newCaller}
               onChange={(e) => setNewCaller(e.target.value)}
               placeholder="New Call / Switch Caller (auto-holds current call)..."
-              className="flex-1 rounded-xl bg-[#11171d] border border-slate-700/80 px-2.5 py-1.5 text-xs text-slate-100 select-text"
+              className="flex-1 rounded-[5px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2.5 py-1.5 text-xs text-[var(--rom-text)] select-text"
             />
             <button
               type="button"
               onClick={() => setNewIsMeeting((v) => !v)}
-              className={`rounded-xl px-2 text-[10px] border cursor-pointer ${
+              className={`rounded-[5px] px-2 text-[10px] border cursor-pointer ${
                 newIsMeeting
                   ? "bg-cyan-500/20 border-cyan-400/45 text-cyan-200"
-                  : "bg-slate-800 border-slate-700 text-slate-400"
+                  : "bg-slate-800 border-[var(--rom-border-strong)] text-[var(--rom-text-muted)]"
               }`}
             >
               {newIsMeeting ? "Meeting" : "1-on-1"}
             </button>
             <button
               type="submit"
-              className="rounded-xl bg-emerald-400 text-slate-950 font-semibold px-2.5 text-xs cursor-pointer"
+              className="rounded-[5px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] font-semibold px-2.5 text-xs cursor-pointer"
             >
               Start
             </button>
@@ -392,14 +392,14 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                       setSelectedCallId(c.id);
                       setDraftNotes(c.transcriptNotes);
                     }}
-                    className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium border flex items-center gap-1.5 cursor-pointer ${
+                    className={`shrink-0 rounded-[4px] px-2.5 py-1 text-[11px] font-medium border flex items-center gap-1.5 cursor-pointer ${
                       selected
-                        ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-slate-100"
-                        : "bg-[#12181f] border-slate-800 text-slate-400"
+                        ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-text)]"
+                        : "bg-[var(--rom-bg-panel)] border-[var(--rom-border)] text-[var(--rom-text-muted)]"
                     }`}
                   >
                     <span
-                      className={`w-1.5 h-1.5 rounded-full ${
+                      className={`w-1.5 h-1.5 rounded-[3px] ${
                         c.status === "active"
                           ? "bg-emerald-400"
                           : c.status === "on_hold"
@@ -418,12 +418,12 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
           )}
 
           {activeCall ? (
-            <div className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2.5">
+            <div className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-100 truncate">
+                  <div className="text-xs font-bold text-[var(--rom-text)] truncate">
                     {activeCall.callerLabel}{" "}
-                    <span className="text-[10px] font-normal text-slate-400">
+                    <span className="text-[10px] font-normal text-[var(--rom-text-muted)]">
                       ({activeCall.isMeeting ? "Meeting" : "1-on-1 Call"} · started {activeCall.startedAt})
                     </span>
                   </div>
@@ -443,7 +443,7 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                         });
                         await loadCalls();
                       }}
-                      className="inline-flex items-center gap-1 rounded-md bg-amber-500/20 border border-amber-400/40 px-2 py-0.5 text-[10px] text-amber-200 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[4px] bg-amber-500/20 border border-amber-400/40 px-2 py-0.5 text-[10px] text-amber-200 cursor-pointer"
                     >
                       <PauseCircle className="w-3 h-3" />
                       Hold
@@ -462,7 +462,7 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                         });
                         await loadCalls();
                       }}
-                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 border border-emerald-400/40 px-2 py-0.5 text-[10px] text-emerald-200 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[4px] bg-emerald-500/20 border border-emerald-400/40 px-2 py-0.5 text-[10px] text-emerald-200 cursor-pointer"
                     >
                       <PlayCircle className="w-3 h-3" />
                       Resume
@@ -476,13 +476,13 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                 onChange={(e) => setDraftNotes(e.target.value)}
                 rows={4}
                 placeholder="Jot messy call notes or paste transcript snippets here (kept isolated per caller, zero audio written to disk)..."
-                className="w-full rounded-lg bg-[#0d1217] border border-slate-800 p-2.5 text-xs text-slate-100 resize-none select-text"
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] p-2.5 text-xs text-[var(--rom-text)] resize-none select-text"
               />
 
               <button
                 disabled={summarizing || !draftNotes.trim()}
                 onClick={() => void handleSummarizeCall()}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-45 text-slate-950 font-semibold py-2 text-xs cursor-pointer"
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-[4px] bg-[var(--rom-accent)] hover:brightness-110 disabled:opacity-45 text-[var(--rom-accent-fg)] font-semibold py-2 text-xs cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {summarizing
@@ -491,7 +491,7 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
               </button>
 
               {activeCall.haloNote && (
-                <div className="rounded-lg bg-[#0d1217] border border-emerald-400/25 p-2.5 space-y-1.5">
+                <div className="rounded-[4px] bg-[var(--rom-bg-input)] border border-emerald-400/25 p-2.5 space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold uppercase text-emerald-300">
                       Halo Call Time-Entry Note
@@ -503,11 +503,11 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
                       Copy Note
                     </button>
                   </div>
-                  <p className="text-[11px] text-slate-200 whitespace-pre-wrap select-text">
+                  <p className="text-[11px] text-[var(--rom-text)] whitespace-pre-wrap select-text">
                     {activeCall.haloNote}
                   </p>
                   {activeCall.promises.length > 0 && (
-                    <div className="pt-1 border-t border-slate-800 text-[10px] text-amber-200">
+                    <div className="pt-1 border-t border-[var(--rom-border)] text-[10px] text-amber-200">
                       <strong>Promises added to Radar:</strong> {activeCall.promises.join(" · ")}
                     </div>
                   )}
@@ -515,7 +515,7 @@ export const VaultTab: React.FC<Props> = ({ initialSubTab = "fixes" }) => {
               )}
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-400">
+            <div className="rounded-[5px] border border-dashed border-[var(--rom-border)] p-4 text-center text-xs text-[var(--rom-text-muted)]">
               Teams calls are detected automatically, or click <strong>Start</strong> above to open an isolated call thread. Switching callers automatically puts Thread A on hold!
             </div>
           )}

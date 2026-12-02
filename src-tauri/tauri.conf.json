@@ -44,6 +44,20 @@
         "visible": false
       },
       {
+        "label": "quickmenu",
+        "title": "Rom — Quick Menu",
+        "url": "menu.html",
+        "width": 236,
+        "height": 348,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": true,
+        "visible": false
+      },
+      {
         "label": "snip",
         "title": "Rom — Region Snip",
         "url": "snip.html",

@@ -30,6 +30,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         hud: resolve(__dirname, "hud.html"),
+        menu: resolve(__dirname, "menu.html"),
         snip: resolve(__dirname, "snip.html"),
       },
     },

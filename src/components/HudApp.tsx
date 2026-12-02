@@ -5,9 +5,9 @@ import {
   Compass,
   Download,
   EyeOff,
+  FileText,
   MessageSquareText,
   Settings,
-  Sparkles,
   X,
 } from "lucide-react";
 import type {
@@ -37,7 +37,7 @@ import {
   updateSettings,
 } from "../lib/tauriApi";
 import { detectSuggestedAssistSubTab } from "../lib/prompts";
-import { getThemeMeta } from "../lib/themes";
+import { getThemeMeta, themeCssVars } from "../lib/themes";
 import { MascotRenderer } from "../skins/MascotRenderer";
 import { RadarTab } from "./tabs/RadarTab";
 import { AssistTab } from "./tabs/AssistTab";
@@ -47,11 +47,11 @@ import { SettingsTab } from "./tabs/SettingsTab";
 import { SecretBanner } from "./ui/SecretBanner";
 
 const TABS: { id: HudTab; label: string; icon: React.ReactNode }[] = [
-  { id: "radar", label: "Radar", icon: <Compass className="w-3.5 h-3.5" /> },
-  { id: "assist", label: "Assist", icon: <Sparkles className="w-3.5 h-3.5" /> },
-  { id: "reply", label: "Reply", icon: <MessageSquareText className="w-3.5 h-3.5" /> },
-  { id: "vault", label: "Vault", icon: <Archive className="w-3.5 h-3.5" /> },
-  { id: "settings", label: "Settings", icon: <Settings className="w-3.5 h-3.5" /> },
+  { id: "radar", label: "Radar", icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} /> },
+  { id: "assist", label: "Assist", icon: <FileText className="w-3.5 h-3.5" strokeWidth={1.75} /> },
+  { id: "reply", label: "Reply", icon: <MessageSquareText className="w-3.5 h-3.5" strokeWidth={1.75} /> },
+  { id: "vault", label: "Vault", icon: <Archive className="w-3.5 h-3.5" strokeWidth={1.75} /> },
+  { id: "settings", label: "Settings", icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} /> },
 ];
 
 export const HudApp: React.FC = () => {
@@ -75,7 +75,7 @@ export const HudApp: React.FC = () => {
   const [secretAlertKind, setSecretAlertKind] = useState<string | null>(null);
   const [showSecretBanner, setShowSecretBanner] = useState(false);
 
-  // Gentle ADHD nudges
+  // Gentle focus check-ins
   const [rabbitNudge, setRabbitNudge] = useState<{
     ticketOrTitle: string;
     minutes: number;
@@ -189,63 +189,70 @@ export const HudApp: React.FC = () => {
     setIncomingImage(undefined);
   }, []);
 
-  const themeVars = {
-    ["--rom-accent" as string]: theme.accent,
-    ["--rom-accent-soft" as string]: theme.accentSoft,
-    ["--rom-border" as string]: theme.border,
-  } as React.CSSProperties;
+  const vars = themeCssVars(theme) as React.CSSProperties;
 
   return (
-    <div style={themeVars} className="w-full h-full p-2 bg-transparent">
+    <div style={vars} className="w-full h-full p-1.5 bg-transparent">
       <div
         style={{
-          backgroundColor: `${theme.bgSurface}f5`,
-          borderColor: theme.border,
+          backgroundColor: "var(--rom-bg-window)",
+          borderColor: "var(--rom-border-strong)",
+          color: "var(--rom-text)",
         }}
-        className="w-full h-full flex flex-col rounded-2xl border shadow-[0_18px_50px_rgba(0,0,0,0.68)] overflow-hidden backdrop-blur-xl"
+        className="w-full h-full flex flex-col rounded-[7px] border shadow-[0_14px_40px_rgba(0,0,0,0.52)] overflow-hidden"
       >
-        {/* === DRAGGABLE HEADER === */}
+        {/* === DRAGGABLE ARCHITECTURAL HEADER === */}
         <header
           data-tauri-drag-region
-          style={{ backgroundColor: theme.bgCard }}
-          className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-800/90 cursor-move"
+          style={{
+            backgroundColor: "var(--rom-bg-header)",
+            borderColor: "var(--rom-border)",
+          }}
+          className="flex items-center justify-between gap-2 px-3 py-2 border-b cursor-move"
         >
           <div data-tauri-drag-region className="flex items-center gap-2.5 min-w-0">
             <MascotRenderer
               skin={settings.skin}
               state={mascotState}
               alertCount={3}
-              size={34}
+              size={32}
             />
             <div data-tauri-drag-region className="leading-tight min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-sm font-bold tracking-tight text-slate-100">
-                  Rom
-                </span>
+                <span className="text-[13px] font-semibold tracking-tight">Rom</span>
                 <span
                   title={
-                    ollama?.reachable
-                      ? `Local Ollama connected (${settings.ollamaModel})`
-                      : "Local Ollama offline"
+                    ollama?.activeModelInstalled
+                      ? `Local model ready (${settings.ollamaModel})`
+                      : "Downloading local model..."
                   }
-                  className={`inline-block w-2 h-2 rounded-full ${
-                    ollama?.reachable
-                      ? "bg-emerald-400 shadow-[0_0_8px_#6bf5c5]"
-                      : "bg-amber-400"
-                  }`}
+                  style={{
+                    backgroundColor: ollama?.activeModelInstalled
+                      ? "var(--rom-accent)"
+                      : "#e59a3c",
+                  }}
+                  className="inline-block w-1.5 h-1.5 rounded-[2px]"
                 />
                 {settings.stealthOnScreenShare && (
                   <span
                     title="Stealth HUD ON — invisible on Teams & Take Control screen shares"
-                    className="inline-flex items-center gap-1 rounded-full bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--rom-accent)]"
+                    style={{
+                      backgroundColor: "var(--rom-accent-soft)",
+                      borderColor: "var(--rom-border-strong)",
+                      color: "var(--rom-accent)",
+                    }}
+                    className="inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-semibold tracking-wider uppercase"
                   >
-                    <EyeOff className="w-2.5 h-2.5" />
-                    STEALTH
+                    <EyeOff className="w-2.5 h-2.5" strokeWidth={1.75} />
+                    Stealth
                   </span>
                 )}
               </div>
-              <div className="text-[10px] text-slate-400 truncate">
-                100% Local · {settings.ollamaModel} · $0 Token Burn
+              <div
+                style={{ color: "var(--rom-text-muted)" }}
+                className="text-[10px] font-mono truncate"
+              >
+                Local · {settings.ollamaModel} · $0
               </div>
             </div>
           </div>
@@ -254,43 +261,52 @@ export const HudApp: React.FC = () => {
             {updateInfo?.updateAvailable && (
               <button
                 onClick={() => setActiveTab("settings")}
-                title={`Update v${updateInfo.latestVersion} available — click to install!`}
-                className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 border border-emerald-400/50 px-2 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-400/30 cursor-pointer"
+                title={`Update v${updateInfo.latestVersion} available — click to install`}
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] px-2 py-1 text-[10px] font-semibold cursor-pointer"
               >
-                <Download className="w-3 h-3" />
+                <Download className="w-3 h-3" strokeWidth={1.75} />
                 v{updateInfo.latestVersion}
               </button>
             )}
             <button
               onClick={() => void startRegionSnip("vision")}
               title="Region Snip Vision (Ctrl+Shift+X)"
-              className="rounded-lg p-1.5 text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 transition cursor-pointer"
+              style={{ color: "var(--rom-text-sec)" }}
+              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
-              <Camera className="w-4 h-4" />
+              <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
             <button
               onClick={() => void hideHud()}
               title="Close HUD (Esc)"
-              className="rounded-lg p-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition cursor-pointer"
+              style={{ color: "var(--rom-text-sec)" }}
+              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
           </div>
         </header>
 
-        {/* === CLEAN 5-TAB NAVIGATION === */}
-        <nav className="grid grid-cols-5 gap-1 px-2.5 py-2 border-b border-slate-800/80 bg-black/15">
+        {/* === STRAIGHT 5-TAB NAVIGATION BAR === */}
+        <nav
+          style={{
+            backgroundColor: "var(--rom-bg-header)",
+            borderColor: "var(--rom-border)",
+          }}
+          className="grid grid-cols-5 border-b px-2 pt-1.5 gap-1"
+        >
           {TABS.map((t) => {
             const active = activeTab === t.id;
             return (
               <button
                 key={t.id}
                 onClick={() => setActiveTab(t.id)}
-                className={`flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 px-1 text-[10px] font-semibold transition cursor-pointer ${
-                  active
-                    ? "bg-[var(--rom-accent-soft)] text-[var(--rom-accent)] border border-[var(--rom-border)]"
-                    : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent"
-                }`}
+                style={{
+                  color: active ? "var(--rom-accent)" : "var(--rom-text-muted)",
+                  borderBottomColor: active ? "var(--rom-accent)" : "transparent",
+                  backgroundColor: active ? "var(--rom-accent-soft)" : "transparent",
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-t-[4px] border-b-2 py-2 px-1 text-[11px] font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
               >
                 {t.icon}
                 <span className="truncate">{t.label}</span>
@@ -300,7 +316,7 @@ export const HudApp: React.FC = () => {
         </nav>
 
         {/* === ACTIVE WORKSPACE === */}
-        <main className="flex-1 overflow-y-auto rom-scroll p-3.5 space-y-3">
+        <main className="flex-1 overflow-y-auto rom-scroll p-3 space-y-3">
           {showSecretBanner && (
             <SecretBanner
               kind={secretAlertKind}
@@ -309,41 +325,50 @@ export const HudApp: React.FC = () => {
             />
           )}
 
-          {/* Automatic First-Run / Reinstall Model Download Progress Banner */}
+          {/* Automatic First-Run / Reinstall Hugging Face Model Download Bar */}
           {modelProgress && (
-            <div className="rounded-xl border border-cyan-400/40 bg-cyan-500/12 p-2.5 space-y-1.5 text-xs">
+            <div className="rom-panel p-2.5 space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-cyan-200 truncate">
+                <span className="font-medium truncate">
                   {modelProgress.error
                     ? `AI Setup Error: ${modelProgress.error}`
-                    : `${modelProgress.model}: ${modelProgress.status}`}
+                    : `${modelProgress.model} — ${modelProgress.status}`}
                 </span>
-                <span className="font-mono text-[11px] text-cyan-300 shrink-0">
+                <span
+                  style={{ color: "var(--rom-accent)" }}
+                  className="font-mono text-[11px] shrink-0"
+                >
                   {modelProgress.totalMb > 0
                     ? `${modelProgress.completedMb}/${modelProgress.totalMb} MB (${modelProgress.percent}%)`
                     : `${modelProgress.percent}%`}
                 </span>
               </div>
-              <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                style={{ backgroundColor: "var(--rom-bg-input)" }}
+                className="h-1.5 w-full rounded-[2px] overflow-hidden"
+              >
                 <div
-                  style={{ width: `${modelProgress.percent}%` }}
-                  className="h-full bg-cyan-400 transition-all duration-200"
+                  style={{
+                    width: `${modelProgress.percent}%`,
+                    backgroundColor: "var(--rom-accent)",
+                  }}
+                  className="h-full transition-all duration-200"
                 />
               </div>
             </div>
           )}
 
-          {/* Rabbit-Hole Brake (Hyperfocus Drift Nudge) */}
+          {/* Time-Check Nudge */}
           {rabbitNudge && (
-            <div className="rounded-xl border border-amber-400/40 bg-amber-500/12 p-2.5 text-xs text-amber-100 space-y-2">
+            <div className="rom-panel p-2.5 text-xs space-y-2 border-l-2 border-l-amber-500">
               <div>
-                <strong>Rabbit-Hole Check:</strong> {rabbitNudge.minutes}m on{" "}
-                <span className="underline">{rabbitNudge.ticketOrTitle}</span> — still making progress?
+                <strong>Time Check:</strong> {rabbitNudge.minutes}m on{" "}
+                <span className="underline">{rabbitNudge.ticketOrTitle}</span> — still moving forward?
               </div>
               <div className="flex gap-1.5">
                 <button
                   onClick={() => setRabbitNudge(null)}
-                  className="rounded-lg bg-slate-900/70 border border-slate-700 px-2 py-1 text-[10px] font-semibold cursor-pointer"
+                  className="rom-btn px-2 py-1 text-[10px] font-medium cursor-pointer"
                 >
                   Keep Going (+15m)
                 </button>
@@ -353,7 +378,7 @@ export const HudApp: React.FC = () => {
                     setActiveTab("assist");
                     setAssistSubTab("troubleshoot");
                   }}
-                  className="rounded-lg bg-amber-400/20 border border-amber-400/45 px-2 py-1 text-[10px] font-semibold text-amber-200 cursor-pointer"
+                  className="rom-btn px-2 py-1 text-[10px] font-medium cursor-pointer"
                 >
                   Fresh Angle
                 </button>
@@ -362,7 +387,7 @@ export const HudApp: React.FC = () => {
                     setRabbitNudge(null);
                     setActiveTab("reply");
                   }}
-                  className="rounded-lg bg-emerald-400/20 border border-emerald-400/45 px-2 py-1 text-[10px] font-semibold text-emerald-200 cursor-pointer"
+                  className="rom-btn-primary px-2 py-1 text-[10px] cursor-pointer"
                 >
                   Park & Draft Update
                 </button>
@@ -370,17 +395,19 @@ export const HudApp: React.FC = () => {
             </div>
           )}
 
-          {/* Reading-Overwhelm Rescue Nudge */}
+          {/* Long-Page Reading Rescue Nudge */}
           {readingNudge && (
-            <div className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-3 py-2 flex items-center justify-between gap-2 text-xs text-cyan-100">
+            <div className="rom-panel px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
               <span className="truncate">
-                Long page? Highlight & press <kbd className="font-mono">Ctrl+C×2</kbd> to <strong>Shrink It</strong>!
+                Long doc? Highlight & press <kbd className="rom-kbd">Ctrl+C×2</kbd> to{" "}
+                <strong>Shrink It</strong>.
               </span>
               <button
                 onClick={() => setReadingNudge(null)}
-                className="text-cyan-300 text-xs cursor-pointer"
+                style={{ color: "var(--rom-text-muted)" }}
+                className="p-0.5 hover:opacity-80 cursor-pointer"
               >
-                ×
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
@@ -434,18 +461,22 @@ export const HudApp: React.FC = () => {
           )}
         </main>
 
-        {/* === CALM FOOTER SHORTCUT HINT === */}
+        {/* === COMPACT FOOTER SHORTCUT STRIP === */}
         <footer
-          style={{ backgroundColor: theme.bgCard }}
-          className="flex items-center justify-between px-3.5 py-2 border-t border-slate-800/80 text-[10px] text-slate-500"
+          style={{
+            backgroundColor: "var(--rom-bg-header)",
+            borderColor: "var(--rom-border)",
+            color: "var(--rom-text-muted)",
+          }}
+          className="flex items-center justify-between px-3 py-1.5 border-t text-[10px]"
         >
           <span>
-            <kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">Ctrl+C×2</kbd> Assist ·{" "}
-            <kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">Ctrl+Shift+X</kbd> Snip ·{" "}
-            <kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">Ctrl+Alt+V</kbd> Voice
+            <kbd className="rom-kbd">Ctrl+C×2</kbd> Assist ·{" "}
+            <kbd className="rom-kbd">Ctrl+Shift+X</kbd> Snip ·{" "}
+            <kbd className="rom-kbd">Ctrl+Alt+V</kbd> Voice
           </span>
           <span>
-            <kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">Ctrl+Shift+Space</kbd> Hide
+            <kbd className="rom-kbd">Ctrl+Shift+Space</kbd> Hide
           </span>
         </footer>
       </div>

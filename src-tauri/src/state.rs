@@ -86,7 +86,7 @@ impl Default for RomSettings {
     fn default() -> Self {
         Self {
             skin: "rom_classic".to_string(),
-            theme: "mint_phosphor".to_string(),
+            theme: "obsidian_sage".to_string(),
             mascot_size: 136,
             visibility_mode: "always".to_string(),
             stealth_on_screen_share: true,

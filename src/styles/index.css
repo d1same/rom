@@ -1,14 +1,73 @@
 @import "tailwindcss";
 
 :root {
-  --rom-bg: #151b21;
-  --rom-surface: #1c242c;
-  --rom-surface-elevated: #232d37;
-  --rom-border: rgba(107, 245, 197, 0.16);
-  --rom-mint: #6bf5c5;
-  --rom-cyan: #5ce1e6;
-  --rom-amber: #ffb347;
-  --rom-rose: #ff6b7a;
+  --rom-accent: #4fd1a5;
+  --rom-accent-fg: #0b1411;
+  --rom-accent-soft: rgba(79, 209, 165, 0.13);
+  --rom-border: #252a30;
+  --rom-border-strong: #353c45;
+  --rom-bg-window: #121518;
+  --rom-bg-header: #0e1013;
+  --rom-bg-panel: #181c20;
+  --rom-bg-input: #101316;
+  --rom-bg-hover: #1f252b;
+  --rom-text: #eef1f4;
+  --rom-text-sec: #b4bdc8;
+  --rom-text-muted: #747e8a;
+}
+
+/* Architectural sharp-precision surface utilities (zero bubbly AI-slop) */
+.rom-panel {
+  background-color: var(--rom-bg-panel);
+  border: 1px solid var(--rom-border);
+  border-radius: 5px;
+  color: var(--rom-text);
+}
+
+.rom-input {
+  background-color: var(--rom-bg-input);
+  border: 1px solid var(--rom-border-strong);
+  border-radius: 4px;
+  color: var(--rom-text);
+}
+.rom-input::placeholder {
+  color: var(--rom-text-muted);
+}
+.rom-input:focus {
+  outline: none;
+  border-color: var(--rom-accent);
+}
+
+.rom-btn {
+  background-color: var(--rom-bg-panel);
+  border: 1px solid var(--rom-border-strong);
+  border-radius: 4px;
+  color: var(--rom-text);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.rom-btn:hover:not(:disabled) {
+  background-color: var(--rom-bg-hover);
+}
+
+.rom-btn-primary {
+  background-color: var(--rom-accent);
+  color: var(--rom-accent-fg);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-weight: 600;
+  transition: filter 140ms ease;
+}
+.rom-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.rom-kbd {
+  background-color: var(--rom-bg-input);
+  border: 1px solid var(--rom-border-strong);
+  border-radius: 3px;
+  color: var(--rom-text-sec);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 1px 4px;
 }
 
 html,

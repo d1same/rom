@@ -4,72 +4,175 @@ export interface RomThemeMeta {
   id: ThemeId;
   name: string;
   tagline: string;
+  isLight: boolean;
   swatch: string;
   accent: string;
+  accentFg: string;
   accentSoft: string;
   border: string;
-  bgSurface: string;
-  bgCard: string;
+  borderStrong: string;
+  bgWindow: string;
+  bgHeader: string;
+  bgPanel: string;
+  bgInput: string;
+  bgHover: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
 }
 
 export const ROM_THEMES: RomThemeMeta[] = [
   {
-    id: "mint_phosphor",
-    name: "Mint Phosphor",
-    tagline: "Signature CRT mint & cyan glow",
-    swatch: "#6bf5c5",
-    accent: "#6bf5c5",
-    accentSoft: "rgba(107, 245, 197, 0.14)",
-    border: "rgba(107, 245, 197, 0.24)",
-    bgSurface: "#161d24",
-    bgCard: "#12181f",
+    id: "obsidian_sage",
+    name: "Obsidian Sage",
+    tagline: "Matte graphite & calm sage-mint",
+    isLight: false,
+    swatch: "#4fd1a5",
+    accent: "#4fd1a5",
+    accentFg: "#0b1411",
+    accentSoft: "rgba(79, 209, 165, 0.13)",
+    border: "#252a30",
+    borderStrong: "#353c45",
+    bgWindow: "#121518",
+    bgHeader: "#0e1013",
+    bgPanel: "#181c20",
+    bgInput: "#101316",
+    bgHover: "#1f252b",
+    textPrimary: "#eef1f4",
+    textSecondary: "#b4bdc8",
+    textMuted: "#747e8a",
   },
   {
-    id: "cyber_amber",
-    name: "Cyber Amber",
-    tagline: "Warm retro amber monochrome CRT",
-    swatch: "#ffb347",
-    accent: "#ffb347",
-    accentSoft: "rgba(255, 179, 71, 0.15)",
-    border: "rgba(255, 179, 71, 0.28)",
-    bgSurface: "#1c1814",
-    bgCard: "#15120f",
+    id: "carbon_amber",
+    name: "Carbon Amber",
+    tagline: "Tactical charcoal & warm amber",
+    isLight: false,
+    swatch: "#e59a3c",
+    accent: "#e59a3c",
+    accentFg: "#171108",
+    accentSoft: "rgba(229, 154, 60, 0.14)",
+    border: "#2a2621",
+    borderStrong: "#3d372f",
+    bgWindow: "#141311",
+    bgHeader: "#100f0d",
+    bgPanel: "#1b1916",
+    bgInput: "#11100e",
+    bgHover: "#24211d",
+    textPrimary: "#f2efe9",
+    textSecondary: "#c2bbb0",
+    textMuted: "#847c71",
   },
   {
-    id: "cobalt_noc",
-    name: "Cobalt NOC",
-    tagline: "Crisp electric azure operations deck",
-    swatch: "#38bdf8",
-    accent: "#38bdf8",
-    accentSoft: "rgba(56, 189, 248, 0.15)",
-    border: "rgba(56, 189, 248, 0.28)",
-    bgSurface: "#131b26",
-    bgCard: "#0f1620",
+    id: "nordic_slate",
+    name: "Nordic Slate",
+    tagline: "Steel charcoal & crisp glacier blue",
+    isLight: false,
+    swatch: "#5ea8f5",
+    accent: "#5ea8f5",
+    accentFg: "#08121f",
+    accentSoft: "rgba(94, 168, 245, 0.14)",
+    border: "#232b36",
+    borderStrong: "#323e4e",
+    bgWindow: "#11151b",
+    bgHeader: "#0d1015",
+    bgPanel: "#171d25",
+    bgInput: "#0f1319",
+    bgHover: "#1e2631",
+    textPrimary: "#eef2f7",
+    textSecondary: "#b0bccb",
+    textMuted: "#707e90",
   },
   {
-    id: "synth_violet",
-    name: "Synth Violet",
-    tagline: "Cozy lo-fi lavender & midnight glass",
-    swatch: "#a78bfa",
-    accent: "#a78bfa",
-    accentSoft: "rgba(167, 139, 250, 0.16)",
-    border: "rgba(167, 139, 250, 0.28)",
-    bgSurface: "#191625",
-    bgCard: "#13111d",
+    id: "espresso_copper",
+    name: "Espresso Copper",
+    tagline: "Warm dark espresso & brushed copper",
+    isLight: false,
+    swatch: "#d97757",
+    accent: "#d97757",
+    accentFg: "#1a0e09",
+    accentSoft: "rgba(217, 119, 87, 0.15)",
+    border: "#2e2521",
+    borderStrong: "#423630",
+    bgWindow: "#161210",
+    bgHeader: "#120e0c",
+    bgPanel: "#1e1815",
+    bgInput: "#120f0d",
+    bgHover: "#28201c",
+    textPrimary: "#f3ede9",
+    textSecondary: "#c4b6ad",
+    textMuted: "#887970",
   },
   {
-    id: "stealth_slate",
-    name: "Stealth Slate",
-    tagline: "Ultra-quiet native Windows 11 frost",
-    swatch: "#cbd5e1",
-    accent: "#e2e8f0",
-    accentSoft: "rgba(226, 232, 240, 0.12)",
-    border: "rgba(148, 163, 184, 0.26)",
-    bgSurface: "#181b1f",
-    bgCard: "#131619",
+    id: "monochrome_ink",
+    name: "Monochrome Ink",
+    tagline: "Architectural black & stark bone white",
+    isLight: false,
+    swatch: "#e4e4e7",
+    accent: "#e4e4e7",
+    accentFg: "#09090b",
+    accentSoft: "rgba(228, 228, 231, 0.12)",
+    border: "#27272a",
+    borderStrong: "#3f3f46",
+    bgWindow: "#111113",
+    bgHeader: "#0c0c0e",
+    bgPanel: "#18181b",
+    bgInput: "#0e0e10",
+    bgHover: "#222226",
+    textPrimary: "#fafafa",
+    textSecondary: "#b8b8c0",
+    textMuted: "#76767f",
+  },
+  {
+    id: "paper_light",
+    name: "Paper Light",
+    tagline: "Matte stone daylight & forest ink",
+    isLight: true,
+    swatch: "#15803d",
+    accent: "#15803d",
+    accentFg: "#ffffff",
+    accentSoft: "rgba(21, 128, 61, 0.11)",
+    border: "#d8dad6",
+    borderStrong: "#bfc3bd",
+    bgWindow: "#f4f4f1",
+    bgHeader: "#eaeae6",
+    bgPanel: "#ffffff",
+    bgInput: "#f9f9f7",
+    bgHover: "#e7e8e4",
+    textPrimary: "#16181a",
+    textSecondary: "#454b52",
+    textMuted: "#737a82",
   },
 ];
 
-export function getThemeMeta(id: ThemeId): RomThemeMeta {
-  return ROM_THEMES.find((t) => t.id === id) ?? ROM_THEMES[0];
+/**
+ * Resolves any saved theme ID (including legacy v0.1 theme names) gracefully to one of the 6 refined palettes.
+ */
+export function getThemeMeta(id: string): RomThemeMeta {
+  const legacyMap: Record<string, ThemeId> = {
+    mint_phosphor: "obsidian_sage",
+    cyber_amber: "carbon_amber",
+    cobalt_noc: "nordic_slate",
+    synth_violet: "espresso_copper",
+    stealth_slate: "monochrome_ink",
+  };
+  const resolved = (legacyMap[id] ?? id) as ThemeId;
+  return ROM_THEMES.find((t) => t.id === resolved) ?? ROM_THEMES[0];
+}
+
+export function themeCssVars(theme: RomThemeMeta): Record<string, string> {
+  return {
+    "--rom-accent": theme.accent,
+    "--rom-accent-fg": theme.accentFg,
+    "--rom-accent-soft": theme.accentSoft,
+    "--rom-border": theme.border,
+    "--rom-border-strong": theme.borderStrong,
+    "--rom-bg-window": theme.bgWindow,
+    "--rom-bg-header": theme.bgHeader,
+    "--rom-bg-panel": theme.bgPanel,
+    "--rom-bg-input": theme.bgInput,
+    "--rom-bg-hover": theme.bgHover,
+    "--rom-text": theme.textPrimary,
+    "--rom-text-sec": theme.textSecondary,
+    "--rom-text-muted": theme.textMuted,
+  };
 }

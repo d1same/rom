@@ -73,6 +73,9 @@ fn update_settings(
     if let Some(hud) = app.get_webview_window("hud") {
         win32::apply_stealth_affinity(&hud, updated.stealth_on_screen_share);
     }
+    if let Some(menu) = app.get_webview_window("quickmenu") {
+        win32::apply_stealth_affinity(&menu, updated.stealth_on_screen_share);
+    }
 
     tray::update_tray_visuals(&app);
     let _ = app.emit("rom://settings-updated", updated.clone());
@@ -154,6 +157,38 @@ fn hide_hud(app: AppHandle) -> Result<(), String> {
     if vis == "auto_peek" {
         if let Some(mascot) = app.get_webview_window("mascot") {
             let _ = mascot.hide();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_quick_menu(app: AppHandle) -> Result<bool, String> {
+    let Some(menu) = app.get_webview_window("quickmenu") else {
+        return Err("Quick menu window missing".to_string());
+    };
+    if menu.is_visible().unwrap_or(false) {
+        let _ = menu.hide();
+        Ok(false)
+    } else {
+        win32::show_quick_menu_anchored(&app)?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn hide_quick_menu(app: AppHandle) -> Result<(), String> {
+    if let Some(menu) = app.get_webview_window("quickmenu") {
+        let _ = menu.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_all_to_tray(app: AppHandle) -> Result<(), String> {
+    for label in ["quickmenu", "hud", "mascot"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.hide();
         }
     }
     Ok(())
@@ -721,6 +756,15 @@ pub fn run() {
             if let Some(hud) = handle.get_webview_window("hud") {
                 win32::apply_stealth_affinity(&hud, stealth);
             }
+            if let Some(menu) = handle.get_webview_window("quickmenu") {
+                win32::apply_stealth_affinity(&menu, stealth);
+                let m_clone = menu.clone();
+                menu.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        let _ = m_clone.hide();
+                    }
+                });
+            }
 
             let _ = tray::setup_tray(&handle);
             register_global_hotkeys(&handle);
@@ -742,6 +786,9 @@ pub fn run() {
             set_focus_sprint_active,
             toggle_hud,
             hide_hud,
+            toggle_quick_menu,
+            hide_quick_menu,
+            hide_all_to_tray,
             save_mascot_position,
             focus_window_beacon,
             get_active_context,

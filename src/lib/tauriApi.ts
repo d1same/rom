@@ -19,7 +19,7 @@ import type {
 
 export const DEFAULT_SETTINGS: RomSettings = {
   skin: "rom_classic",
-  theme: "mint_phosphor",
+  theme: "obsidian_sage",
   mascotSize: 136,
   visibilityMode: "always",
   stealthOnScreenShare: true,
@@ -83,6 +83,21 @@ export async function toggleHud(tab?: string): Promise<boolean> {
 export async function hideHud(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("hide_hud");
+}
+
+export async function toggleQuickMenu(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>("toggle_quick_menu");
+}
+
+export async function hideQuickMenu(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("hide_quick_menu");
+}
+
+export async function hideAllToTray(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("hide_all_to_tray");
 }
 
 export async function saveMascotPosition(): Promise<void> {

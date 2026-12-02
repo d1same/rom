@@ -10,15 +10,16 @@ const TRAY_ID: &str = "rom-tray";
 
 fn accent_for_state(state: &str, theme: &str) -> [u8; 4] {
     match state {
-        "alert" | "on_hold" => [255, 179, 71, 255],
-        "scanning" | "on_call" | "thinking" => [92, 225, 230, 255],
-        "focus_sprint" => [167, 139, 250, 255],
+        "alert" | "on_hold" => [229, 154, 60, 255],
+        "scanning" | "on_call" | "thinking" => [94, 168, 245, 255],
+        "focus_sprint" => [217, 119, 87, 255],
         _ => match theme {
-            "cyber_amber" => [255, 179, 71, 255],
-            "cobalt_noc" => [56, 189, 248, 255],
-            "synth_violet" => [167, 139, 250, 255],
-            "stealth_slate" => [203, 213, 225, 255],
-            _ => [107, 245, 197, 255],
+            "carbon_amber" | "cyber_amber" => [229, 154, 60, 255],
+            "nordic_slate" | "cobalt_noc" => [94, 168, 245, 255],
+            "espresso_copper" | "synth_violet" => [217, 119, 87, 255],
+            "monochrome_ink" | "stealth_slate" => [228, 228, 231, 255],
+            "paper_light" => [21, 128, 61, 255],
+            _ => [79, 209, 165, 255],
         },
     }
 }
@@ -161,12 +162,13 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let skin_rack = MenuItem::with_id(app, "skin:rack_mate", "Bonus: RackMate (1U Server)", true, None::<&str>).map_err(|e| e.to_string())?;
     let skins_menu = Submenu::with_items(app, "Mascot Skin Pack", true, &[&skin_rom, &skin_wiz, &skin_clip, &skin_rov, &skin_orb, &skin_rack]).map_err(|e| e.to_string())?;
 
-    let th_mint = MenuItem::with_id(app, "theme:mint_phosphor", "Mint Phosphor (Default)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let th_amber = MenuItem::with_id(app, "theme:cyber_amber", "Cyber Amber (Warm Terminal)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let th_cobalt = MenuItem::with_id(app, "theme:cobalt_noc", "Cobalt NOC (Electric Blue)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let th_violet = MenuItem::with_id(app, "theme:synth_violet", "Synth Violet (Cozy Lo-Fi)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let th_slate = MenuItem::with_id(app, "theme:stealth_slate", "Stealth Slate (Monochrome)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let themes_menu = Submenu::with_items(app, "HUD Color Theme", true, &[&th_mint, &th_amber, &th_cobalt, &th_violet, &th_slate]).map_err(|e| e.to_string())?;
+    let th_sage = MenuItem::with_id(app, "theme:obsidian_sage", "Obsidian Sage (Default)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_amber = MenuItem::with_id(app, "theme:carbon_amber", "Carbon Amber", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_nordic = MenuItem::with_id(app, "theme:nordic_slate", "Nordic Slate", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_copper = MenuItem::with_id(app, "theme:espresso_copper", "Espresso Copper", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_ink = MenuItem::with_id(app, "theme:monochrome_ink", "Monochrome Ink", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_light = MenuItem::with_id(app, "theme:paper_light", "Paper Light", true, None::<&str>).map_err(|e| e.to_string())?;
+    let themes_menu = Submenu::with_items(app, "Color Theme", true, &[&th_sage, &th_amber, &th_nordic, &th_copper, &th_ink, &th_light]).map_err(|e| e.to_string())?;
 
     let vis_always = MenuItem::with_id(app, "vis:always", "Always Visible", true, None::<&str>).map_err(|e| e.to_string())?;
     let vis_peek = MenuItem::with_id(app, "vis:auto_peek", "Auto-Peek (Focus Friendly)", true, None::<&str>).map_err(|e| e.to_string())?;

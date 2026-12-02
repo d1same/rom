@@ -19,11 +19,12 @@ export type SkinId =
   | "rack_mate";
 
 export type ThemeId =
-  | "mint_phosphor"
-  | "cyber_amber"
-  | "cobalt_noc"
-  | "synth_violet"
-  | "stealth_slate";
+  | "obsidian_sage"
+  | "carbon_amber"
+  | "nordic_slate"
+  | "espresso_copper"
+  | "monochrome_ink"
+  | "paper_light";
 
 export type VisibilityMode = "always" | "auto_peek" | "hidden";
 

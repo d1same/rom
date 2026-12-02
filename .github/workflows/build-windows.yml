@@ -87,7 +87,7 @@ jobs:
           prerelease: false
           make_latest: true
           body: |
-            ## Rom ${{ steps.version.outputs.tag }} — Local-First, ADHD-Friendly MSP AI Companion (Windows 11)
+            ## Rom ${{ steps.version.outputs.tag }} — Local-First MSP AI Desktop Companion (Windows 11)
 
             - **First-time install:** Download and run **`Rom_${{ steps.version.outputs.version }}_x64-setup.exe`** below (no admin UAC required, **no Ollama install required!**).
             - **Zero-dependency Built-in AI:** On first launch or reinstall, Rom automatically downloads its private `llama.cpp` runtime (~25 MB) + `Qwen 3.5 4B` GGUF directly from **Hugging Face** with a live progress bar, and unloads to `<100 MB` RAM when idle!

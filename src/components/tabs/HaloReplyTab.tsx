@@ -82,7 +82,7 @@ export const HaloReplyTab: React.FC<Props> = ({
     <div className="space-y-3">
       {/* Wrong-Client / Wrong-Tenant Guardrail Alert */}
       {clientWarning && (
-        <div className="rounded-xl border border-rose-500/55 bg-rose-500/15 p-3 flex items-start gap-2 text-xs text-rose-200">
+        <div className="rounded-[5px] border border-rose-500/55 bg-rose-500/15 p-3 flex items-start gap-2 text-xs text-rose-200">
           <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
           <div>
             <strong>Wrong-Client Guardrail!</strong> Your active window looks like{" "}
@@ -99,10 +99,10 @@ export const HaloReplyTab: React.FC<Props> = ({
             key={t.id}
             onClick={() => setTone(t.id)}
             title={t.hint}
-            className={`rounded-lg px-2 py-2 text-[11px] font-semibold border transition cursor-pointer ${
+            className={`rounded-[4px] px-2 py-2 text-[11px] font-semibold border transition cursor-pointer ${
               tone === t.id
                 ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
-                : "bg-[#13191f] border-slate-700/70 text-slate-400 hover:text-slate-200"
+                : "bg-[var(--rom-bg-panel)] border-[var(--rom-border-strong)] text-[var(--rom-text-muted)] hover:text-[var(--rom-text)]"
             }`}
           >
             {t.label}
@@ -115,11 +115,11 @@ export const HaloReplyTab: React.FC<Props> = ({
         onChange={(e) => setContext(e.target.value)}
         rows={3}
         placeholder="Rough brain-dump or client message (e.g. 'fixed print spooler on DC2, cleared stuck queue, ask Sarah to test printing again')..."
-        className="w-full rounded-xl bg-[#13191f] border border-slate-700/80 focus:border-[var(--rom-accent)] focus:outline-none p-3 text-xs text-slate-100 placeholder:text-slate-500 resize-none select-text"
+        className="w-full rounded-[5px] bg-[var(--rom-bg-panel)] border border-[var(--rom-border-strong)] focus:border-[var(--rom-accent)] focus:outline-none p-3 text-xs text-[var(--rom-text)] placeholder:text-[var(--rom-text-muted)] resize-none select-text"
       />
 
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] text-slate-400">
+        <span className="text-[11px] text-[var(--rom-text-muted)]">
           {settings.userStyleSamples.length > 0
             ? `Matching ${settings.userStyleSamples.length} "Sounds Like Me" samples`
             : "Tip: add past replies in Settings -> Voice & Style"}
@@ -127,7 +127,7 @@ export const HaloReplyTab: React.FC<Props> = ({
         <button
           disabled={loading || !context.trim()}
           onClick={() => void generateDraft()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--rom-accent)] hover:brightness-110 disabled:opacity-45 text-slate-950 font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-[4px] bg-[var(--rom-accent)] hover:brightness-110 disabled:opacity-45 text-[var(--rom-accent-fg)] font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
         >
           <Sparkles className="w-3.5 h-3.5" />
           {loading ? "Drafting..." : "Draft Human Reply"}
@@ -135,13 +135,13 @@ export const HaloReplyTab: React.FC<Props> = ({
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+        <div className="rounded-[5px] border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
           {error}
         </div>
       )}
 
       {draft && (
-        <div className="rounded-xl border border-[var(--rom-border)] bg-[#121920] p-3 space-y-2">
+        <div className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--rom-accent)]">
               <MessageSquareText className="w-3.5 h-3.5" />
@@ -153,7 +153,7 @@ export const HaloReplyTab: React.FC<Props> = ({
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1600);
               }}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1 text-xs font-semibold text-[var(--rom-accent)] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1 text-xs font-semibold text-[var(--rom-accent)] cursor-pointer"
             >
               {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? "Copied!" : "1-Click Copy"}
@@ -163,7 +163,7 @@ export const HaloReplyTab: React.FC<Props> = ({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             rows={5}
-            className="w-full rounded-lg bg-[#0d1217] border border-slate-800 p-2.5 text-xs text-slate-100 leading-relaxed focus:outline-none select-text"
+            className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border)] p-2.5 text-xs text-[var(--rom-text)] leading-relaxed focus:outline-none select-text"
           />
         </div>
       )}

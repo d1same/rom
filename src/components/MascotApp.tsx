@@ -4,11 +4,13 @@ import type { MascotState, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
   getSettings,
+  hideQuickMenu,
   isTauriRuntime,
   onRomEvent,
   saveMascotPosition,
   startRegionSnip,
   toggleHud,
+  toggleQuickMenu,
 } from "../lib/tauriApi";
 import { MascotRenderer } from "../skins/MascotRenderer";
 
@@ -39,13 +41,13 @@ export const MascotApp: React.FC = () => {
 
   const handleMouseDown = async (e: React.MouseEvent) => {
     if (e.button === 2) {
-      // Right-click opens Settings or Snip directly
       e.preventDefault();
-      await toggleHud("settings");
+      await toggleQuickMenu();
       return;
     }
     if (e.button !== 0) return;
 
+    await hideQuickMenu();
     pointerDownRef.current = { x: e.screenX, y: e.screenY, time: Date.now() };
 
     if (isTauriRuntime()) {
@@ -57,10 +59,8 @@ export const MascotApp: React.FC = () => {
       const dx = Math.abs(endPos.x - startPos.x);
       const dy = Math.abs(endPos.y - startPos.y);
       if (dx > 5 || dy > 5) {
-        // Persist normalized monitor position after dragging across 3-5 monitors
         await saveMascotPosition();
       } else {
-        // Pure click -> toggle anchored Command HUD on the current monitor
         await toggleHud();
       }
     } else {
@@ -70,7 +70,8 @@ export const MascotApp: React.FC = () => {
 
   const handleDoubleClick = async (e: React.MouseEvent) => {
     e.preventDefault();
-    await startRegionSnip();
+    await hideQuickMenu();
+    await startRegionSnip("vision");
   };
 
   return (
@@ -78,7 +79,7 @@ export const MascotApp: React.FC = () => {
       onMouseDown={(e) => void handleMouseDown(e)}
       onDoubleClick={(e) => void handleDoubleClick(e)}
       onContextMenu={(e) => e.preventDefault()}
-      title="Click: Open Rom HUD • Drag: Move across monitors • Right-Click: Settings • Double-Click: Region Snip"
+      title="Left-Click: Command HUD · Right-Click: Quick Menu · Drag: Move Across Monitors · Double-Click: Region Snip"
       className="w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-2"
     >
       <div className="transition-transform duration-150 group-hover:scale-[1.04]">
