@@ -15,7 +15,7 @@ type Block =
   | { kind: "para"; text: string };
 
 /**
- * Pure-React, zero-dangerouslySetInnerHTML Markdown renderer for clean, readable Rom responses.
+ * Pure-React, XSS-safe Markdown renderer for clean, readable Rom responses.
  * Renders headings, bullet/numbered lists, bold text, clickable inline code chips, and copyable code blocks.
  */
 function parseBlocks(raw: string): Block[] {
