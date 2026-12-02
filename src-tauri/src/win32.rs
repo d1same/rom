@@ -108,9 +108,9 @@ pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
         )
     };
 
-    let ram_guardrail_warning = if avail_gb < min_free_gb {
+    let ram_guardrail_warning = if min_free_gb > 0.0 && avail_gb < min_free_gb {
         Some(format!(
-            "RAM Guardrail: Only {:.1} GB free (threshold {:.1} GB). Close a few tabs or use gemma4:e2b to prevent lag.",
+            "RAM Guardrail: Only {:.1} GB free (threshold {:.1} GB). Close a few tabs, switch to phi4-mini, or adjust RAM Guardrail in Settings.",
             avail_gb, min_free_gb
         ))
     } else {

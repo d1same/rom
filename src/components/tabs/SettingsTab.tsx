@@ -780,6 +780,20 @@ export const SettingsTab: React.FC<Props> = ({
           </label>
         </div>
 
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--rom-text-sec)]">Low-RAM Guardrail (Cold Start Only)</span>
+          <select
+            value={String(settings.ramGuardrailMinFreeGb)}
+            onChange={(e) => patch({ ramGuardrailMinFreeGb: Number(e.target.value) })}
+            className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
+          >
+            <option value="0">Off (Always Run)</option>
+            <option value="1">1.0 GB Free (Recommended)</option>
+            <option value="1.5">1.5 GB Free</option>
+            <option value="2.5">2.5 GB Free (Strict)</option>
+          </select>
+        </div>
+
         <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
           <span className="text-[11px] text-[var(--rom-text-muted)]">
             Status:{" "}

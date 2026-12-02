@@ -227,6 +227,17 @@ pub fn get_engine_status(active_model: &str, backend: &str) -> EngineStatus {
     }
 }
 
+/// Returns true if our private `llama-server.exe` is already running and holding `model_id` in RAM
+/// (meaning subsequent prompts need ~0 additional RAM and must NEVER trip the cold-start RAM guardrail!).
+pub fn is_server_running_for(model_id: &str) -> bool {
+    if let Ok(mut guard) = server_slot().lock() {
+        if let Some(srv) = guard.as_mut() {
+            return srv.model_id == model_id && srv.child.try_wait().ok().flatten().is_none();
+        }
+    }
+    false
+}
+
 /// Immediately stops the private `llama-server.exe` child process so Windows reclaims 100% of RAM (<100 MB idle!).
 pub fn stop_llama_server() {
     if let Ok(mut guard) = server_slot().lock() {
@@ -690,6 +701,10 @@ async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) ->
         &num_ctx.clamp(2048, 8192).to_string(),
         "-t",
         &threads.to_string(),
+        "--cache-type-k",
+        "q8_0",
+        "--cache-type-v",
+        "q8_0",
         "--jinja",
     ]);
 

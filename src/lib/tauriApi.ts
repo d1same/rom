@@ -44,7 +44,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   ollamaModel: "qwen3.5:4b",
   ollamaKeepAlive: "3m",
   ollamaNumCtx: 4096,
-  ramGuardrailMinFreeGb: 3.5,
+  ramGuardrailMinFreeGb: 1.0,
   voiceEnabled: true,
   voiceBackend: "windows_native",
   voiceAutoMuteOnCall: true,

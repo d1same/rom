@@ -382,7 +382,8 @@ async fn ask_ollama_stream(
         )
     };
 
-    if !force_bypass_ram_guard.unwrap_or(false) {
+    let already_loaded = backend == "builtin_llama" && engine::is_server_running_for(&model);
+    if !already_loaded && min_free > 0.0 && !force_bypass_ram_guard.unwrap_or(false) {
         let hw = win32::get_hardware_profile(min_free);
         if let Some(warn) = hw.ram_guardrail_warning {
             return Err(warn);

@@ -108,7 +108,7 @@ impl Default for RomSettings {
             ollama_model: "qwen3.5:4b".to_string(),
             ollama_keep_alive: "3m".to_string(),
             ollama_num_ctx: 4096,
-            ram_guardrail_min_free_gb: 3.5,
+            ram_guardrail_min_free_gb: 1.0,
             voice_enabled: true,
             voice_backend: "windows_native".to_string(),
             voice_auto_mute_on_call: true,
@@ -194,8 +194,17 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
     settings.ollama_url = security::validate_loopback_url(&settings.ollama_url)
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
     // Migrate legacy Ctrl+Shift+X (conflicts with MSP RMM tools) to Ctrl+Alt+S automatically
+    let mut migrated = false;
     if settings.snip_hotkey.eq_ignore_ascii_case("Ctrl+Shift+X") {
         settings.snip_hotkey = "Ctrl+Alt+S".to_string();
+        migrated = true;
+    }
+    // Migrate overly strict legacy 3.5 GB RAM guardrail default -> 1.0 GB for 16 GB Win11 workstations
+    if (settings.ram_guardrail_min_free_gb - 3.5).abs() < 0.05 {
+        settings.ram_guardrail_min_free_gb = 1.0;
+        migrated = true;
+    }
+    if migrated {
         let _ = save_settings_to_disk(&settings);
     }
     Some(settings)
