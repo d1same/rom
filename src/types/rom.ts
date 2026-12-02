@@ -28,6 +28,16 @@ export type ThemeId =
 
 export type VisibilityMode = "always" | "auto_peek" | "hidden";
 
+export type PopupStyle = "spotlight" | "whisper" | "card";
+
+export type SettingsSection =
+  | "appearance"
+  | "ai_voice"
+  | "memory"
+  | "today"
+  | "shortcuts"
+  | "updates";
+
 export type HudTab = "chat" | "today" | "settings";
 
 export type AssistSubTab = "shrink" | "troubleshoot" | "error";
@@ -79,6 +89,7 @@ export interface ContextAnchor {
 export interface RomSettings {
   skin: SkinId;
   theme: ThemeId;
+  popupStyle: PopupStyle;
   mascotSize: number;
   visibilityMode: VisibilityMode;
   stealthOnScreenShare: boolean;

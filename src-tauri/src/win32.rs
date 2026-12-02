@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::System;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 use crate::state::{save_settings_to_disk, AppState, MonitorAnchor};
 
@@ -357,8 +357,140 @@ pub fn mark_menu_hidden() {
     MENU_LAST_HIDDEN_MS.store(now_epoch_ms(), Ordering::Relaxed);
 }
 
-/// Opens the separate Command HUD anchored neatly beside Rom on whichever monitor Rom currently sits on.
+/// Positions the compact translucent interaction popup neatly anchored to Rom on Rom's current monitor.
+/// In "whisper" style, floats centered directly above Rom; in "spotlight"/"card" style, floats beside Rom.
+pub fn anchor_hud_near_mascot(app: &AppHandle, mascot: &WebviewWindow, hud: &WebviewWindow) {
+    let Ok(m_pos) = mascot.outer_position() else {
+        return;
+    };
+    let Ok(m_size) = mascot.outer_size() else {
+        return;
+    };
+    let Ok(hud_size) = hud.outer_size() else {
+        return;
+    };
+    let Ok(Some(mon)) = mascot.current_monitor() else {
+        return;
+    };
+
+    let popup_style = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.popup_style.clone())
+        .unwrap_or_else(|_| "spotlight".to_string());
+
+    let mon_pos = mon.position();
+    let mon_size = mon.size();
+
+    let min_x = mon_pos.x + 12;
+    let max_x = (mon_pos.x + (mon_size.width as i32) - (hud_size.width as i32) - 12).max(min_x);
+    let min_y = mon_pos.y + 12;
+    let max_y = (mon_pos.y + (mon_size.height as i32) - (hud_size.height as i32) - 48).max(min_y);
+
+    let (target_x, target_y) = if popup_style == "whisper" {
+        let cx = m_pos.x + (m_size.width as i32) / 2 - (hud_size.width as i32) / 2;
+        let above_y = m_pos.y - (hud_size.height as i32) - 4;
+        let y = if above_y >= min_y {
+            above_y
+        } else {
+            m_pos.y + (m_size.height as i32) + 8
+        };
+        (cx.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    } else {
+        let gap = 10i32;
+        let x = if m_pos.x - mon_pos.x > (mon_size.width as i32) / 2 {
+            m_pos.x - (hud_size.width as i32) - gap
+        } else {
+            m_pos.x + (m_size.width as i32) + gap
+        };
+        // Bottom-align with Rom so expanding vertically grows cleanly upward
+        let y = m_pos.y + (m_size.height as i32) - (hud_size.height as i32) - 8;
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    };
+
+    let _ = hud.set_position(PhysicalPosition::new(target_x, target_y));
+}
+
+/// Resizes the compact interaction popup cleanly in logical pixels and keeps it anchored near Rom.
+pub fn resize_hud_window(app: &AppHandle, width: f64, height: f64) -> Result<(), String> {
+    let hud = app
+        .get_webview_window("hud")
+        .ok_or_else(|| "HUD window missing".to_string())?;
+    let w = width.clamp(300.0, 440.0);
+    let h = height.clamp(84.0, 480.0);
+    let _ = hud.set_size(LogicalSize::new(w, h));
+    if let Some(mascot) = app.get_webview_window("mascot") {
+        anchor_hud_near_mascot(app, &mascot, &hud);
+    }
+    Ok(())
+}
+
+/// Opens the separate, spacious native "Rom — Settings & Hub" window centered on Rom's current monitor.
+pub fn show_settings_window(app: &AppHandle, section: Option<&str>) -> Result<(), String> {
+    let settings_win = app
+        .get_webview_window("settings")
+        .ok_or_else(|| "Settings window missing".to_string())?;
+
+    // Hide transient popups cleanly so windows never stack awkwardly
+    if let Some(hud) = app.get_webview_window("hud") {
+        mark_hud_hidden();
+        let _ = hud.hide();
+    }
+    if let Some(menu) = app.get_webview_window("quickmenu") {
+        mark_menu_hidden();
+        let _ = menu.hide();
+    }
+    if let Some(cloud) = app.get_webview_window("cloud") {
+        let _ = cloud.hide();
+    }
+
+    // Center on whichever monitor Rom currently sits on when first opening
+    if !settings_win.is_visible().unwrap_or(false) {
+        if let Some(mascot) = app.get_webview_window("mascot") {
+            if let (Ok(Some(mon)), Ok(s_size)) = (mascot.current_monitor(), settings_win.outer_size()) {
+                let mon_pos = mon.position();
+                let mon_size = mon.size();
+                let x = mon_pos.x + ((mon_size.width as i32 - s_size.width as i32) / 2).max(16);
+                let y = mon_pos.y + ((mon_size.height as i32 - s_size.height as i32) / 2).max(16);
+                let _ = settings_win.set_position(PhysicalPosition::new(x, y));
+            }
+        }
+    }
+
+    let stealth = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.stealth_on_screen_share)
+        .unwrap_or(true);
+    apply_stealth_affinity(&settings_win, stealth);
+
+    if let Some(sec) = section {
+        let _ = app.emit("rom://settings-section", sec);
+    }
+
+    let _ = settings_win.unminimize();
+    let _ = settings_win.show();
+    let _ = settings_win.set_focus();
+    Ok(())
+}
+
+/// Opens the compact translucent interaction popup anchored neatly beside/above Rom on whichever monitor Rom sits on.
+/// Requests for Settings, Updates, Today, Memory, or Vault automatically route to the separate Settings & Hub window.
 pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), String> {
+    if let Some(t) = tab {
+        match t {
+            "settings" | "appearance" => return show_settings_window(app, Some("appearance")),
+            "ai_voice" => return show_settings_window(app, Some("ai_voice")),
+            "shortcuts" => return show_settings_window(app, Some("shortcuts")),
+            "updates" | "privacy" => return show_settings_window(app, Some("updates")),
+            "memory" | "vault" | "fixes" => return show_settings_window(app, Some("memory")),
+            "today" | "radar" | "calls" | "recap" => return show_settings_window(app, Some("today")),
+            _ => {}
+        }
+    }
+
     let mascot = app
         .get_webview_window("mascot")
         .ok_or_else(|| "Mascot window missing".to_string())?;
@@ -366,34 +498,7 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window missing".to_string())?;
 
-    let m_pos = mascot.outer_position().map_err(|e| e.to_string())?;
-    let m_size = mascot.outer_size().map_err(|e| e.to_string())?;
-    let hud_size = hud.outer_size().map_err(|e| e.to_string())?;
-
-    if let Ok(Some(mon)) = mascot.current_monitor() {
-        let mon_pos = mon.position();
-        let mon_size = mon.size();
-        let gap = 14i32;
-
-        // Prefer opening to the left of Rom if Rom is on the right half; otherwise open to the right
-        let mut target_x = if m_pos.x - mon_pos.x > (mon_size.width as i32) / 2 {
-            m_pos.x - (hud_size.width as i32) - gap
-        } else {
-            m_pos.x + (m_size.width as i32) + gap
-        };
-
-        // Clamp strictly inside the active monitor's bounds
-        let min_x = mon_pos.x + 12;
-        let max_x = mon_pos.x + (mon_size.width as i32) - (hud_size.width as i32) - 12;
-        target_x = target_x.clamp(min_x, max_x.max(min_x));
-
-        let mut target_y = m_pos.y + (m_size.height as i32) - (hud_size.height as i32);
-        let min_y = mon_pos.y + 12;
-        let max_y = mon_pos.y + (mon_size.height as i32) - (hud_size.height as i32) - 48;
-        target_y = target_y.clamp(min_y, max_y.max(min_y));
-
-        let _ = hud.set_position(PhysicalPosition::new(target_x, target_y));
-    }
+    anchor_hud_near_mascot(app, &mascot, &hud);
 
     if let Some(t) = tab {
         let _ = app.emit("rom://switch-tab", t);
@@ -407,7 +512,7 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
         .unwrap_or(true);
     apply_stealth_affinity(&hud, stealth);
 
-    // Hide any floating thought cloud when opening the full HUD
+    // Hide any floating thought cloud when opening the interaction popup
     if let Some(cloud) = app.get_webview_window("cloud") {
         let _ = cloud.hide();
     }
@@ -415,6 +520,7 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
     HUD_LAST_SHOWN_MS.store(now_epoch_ms(), Ordering::Relaxed);
     let _ = hud.show();
     let _ = hud.set_focus();
+    let _ = app.emit("rom://focus-command-bar", true);
     Ok(())
 }
 

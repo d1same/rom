@@ -30,6 +30,7 @@ import type {
 export const DEFAULT_SETTINGS: RomSettings = {
   skin: "rom_classic",
   theme: "obsidian_sage",
+  popupStyle: "spotlight",
   mascotSize: 136,
   visibilityMode: "always",
   stealthOnScreenShare: true,
@@ -105,6 +106,26 @@ export async function setHudPinned(pinned: boolean): Promise<boolean> {
 export async function hideHud(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("hide_hud");
+}
+
+export async function resizeHudWindow(width: number, height: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("resize_hud_window", { width, height });
+}
+
+export async function openSettingsWindow(section?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_settings_window", { section: section ?? null });
+}
+
+export async function hideSettingsWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("hide_settings_window");
+}
+
+export async function minimizeSettingsWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("minimize_settings_window");
 }
 
 export async function toggleQuickMenu(): Promise<boolean> {

@@ -50,7 +50,8 @@ pub struct ContextAnchor {
 #[serde(rename_all = "camelCase")]
 pub struct RomSettings {
     pub skin: String,
-    pub theme: String, // "mint_phosphor" | "cyber_amber" | "cobalt_noc" | "synth_violet" | "stealth_slate"
+    pub theme: String, // "obsidian_sage" | "carbon_amber" | "nordic_slate" | "espresso_copper" | "monochrome_ink" | "paper_light"
+    pub popup_style: String, // "spotlight" | "whisper" | "card"
     pub mascot_size: u32,
     pub visibility_mode: String, // "always" | "auto_peek" | "hidden"
     pub stealth_on_screen_share: bool,
@@ -94,6 +95,7 @@ impl Default for RomSettings {
         Self {
             skin: "rom_classic".to_string(),
             theme: "obsidian_sage".to_string(),
+            popup_style: "spotlight".to_string(),
             mascot_size: 136,
             visibility_mode: "always".to_string(),
             stealth_on_screen_share: true,

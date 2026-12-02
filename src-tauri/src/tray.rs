@@ -150,9 +150,10 @@ pub fn update_tray_visuals(app: &AppHandle) {
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let toggle_item = MenuItem::with_id(app, "toggle_mascot", "Show / Hide Rom (Ctrl+Shift+Space)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let hud_item = MenuItem::with_id(app, "open_hud", "Open Focus Radar HUD", true, None::<&str>).map_err(|e| e.to_string())?;
+    let hud_item = MenuItem::with_id(app, "open_hud", "Ask Rom (Quick Bar)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let settings_item = MenuItem::with_id(app, "open_settings", "Rom Settings & Hub...", true, None::<&str>).map_err(|e| e.to_string())?;
     let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Alt+S)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let dump_item = MenuItem::with_id(app, "brain_dump", "Voice Brain-Dump (Ctrl+Alt+V)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let dump_item = MenuItem::with_id(app, "brain_dump", "Voice Ask (Ctrl+Alt+V)", true, None::<&str>).map_err(|e| e.to_string())?;
 
     let skin_rom = MenuItem::with_id(app, "skin:rom_classic", "1. Rom Classic (Pocket-CRT)", true, None::<&str>).map_err(|e| e.to_string())?;
     let skin_wiz = MenuItem::with_id(app, "skin:cyber_wizard", "2. SysWizard (Cyber Merlin)", true, None::<&str>).map_err(|e| e.to_string())?;
@@ -186,6 +187,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         &[
             &toggle_item,
             &hud_item,
+            &settings_item,
             &snip_item,
             &dump_item,
             &sep1,
@@ -227,24 +229,26 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             if id == "toggle_mascot" {
                 crate::toggle_mascot_and_hud(app);
             } else if id == "open_hud" {
-                let _ = win32::show_hud_anchored(app, Some("radar"));
+                let _ = win32::show_hud_anchored(app, Some("chat"));
+            } else if id == "open_settings" {
+                let _ = win32::show_settings_window(app, Some("appearance"));
             } else if id == "region_snip" {
                 if let Ok(mut m) = app.state::<AppState>().snip_mode.lock() {
                     *m = "vision".to_string();
                 }
                 let _ = win32::open_snip_overlay(app);
             } else if id == "brain_dump" {
-                let _ = win32::show_hud_anchored(app, Some("radar"));
-                let _ = app.emit("rom://trigger-brain-dump", true);
+                let _ = win32::show_hud_anchored(app, Some("chat"));
+                let _ = app.emit("rom://trigger-voice-ask", true);
             } else if id == "check_updates" {
-                let _ = win32::show_hud_anchored(app, Some("settings"));
+                let _ = win32::show_settings_window(app, Some("updates"));
                 let _ = app.emit("rom://trigger-update-check", true);
             } else if let Some(skin) = id.strip_prefix("skin:") {
                 let st = app.state::<AppState>();
                 if let Ok(mut settings) = st.settings.lock() {
                     settings.skin = skin.to_string();
                     let _ = save_settings_to_disk(&settings);
-                    let _ = app.emit("rom://settings-updated", settings.clone());
+                    let _ = app.emit("rom://settings-updated", settings.redacted_for_frontend());
                 }
                 update_tray_visuals(app);
             } else if let Some(theme) = id.strip_prefix("theme:") {
@@ -252,7 +256,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 if let Ok(mut settings) = st.settings.lock() {
                     settings.theme = theme.to_string();
                     let _ = save_settings_to_disk(&settings);
-                    let _ = app.emit("rom://settings-updated", settings.clone());
+                    let _ = app.emit("rom://settings-updated", settings.redacted_for_frontend());
                 }
                 update_tray_visuals(app);
             } else if let Some(vis) = id.strip_prefix("vis:") {
@@ -260,7 +264,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 if let Ok(mut settings) = st.settings.lock() {
                     settings.visibility_mode = vis.to_string();
                     let _ = save_settings_to_disk(&settings);
-                    let _ = app.emit("rom://settings-updated", settings.clone());
+                    let _ = app.emit("rom://settings-updated", settings.redacted_for_frontend());
                 }
                 if let Some(mascot) = app.get_webview_window("mascot") {
                     if vis == "hidden" || vis == "auto_peek" {

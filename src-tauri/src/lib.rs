@@ -94,6 +94,9 @@ fn update_settings(
     if let Some(hud) = app.get_webview_window("hud") {
         win32::apply_stealth_affinity(&hud, updated.stealth_on_screen_share);
     }
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        win32::apply_stealth_affinity(&settings_win, updated.stealth_on_screen_share);
+    }
     if let Some(menu) = app.get_webview_window("quickmenu") {
         win32::apply_stealth_affinity(&menu, updated.stealth_on_screen_share);
     }
@@ -225,8 +228,34 @@ fn hide_quick_menu(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn resize_hud_window(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+    win32::resize_hud_window(&app, width, height)
+}
+
+#[tauri::command]
+fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
+    win32::show_settings_window(&app, section.as_deref())
+}
+
+#[tauri::command]
+fn hide_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        let _ = settings_win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn minimize_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        let _ = settings_win.minimize();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn hide_all_to_tray(app: AppHandle) -> Result<(), String> {
-    for label in ["cloud", "quickmenu", "hud", "mascot"] {
+    for label in ["cloud", "quickmenu", "hud", "settings", "mascot"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -935,8 +964,8 @@ fn register_global_hotkeys(app: &AppHandle) {
                 if let Some(mascot) = app_handle.get_webview_window("mascot") {
                     let _ = mascot.show();
                 }
-                let _ = win32::show_hud_anchored(app_handle, Some("radar"));
-                let _ = app_handle.emit("rom://trigger-brain-dump", true);
+                let _ = win32::show_hud_anchored(app_handle, Some("chat"));
+                let _ = app_handle.emit("rom://trigger-voice-ask", true);
             }
         });
     }
@@ -1014,6 +1043,16 @@ pub fn run() {
                     }
                 });
             }
+            if let Some(settings_win) = handle.get_webview_window("settings") {
+                win32::apply_stealth_affinity(&settings_win, stealth);
+                let s_clone = settings_win.clone();
+                settings_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = s_clone.hide();
+                    }
+                });
+            }
             if let Some(cloud) = handle.get_webview_window("cloud") {
                 win32::apply_mascot_window_styles(&cloud);
                 win32::apply_stealth_affinity(&cloud, stealth);
@@ -1053,6 +1092,10 @@ pub fn run() {
             toggle_hud,
             set_hud_pinned,
             hide_hud,
+            resize_hud_window,
+            open_settings_window,
+            hide_settings_window,
+            minimize_settings_window,
             toggle_quick_menu,
             hide_quick_menu,
             hide_all_to_tray,

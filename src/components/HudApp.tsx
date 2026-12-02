@@ -1,74 +1,51 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Camera,
-  Compass,
   Download,
-  EyeOff,
-  MessageSquare,
   Pin,
   PinOff,
+  RotateCcw,
   Settings,
   X,
 } from "lucide-react";
 import type {
   ActiveWindowContext,
-  ContextAnchor,
-  HardwareProfile,
-  HudTab,
-  MascotState,
   ModelProgressEvent,
+  MonitorInfo,
   OllamaStatus,
+  PopupStyle,
   RomSettings,
-  TeamsLiveState,
-  TodaySection,
   UpdateInfo,
-  VaultSubTab,
 } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
   autoSetupLocalAi,
   checkOllamaStatus,
   getActiveContext,
-  getContextAnchor,
-  getHardwareProfile,
   getModelProgress,
   getSettings,
   hideHud,
+  listMonitors,
+  moveRomToMonitor,
   onRomEvent,
+  openSettingsWindow,
+  resizeHudWindow,
   setHudPinned,
-  startRegionSnip,
-  updateSettings,
 } from "../lib/tauriApi";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
-import { MascotRenderer } from "../skins/MascotRenderer";
 import { ChatTab, type ChatMode } from "./tabs/ChatTab";
-import { TodayTab } from "./tabs/TodayTab";
-import { SettingsTab } from "./tabs/SettingsTab";
 import { SecretBanner } from "./ui/SecretBanner";
-
-const TABS: { id: HudTab; label: string; icon: React.ReactNode }[] = [
-  { id: "chat", label: "Chat", icon: <MessageSquare className="w-3.5 h-3.5" strokeWidth={1.75} /> },
-  { id: "today", label: "Today", icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} /> },
-  { id: "settings", label: "Settings", icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} /> },
-];
 
 export const HudApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
-  const [mascotState, setMascotState] = useState<MascotState>("idle");
-  const [activeTab, setActiveTab] = useState<HudTab>("chat");
   const [hudPinned, setHudPinnedState] = useState(false);
-  const [chatMode, setChatMode] = useState<ChatMode>("ask");
-  const [todaySection, setTodaySection] = useState<TodaySection>("radar");
 
-  const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
   const [activeContext, setActiveContext] = useState<ActiveWindowContext | null>(null);
-  const [contextAnchor, setContextAnchor] = useState<ContextAnchor | null>(null);
-  const [teamsState, setTeamsState] = useState<TeamsLiveState | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [selectedMonitorIdx, setSelectedMonitorIdx] = useState<number | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [modelProgress, setModelProgress] = useState<ModelProgressEvent | null>(null);
 
-  const [clipboardPreview, setClipboardPreview] = useState<string | null>(null);
   const [incomingText, setIncomingText] = useState<string | undefined>();
   const [incomingMode, setIncomingMode] = useState<ChatMode>("shrink");
   const [incomingImage, setIncomingImage] = useState<string | undefined>();
@@ -76,33 +53,61 @@ export const HudApp: React.FC = () => {
   const [secretAlertKind, setSecretAlertKind] = useState<string | null>(null);
   const [showSecretBanner, setShowSecretBanner] = useState(false);
 
-  const [rabbitNudge, setRabbitNudge] = useState<{
-    ticketOrTitle: string;
-    minutes: number;
-  } | null>(null);
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const [messageCount, setMessageCount] = useState(0);
+  const [clearSignal, setClearSignal] = useState(0);
+  const lastSizeRef = useRef<string>("");
 
+  const popupStyle: PopupStyle = (settings.popupStyle as PopupStyle) || "spotlight";
   const theme = getThemeMeta(settings.theme);
 
   const refreshDiagnostics = useCallback(async () => {
-    const [hw, ol, ctx, anchor] = await Promise.all([
-      getHardwareProfile(),
+    const [ol, ctx, mons] = await Promise.all([
       checkOllamaStatus(),
       getActiveContext(),
-      getContextAnchor(),
+      listMonitors(),
     ]);
-    setHardware(hw);
     setOllama(ol);
     if (ctx) setActiveContext(ctx);
-    if (anchor) setContextAnchor(anchor);
+    setMonitors(mons);
   }, []);
+
+  // Dynamically size the compact translucent window based on style + whether chatting
+  useEffect(() => {
+    const hasBanner = showSecretBanner || Boolean(modelProgress);
+    let w = 368;
+    let h = 102;
+
+    if (popupStyle === "spotlight") {
+      w = 368;
+      if (chatExpanded) {
+        h = 368;
+      } else if (hasBanner) {
+        h = 158;
+      } else {
+        h = 102;
+      }
+    } else if (popupStyle === "whisper") {
+      w = 340;
+      h = chatExpanded ? 372 : 244;
+    } else {
+      // "card" — Slim Companion Card
+      w = 348;
+      h = 348;
+    }
+
+    const key = `${w}x${h}`;
+    if (lastSizeRef.current !== key) {
+      lastSizeRef.current = key;
+      void resizeHudWindow(w, h);
+    }
+  }, [popupStyle, chatExpanded, showSecretBanner, modelProgress]);
 
   useEffect(() => {
     void getSettings().then(setSettings);
     void refreshDiagnostics();
     void getModelProgress().then((p) => {
-      if (p && (!p.done || p.error)) {
-        setModelProgress(p);
-      }
+      if (p && (!p.done || p.error)) setModelProgress(p);
     });
 
     const unlisteners: Array<() => void> = [];
@@ -110,18 +115,13 @@ export const HudApp: React.FC = () => {
     void onRomEvent<RomSettings>("rom://settings-updated", setSettings).then((u) =>
       unlisteners.push(u)
     );
-    void onRomEvent<MascotState>("rom://mascot-state", setMascotState).then((u) =>
-      unlisteners.push(u)
-    );
     void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
       unlisteners.push(u)
     );
-    void onRomEvent<ContextAnchor>("rom://context-anchor", setContextAnchor).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<TeamsLiveState>("rom://teams-state", setTeamsState).then((u) =>
-      unlisteners.push(u)
-    );
+    void onRomEvent<MonitorInfo[]>("rom://monitors-updated", (list) => {
+      setMonitors(list);
+      setSelectedMonitorIdx(null);
+    }).then((u) => unlisteners.push(u));
     void onRomEvent<UpdateInfo>("rom://update-available", setUpdateInfo).then((u) =>
       unlisteners.push(u)
     );
@@ -129,55 +129,15 @@ export const HudApp: React.FC = () => {
       setModelProgress(ev);
       if (ev.done && !ev.error) {
         void refreshDiagnostics();
-        setTimeout(() => setModelProgress(null), 4000);
-      }
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<{ ticketOrTitle: string; minutes: number }>(
-      "rom://rabbit-hole-nudge",
-      setRabbitNudge
-    ).then((u) => unlisteners.push(u));
-    void onRomEvent<{ text: string }>("rom://clipboard-preview", ({ text }) => {
-      setClipboardPreview(text);
-    }).then((u) => unlisteners.push(u));
-
-    void onRomEvent<boolean>("rom://focus-command-bar", () => {
-      setActiveTab("chat");
-    }).then((u) => unlisteners.push(u));
-
-    void onRomEvent<string>("rom://switch-tab", (tab) => {
-      if (tab === "chat" || tab === "assist") {
-        setActiveTab("chat");
-      } else if (tab === "shrink" || tab === "error") {
-        setActiveTab("chat");
-        setChatMode("shrink");
-      } else if (tab === "troubleshoot" || tab === "fix") {
-        setActiveTab("chat");
-        setChatMode("fix");
-      } else if (tab === "reply") {
-        setActiveTab("chat");
-        setChatMode("reply");
-      } else if (tab === "today" || tab === "radar") {
-        setActiveTab("today");
-        setTodaySection("radar");
-      } else if (tab === "memory") {
-        setActiveTab("today");
-        setTodaySection("memory");
-      } else if (tab === "vault" || tab === "fixes" || tab === "recap" || tab === "calls") {
-        setActiveTab("today");
-        setTodaySection(tab === "vault" ? "fixes" : (tab as VaultSubTab));
-      } else if (tab === "settings") {
-        setActiveTab("settings");
+        setTimeout(() => setModelProgress(null), 3500);
       }
     }).then((u) => unlisteners.push(u));
 
     void onRomEvent<{ text: string; mode?: string }>("rom://double-copy", ({ text, mode }) => {
-      const m: ChatMode =
-        mode === "reply" ? "reply" : mode === "fix" ? "fix" : "shrink";
+      const m: ChatMode = mode === "reply" ? "reply" : mode === "fix" ? "fix" : "shrink";
       setIncomingMode(m);
       setIncomingText(text);
       setBlackFrameWarn(false);
-      setChatMode(m);
-      setActiveTab("chat");
     }).then((u) => unlisteners.push(u));
 
     void onRomEvent<{
@@ -186,7 +146,6 @@ export const HudApp: React.FC = () => {
     }>("rom://snip-captured", (cap) => {
       setBlackFrameWarn(cap.blackFrameDetected);
       setIncomingImage(cap.blackFrameDetected ? undefined : cap.imageBase64);
-      setActiveTab("chat");
     }).then((u) => unlisteners.push(u));
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -200,172 +159,181 @@ export const HudApp: React.FC = () => {
     };
   }, [refreshDiagnostics]);
 
-  const handleUpdateSettings = async (next: RomSettings) => {
-    const saved = await updateSettings(next);
-    setSettings(saved);
-  };
-
-  const handleSecretDetected = (kind: string | null) => {
+  const handleSecretDetected = useCallback((kind: string | null) => {
     setSecretAlertKind(kind);
     setShowSecretBanner(true);
-  };
+  }, []);
 
   const clearIncoming = useCallback(() => {
     setIncomingText(undefined);
     setIncomingImage(undefined);
   }, []);
 
+  const handleExpandedChange = useCallback((expanded: boolean, count: number) => {
+    setChatExpanded(expanded);
+    setMessageCount(count);
+  }, []);
+
   const vars = themeCssVars(theme) as React.CSSProperties;
+  const frostedBg = theme.isLight
+    ? "rgba(247, 248, 250, 0.90)"
+    : "rgba(15, 19, 24, 0.86)";
+
+  const watchedMonitor =
+    (selectedMonitorIdx
+      ? monitors.find((m) => m.index === selectedMonitorIdx)
+      : monitors.find((m) => m.hasRom)) ?? null;
 
   return (
-    <div style={vars} className="w-full h-full p-1.5 bg-transparent">
+    <div style={vars} className="w-full h-full p-1.5 flex flex-col bg-transparent">
       <div
         style={{
-          backgroundColor: "var(--rom-bg-window)",
+          backgroundColor: frostedBg,
           borderColor: "var(--rom-border-strong)",
           color: "var(--rom-text)",
+          backdropFilter: "blur(20px)",
         }}
-        className="w-full h-full flex flex-col rounded-[7px] border shadow-[0_14px_40px_rgba(0,0,0,0.52)] overflow-hidden"
+        className={`w-full flex-1 min-h-0 flex flex-col border shadow-[0_12px_34px_rgba(0,0,0,0.42)] overflow-hidden ${
+          popupStyle === "whisper" ? "rounded-[14px]" : "rounded-[10px]"
+        }`}
       >
-        {/* === CLEAN HEADER === */}
+        {/* === ULTRA-SLIM TOP WHISPER BAR (ZERO TABS, ZERO CLUTTER) === */}
         <header
           data-tauri-drag-region
-          style={{
-            backgroundColor: "var(--rom-bg-header)",
-            borderColor: "var(--rom-border)",
-          }}
-          className="flex items-center justify-between gap-2 px-3 py-2 border-b cursor-move"
+          className="flex items-center justify-between gap-2 px-2.5 pt-2 pb-1 shrink-0 cursor-move"
         >
-          <div data-tauri-drag-region className="flex items-center gap-2.5 min-w-0">
-            <MascotRenderer
-              skin={settings.skin}
-              state={mascotState}
-              alertCount={3}
-              size={32}
+          <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0">
+            <span
+              title={
+                ollama?.activeModelInstalled
+                  ? `Local AI ready (${settings.ollamaModel})`
+                  : "Setting up local model..."
+              }
+              style={{
+                backgroundColor: ollama?.activeModelInstalled
+                  ? "var(--rom-accent)"
+                  : "#e59a3c",
+              }}
+              className="w-1.5 h-1.5 rounded-full shrink-0"
             />
-            <div data-tauri-drag-region className="leading-tight min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[13px] font-semibold tracking-tight">Rom</span>
-                <span
-                  title={
-                    ollama?.activeModelInstalled
-                      ? `Local model ready (${settings.ollamaModel})`
-                      : "Downloading local model..."
-                  }
-                  style={{
-                    backgroundColor: ollama?.activeModelInstalled
-                      ? "var(--rom-accent)"
-                      : "#e59a3c",
-                  }}
-                  className="inline-block w-1.5 h-1.5 rounded-[2px]"
-                />
-                {settings.stealthOnScreenShare && (
-                  <span
-                    title="Invisible on Teams & Take Control screen shares"
-                    style={{
-                      backgroundColor: "var(--rom-accent-soft)",
-                      borderColor: "var(--rom-border-strong)",
-                      color: "var(--rom-accent)",
-                    }}
-                    className="inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-semibold uppercase"
-                  >
-                    <EyeOff className="w-2.5 h-2.5" strokeWidth={1.75} />
-                    Stealth
-                  </span>
-                )}
+            {monitors.length > 1 ? (
+              <div className="flex items-center gap-0.5 shrink-0">
+                {monitors.map((m) => {
+                  const active = selectedMonitorIdx ? selectedMonitorIdx === m.index : m.hasRom;
+                  return (
+                    <button
+                      key={m.index}
+                      type="button"
+                      title={`${m.label}${m.topWindow ? ` — ${m.topWindow}` : ""} (Click to watch · Double-click to move Rom)`}
+                      onClick={() => setSelectedMonitorIdx(m.hasRom ? null : m.index)}
+                      onDoubleClick={async () => {
+                        await moveRomToMonitor(m.index);
+                        setSelectedMonitorIdx(null);
+                        setMonitors(await listMonitors());
+                      }}
+                      style={{
+                        backgroundColor: active ? "var(--rom-accent-soft)" : "transparent",
+                        borderColor: active ? "var(--rom-accent)" : "transparent",
+                        color: active ? "var(--rom-accent)" : "var(--rom-text-muted)",
+                      }}
+                      className="inline-flex items-center gap-0.5 rounded-[3px] border px-1 py-0 text-[9px] font-mono font-semibold cursor-pointer hover:text-[var(--rom-text)]"
+                    >
+                      M{m.index}
+                      {m.hasRom && (
+                        <span
+                          style={{ backgroundColor: "var(--rom-accent)" }}
+                          className="w-1 h-1 rounded-full"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
-              <div
-                style={{ color: "var(--rom-text-muted)" }}
-                className="text-[10px] font-mono truncate"
+            ) : (
+              <span
+                data-tauri-drag-region
+                style={{ color: "var(--rom-text-sec)" }}
+                className="text-[11px] font-semibold tracking-tight"
               >
-                Local · {settings.ollamaModel}
-              </div>
-            </div>
+                Rom
+              </span>
+            )}
+            <span
+              data-tauri-drag-region
+              style={{ color: "var(--rom-text-muted)" }}
+              className="text-[10px] truncate"
+            >
+              {watchedMonitor?.topWindow
+                ? watchedMonitor.topWindow
+                : activeContext?.detectedClient || activeContext?.windowTitle || "Local · Ready"}
+            </span>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5 shrink-0">
             {updateInfo?.updateAvailable && (
               <button
-                onClick={() => setActiveTab("settings")}
+                type="button"
+                onClick={() => void openSettingsWindow("updates")}
                 title={`Update v${updateInfo.latestVersion} available`}
-                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] px-2 py-1 text-[10px] font-semibold cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[4px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] px-1.5 py-0.5 text-[9px] font-semibold cursor-pointer mr-0.5"
               >
-                <Download className="w-3 h-3" strokeWidth={1.75} />
+                <Download className="w-2.5 h-2.5" strokeWidth={2} />
                 v{updateInfo.latestVersion}
               </button>
             )}
+            {messageCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setClearSignal((n) => n + 1)}
+                title="New chat (collapse bar)"
+                style={{ color: "var(--rom-text-muted)" }}
+                className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
+              </button>
+            )}
             <button
-              onClick={() => void startRegionSnip("vision")}
-              title={`Snip Screen Area (${settings.snipHotkey || "Off"})`}
-              style={{ color: "var(--rom-text-sec)" }}
-              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
-            >
-              <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
-            <button
+              type="button"
               onClick={async () => {
                 const next = !hudPinned;
                 setHudPinnedState(next);
                 await setHudPinned(next);
               }}
-              title={
-                hudPinned
-                  ? "Pinned open — click to auto-close when clicking away"
-                  : "Auto-closes when you click away — click to pin open"
-              }
+              title={hudPinned ? "Pinned open — click to auto-hide on click away" : "Pin open"}
               style={{
                 color: hudPinned ? "var(--rom-accent)" : "var(--rom-text-muted)",
-                backgroundColor: hudPinned ? "var(--rom-accent-soft)" : "transparent",
               }}
-              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+              className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
               {hudPinned ? (
-                <Pin className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <Pin className="w-3 h-3" strokeWidth={1.75} />
               ) : (
-                <PinOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <PinOff className="w-3 h-3" strokeWidth={1.75} />
               )}
             </button>
             <button
+              type="button"
+              onClick={() => void openSettingsWindow("appearance")}
+              title="Open Rom Settings & Hub (separate window)"
+              style={{ color: "var(--rom-text-muted)" }}
+              className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
+            >
+              <Settings className="w-3 h-3" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
               onClick={() => void hideHud()}
               title="Close (Esc)"
-              style={{ color: "var(--rom-text-sec)" }}
-              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+              style={{ color: "var(--rom-text-muted)" }}
+              className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+              <X className="w-3 h-3" strokeWidth={1.75} />
             </button>
           </div>
         </header>
 
-        {/* === SIMPLE 3-TAB BAR (CHAT · TODAY · SETTINGS) === */}
-        <nav
-          style={{
-            backgroundColor: "var(--rom-bg-header)",
-            borderColor: "var(--rom-border)",
-          }}
-          className="grid grid-cols-3 border-b px-2 pt-1.5 gap-1"
-        >
-          {TABS.map((t) => {
-            const active = activeTab === t.id;
-            return (
-              <button
-                key={t.id}
-                onClick={() => setActiveTab(t.id)}
-                style={{
-                  color: active ? "var(--rom-accent)" : "var(--rom-text-muted)",
-                  borderBottomColor: active ? "var(--rom-accent)" : "transparent",
-                  backgroundColor: active ? "var(--rom-accent-soft)" : "transparent",
-                }}
-                className="flex items-center justify-center gap-1.5 rounded-t-[4px] border-b-2 py-2 px-2 text-xs font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
-              >
-                {t.icon}
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* === WORKSPACE === */}
-        <main className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden">
+        {/* === COMPACT INTERACTION WORKSPACE === */}
+        <main className="flex-1 min-h-0 flex flex-col px-2.5 pb-2.5 pt-1 gap-2 overflow-hidden">
           {showSecretBanner && (
             <SecretBanner
               kind={secretAlertKind}
@@ -375,42 +343,29 @@ export const HudApp: React.FC = () => {
           )}
 
           {modelProgress && (
-            <div
-              className={`rom-panel p-2.5 space-y-1.5 text-xs shrink-0 ${
-                modelProgress.error ? "border-l-2 border-l-rose-500" : ""
-              }`}
-            >
+            <div className="rounded-[6px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] px-2.5 py-1.5 space-y-1 text-[10px] shrink-0">
               <div className="flex items-center justify-between gap-2">
-                <span className={`font-medium truncate ${modelProgress.error ? "text-rose-300" : ""}`}>
+                <span className={`truncate ${modelProgress.error ? "text-rose-300" : ""}`}>
                   {modelProgress.error
-                    ? `AI Setup Error: ${modelProgress.error}`
+                    ? `Setup error: ${modelProgress.error}`
                     : `${modelProgress.model} — ${modelProgress.status}`}
                 </span>
                 {modelProgress.error ? (
                   <button
+                    type="button"
                     onClick={() => void autoSetupLocalAi(settings.ollamaModel)}
-                    className="rom-btn-primary px-2 py-0.5 text-[10px] shrink-0 cursor-pointer"
+                    className="rom-btn-primary px-1.5 py-0.5 text-[9px] shrink-0 cursor-pointer"
                   >
                     Retry
                   </button>
                 ) : (
-                  <span
-                    style={{ color: "var(--rom-accent)" }}
-                    className="font-mono text-[11px] shrink-0"
-                  >
-                    {modelProgress.totalMb > 0
-                      ? `${modelProgress.completedMb}/${modelProgress.totalMb} MB (${modelProgress.percent}%)`
-                      : modelProgress.completedMb > 0
-                        ? `${modelProgress.completedMb} MB`
-                        : `${modelProgress.percent}%`}
+                  <span style={{ color: "var(--rom-accent)" }} className="font-mono shrink-0">
+                    {modelProgress.percent}%
                   </span>
                 )}
               </div>
               {!modelProgress.error && (
-                <div
-                  style={{ backgroundColor: "var(--rom-bg-input)" }}
-                  className="h-1.5 w-full rounded-[2px] overflow-hidden"
-                >
+                <div className="h-1 w-full rounded-full bg-[var(--rom-bg-input)] overflow-hidden">
                   <div
                     style={{
                       width: `${modelProgress.percent}%`,
@@ -423,98 +378,45 @@ export const HudApp: React.FC = () => {
             </div>
           )}
 
-          {rabbitNudge && (
-            <div className="rom-panel p-2.5 text-xs space-y-2 border-l-2 border-l-amber-500 shrink-0">
-              <div>
-                <strong>Time Check:</strong> {rabbitNudge.minutes}m on{" "}
-                <span className="underline">{rabbitNudge.ticketOrTitle}</span> — still moving forward?
-              </div>
-              <div className="flex gap-1.5">
-                <button
-                  onClick={() => setRabbitNudge(null)}
-                  className="rom-btn px-2 py-1 text-[10px] font-medium cursor-pointer"
-                >
-                  Keep Going
-                </button>
-                <button
-                  onClick={() => {
-                    setRabbitNudge(null);
-                    setChatMode("fix");
-                    setActiveTab("chat");
-                  }}
-                  className="rom-btn-primary px-2 py-1 text-[10px] cursor-pointer"
-                >
-                  Get Fresh Angle
-                </button>
-              </div>
-            </div>
-          )}
-
-          {activeTab === "chat" && (
-            <div className="flex-1 min-h-0 flex flex-col">
-              <ChatTab
-                settings={settings}
-                activeContext={activeContext}
-                clipboardPreview={clipboardPreview}
-                incomingText={incomingText}
-                incomingMode={incomingMode}
-                incomingImage={incomingImage}
-                blackFrameWarning={blackFrameWarn}
-                initialMode={chatMode}
-                onSecretDetected={handleSecretDetected}
-                onClearIncoming={clearIncoming}
-                onDismissClipboard={() => setClipboardPreview(null)}
-              />
-            </div>
-          )}
-
-          {activeTab === "today" && (
-            <div className="flex-1 min-h-0 overflow-y-auto rom-scroll pr-0.5">
-              <TodayTab
-                settings={settings}
-                activeContext={activeContext}
-                contextAnchor={contextAnchor}
-                teamsState={teamsState}
-                initialSection={todaySection}
-                onClearAnchor={() => setContextAnchor(null)}
-              />
-            </div>
-          )}
-
-          {activeTab === "settings" && (
-            <div className="flex-1 min-h-0 overflow-y-auto rom-scroll pr-0.5">
-              <SettingsTab
-                settings={settings}
-                hardware={hardware}
-                ollama={ollama}
-                modelProgress={modelProgress}
-                updateInfo={updateInfo}
-                onUpdateInfoChange={setUpdateInfo}
-                onUpdateSettings={handleUpdateSettings}
-                onRefreshDiagnostics={refreshDiagnostics}
-              />
-            </div>
-          )}
+          <ChatTab
+            settings={settings}
+            popupStyle={popupStyle}
+            activeContext={activeContext}
+            monitors={monitors}
+            selectedMonitorIdx={selectedMonitorIdx}
+            onMonitorsChange={setMonitors}
+            onSelectMonitor={setSelectedMonitorIdx}
+            incomingText={incomingText}
+            incomingMode={incomingMode}
+            incomingImage={incomingImage}
+            blackFrameWarning={blackFrameWarn}
+            clearSignal={clearSignal}
+            onSecretDetected={handleSecretDetected}
+            onClearIncoming={clearIncoming}
+            onExpandedChange={handleExpandedChange}
+          />
         </main>
-
-        {/* === COMPACT SHORTCUT FOOTER === */}
-        <footer
-          style={{
-            backgroundColor: "var(--rom-bg-header)",
-            borderColor: "var(--rom-border)",
-            color: "var(--rom-text-muted)",
-          }}
-          className="flex items-center justify-between px-3 py-1.5 border-t text-[10px]"
-        >
-          <span>
-            <kbd className="rom-kbd">{settings.askHotkey === "off" ? "Click Rom" : settings.askHotkey}</kbd> Ask ·{" "}
-            <kbd className="rom-kbd">{settings.snipHotkey === "off" ? "Double-Click" : settings.snipHotkey}</kbd> Snip
-          </span>
-          <span>
-            <kbd className="rom-kbd">{settings.toggleHotkey === "off" ? "Tray" : settings.toggleHotkey}</kbd> Hide
-          </span>
-        </footer>
       </div>
+
+      {/* Whisper Bubble trailing thought dots pointing cleanly down to Rom */}
+      {popupStyle === "whisper" && (
+        <div className="flex flex-col items-center gap-0.5 pt-1 pointer-events-none shrink-0">
+          <span
+            style={{
+              backgroundColor: frostedBg,
+              borderColor: "var(--rom-border-strong)",
+            }}
+            className="w-2.5 h-2.5 rounded-full border"
+          />
+          <span
+            style={{
+              backgroundColor: frostedBg,
+              borderColor: "var(--rom-border-strong)",
+            }}
+            className="w-1.5 h-1.5 rounded-full border"
+          />
+        </div>
+      )}
     </div>
   );
 };

@@ -1,33 +1,25 @@
 import React, { useEffect, useState } from "react";
 import {
-  ChevronRight,
+  Brain,
+  Camera,
   Compass,
   EyeOff,
-  Layers,
   MessageSquare,
-  MicOff,
-  Monitor,
-  PhoneIncoming,
   Settings,
-  Timer,
-  Wrench,
 } from "lucide-react";
-import type { RomSettings, SkinId, ThemeId } from "../types/rom";
+import type { RomSettings, ThemeId } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
-  controlTeamsCall,
   getSettings,
   hideAllToTray,
   hideQuickMenu,
   onRomEvent,
-  setFocusSprintActive,
+  openSettingsWindow,
   startRegionSnip,
   toggleHud,
   updateSettings,
 } from "../lib/tauriApi";
 import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
-import { SKIN_REGISTRY } from "../skins/registry";
-import { MascotRenderer } from "../skins/MascotRenderer";
 
 export const QuickMenuApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
@@ -52,18 +44,13 @@ export const QuickMenuApp: React.FC = () => {
 
   const theme = getThemeMeta(settings.theme);
   const vars = themeCssVars(theme) as React.CSSProperties;
+  const frostedBg = theme.isLight
+    ? "rgba(247, 248, 250, 0.92)"
+    : "rgba(15, 19, 24, 0.90)";
 
   const runAction = async (fn: () => Promise<unknown>) => {
     await hideQuickMenu();
     await fn();
-  };
-
-  const cycleSkin = async () => {
-    const core = SKIN_REGISTRY.filter((s) => s.packGroup === "core");
-    const idx = core.findIndex((s) => s.id === settings.skin);
-    const next = core[(idx + 1) % core.length];
-    const saved = await updateSettings({ ...settings, skin: next.id as SkinId });
-    setSettings(saved);
   };
 
   const pickTheme = async (id: ThemeId) => {
@@ -71,215 +58,97 @@ export const QuickMenuApp: React.FC = () => {
     setSettings(saved);
   };
 
-  const activeSkinName =
-    SKIN_REGISTRY.find((s) => s.id === settings.skin)?.name ?? "Rom Classic";
+  const items = [
+    {
+      label: "Ask Rom",
+      icon: <MessageSquare className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      onClick: () => runAction(() => toggleHud("chat")),
+    },
+    {
+      label: "Snip Screen Area",
+      icon: <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      onClick: () => runAction(() => startRegionSnip("vision")),
+    },
+    {
+      label: "Memory & Fix Vault",
+      icon: <Brain className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      onClick: () => runAction(() => openSettingsWindow("memory")),
+    },
+    {
+      label: "Today & Calls",
+      icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      onClick: () => runAction(() => openSettingsWindow("today")),
+    },
+    {
+      label: "Settings & Appearance",
+      icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      onClick: () => runAction(() => openSettingsWindow("appearance")),
+    },
+  ];
 
   return (
     <div style={vars} className="w-full h-full p-1.5 bg-transparent">
       <div
         style={{
-          backgroundColor: "var(--rom-bg-window)",
+          backgroundColor: frostedBg,
           borderColor: "var(--rom-border-strong)",
           color: "var(--rom-text)",
+          backdropFilter: "blur(18px)",
         }}
-        className="w-full h-full flex flex-col rounded-[6px] border shadow-[0_14px_36px_rgba(0,0,0,0.52)] overflow-hidden"
+        className="w-full h-full flex flex-col rounded-[10px] border shadow-[0_12px_32px_rgba(0,0,0,0.45)] overflow-hidden"
       >
-        {/* Friendly Greeting Header with Live Mini Mascot */}
-        <div
-          style={{
-            backgroundColor: "var(--rom-bg-header)",
-            borderColor: "var(--rom-border)",
-          }}
-          className="px-3 py-2 border-b flex items-center gap-2.5 shrink-0"
-        >
-          <MascotRenderer skin={settings.skin} state="idle" size={30} />
-          <div className="min-w-0 flex-1 leading-tight">
-            <div className="text-xs font-semibold">Hi! How can I help?</div>
-            <div
-              style={{ color: "var(--rom-text-muted)" }}
-              className="text-[10px] truncate"
+        <div className="flex-1 p-1.5 space-y-0.5">
+          {items.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              onClick={() => void item.onClick()}
+              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[6px] text-left text-xs font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
-              {activeSkinName} · Click outside to close
-            </div>
-          </div>
+              <span style={{ color: "var(--rom-accent)" }}>{item.icon}</span>
+              <span className="truncate">{item.label}</span>
+            </button>
+          ))}
+
+          <div className="my-1 border-t border-[var(--rom-border)]" />
+
+          <button
+            type="button"
+            onClick={() => void hideAllToTray()}
+            style={{ color: "var(--rom-text-muted)" }}
+            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-[6px] text-left text-xs hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
+          >
+            <EyeOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>Hide to Tray</span>
+          </button>
         </div>
 
-        {/* Scroll-safe Body */}
-        <div className="flex-1 overflow-y-auto rom-scroll p-2 space-y-2.5">
-          {/* 3 Friendly Primary Action Cards */}
-          <div className="space-y-1.5">
-            {[
-              {
-                title: "Chat with Rom",
-                desc: "Ask anything, search web, or open apps",
-                icon: <MessageSquare className="w-4 h-4" strokeWidth={1.75} />,
-                onClick: () => runAction(() => toggleHud("chat")),
-              },
-              {
-                title: "Look at My Screen",
-                desc: "Snip an error or window for instant help",
-                icon: <Monitor className="w-4 h-4" strokeWidth={1.75} />,
-                onClick: () => runAction(() => startRegionSnip("vision")),
-              },
-              {
-                title: "Today & Priorities",
-                desc: "Top 3 tasks, calls, Fix Vault & recap",
-                icon: <Compass className="w-4 h-4" strokeWidth={1.75} />,
-                onClick: () => runAction(() => toggleHud("today")),
-              },
-            ].map((item) => (
-              <button
-                key={item.title}
-                onClick={() => void item.onClick()}
-                style={{
-                  backgroundColor: "var(--rom-bg-panel)",
-                  borderColor: "var(--rom-border)",
-                }}
-                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[5px] border text-left hover:bg-[var(--rom-bg-hover)] transition cursor-pointer group"
-              >
-                <span
-                  style={{
-                    backgroundColor: "var(--rom-accent-soft)",
-                    color: "var(--rom-accent)",
-                  }}
-                  className="p-1.5 rounded-[4px] shrink-0"
-                >
-                  {item.icon}
-                </span>
-                <div className="min-w-0 flex-1 leading-tight">
-                  <div className="text-[11px] font-semibold truncate">{item.title}</div>
-                  <div
-                    style={{ color: "var(--rom-text-muted)" }}
-                    className="text-[10px] truncate"
-                  >
-                    {item.desc}
-                  </div>
-                </div>
-                <ChevronRight
-                  className="w-3.5 h-3.5 shrink-0 opacity-50 group-hover:opacity-100 transition"
-                  strokeWidth={1.75}
-                />
-              </button>
-            ))}
-          </div>
-
-          {/* 2x2 Quick Controls Grid */}
-          <div className="space-y-1">
-            <div
-              style={{ color: "var(--rom-text-muted)" }}
-              className="px-0.5 text-[10px] font-semibold uppercase tracking-wider"
-            >
-              Quick Controls
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {[
-                {
-                  label: "Answer Call",
-                  icon: <PhoneIncoming className="w-3.5 h-3.5" strokeWidth={1.75} />,
-                  onClick: () => runAction(() => controlTeamsCall("answer")),
-                },
-                {
-                  label: "Mute Mic",
-                  icon: <MicOff className="w-3.5 h-3.5" strokeWidth={1.75} />,
-                  onClick: () => runAction(() => controlTeamsCall("mute")),
-                },
-                {
-                  label: "1-Step Fix",
-                  icon: <Wrench className="w-3.5 h-3.5" strokeWidth={1.75} />,
-                  onClick: () => runAction(() => toggleHud("fix")),
-                },
-                {
-                  label: "25m Focus",
-                  icon: <Timer className="w-3.5 h-3.5" strokeWidth={1.75} />,
-                  onClick: () => runAction(() => setFocusSprintActive(true)),
-                },
-              ].map((btn) => (
+        {/* Minimal Theme Swatch Footer */}
+        <div
+          style={{ borderColor: "var(--rom-border)" }}
+          className="px-3 py-2 border-t flex items-center justify-between gap-2 shrink-0"
+        >
+          <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px] truncate">
+            {theme.name}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {ROM_THEMES.map((t) => {
+              const active = theme.id === t.id;
+              return (
                 <button
-                  key={btn.label}
-                  onClick={() => void btn.onClick()}
+                  key={t.id}
+                  type="button"
+                  onClick={() => void pickTheme(t.id)}
+                  title={t.name}
                   style={{
-                    backgroundColor: "var(--rom-bg-panel)",
-                    borderColor: "var(--rom-border)",
+                    backgroundColor: t.swatch,
+                    outline: active ? "2px solid var(--rom-text)" : "none",
+                    outlineOffset: "1px",
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1.5 text-[11px] font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
-                >
-                  <span style={{ color: "var(--rom-accent)" }}>{btn.icon}</span>
-                  <span className="truncate">{btn.label}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Friendly Theme Bar + Bottom Actions */}
-        <div
-          style={{
-            backgroundColor: "var(--rom-bg-header)",
-            borderColor: "var(--rom-border)",
-          }}
-          className="px-2.5 py-2 border-t space-y-2 shrink-0"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span
-              style={{ color: "var(--rom-text-muted)" }}
-              className="text-[10px] font-medium truncate"
-            >
-              Theme: <strong style={{ color: "var(--rom-text)" }}>{theme.name}</strong>
-            </span>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {ROM_THEMES.map((t) => {
-                const active = theme.id === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    onClick={() => void pickTheme(t.id)}
-                    title={t.name}
-                    style={{
-                      backgroundColor: t.swatch,
-                      outline: active ? "2px solid var(--rom-text)" : "none",
-                      outlineOffset: "1px",
-                    }}
-                    className="w-3.5 h-3.5 rounded-[3px] cursor-pointer transition-transform hover:scale-110"
-                  />
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-3 gap-1.5">
-            <button
-              onClick={() => void cycleSkin()}
-              style={{
-                backgroundColor: "var(--rom-bg-panel)",
-                borderColor: "var(--rom-border)",
-              }}
-              className="inline-flex items-center justify-center gap-1 rounded-[4px] border px-1.5 py-1.5 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
-            >
-              <Layers className="w-3 h-3" style={{ color: "var(--rom-accent)" }} />
-              Skin
-            </button>
-            <button
-              onClick={() => void runAction(() => toggleHud("settings"))}
-              style={{
-                backgroundColor: "var(--rom-bg-panel)",
-                borderColor: "var(--rom-border)",
-              }}
-              className="inline-flex items-center justify-center gap-1 rounded-[4px] border px-1.5 py-1.5 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
-            >
-              <Settings className="w-3 h-3" style={{ color: "var(--rom-accent)" }} />
-              Settings
-            </button>
-            <button
-              onClick={() => void hideAllToTray()}
-              style={{
-                backgroundColor: "var(--rom-bg-panel)",
-                borderColor: "var(--rom-border)",
-              }}
-              className="inline-flex items-center justify-center gap-1 rounded-[4px] border px-1.5 py-1.5 text-[10px] font-semibold hover:bg-[var(--rom-bg-hover)] cursor-pointer"
-            >
-              <EyeOff className="w-3 h-3" style={{ color: "var(--rom-text-muted)" }} />
-              Hide
-            </button>
+                  className="w-3 h-3 rounded-[3px] cursor-pointer transition-transform hover:scale-110"
+                />
+              );
+            })}
           </div>
         </div>
       </div>
