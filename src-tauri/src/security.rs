@@ -155,6 +155,34 @@ pub fn validate_llama_release_url(url: &str) -> Result<(), String> {
     Err("Refused untrusted llama.cpp binary URL.".to_string())
 }
 
+/// Validates a whisper.cpp Windows release zip URL from `ggml-org/whisper.cpp`.
+pub fn validate_whisper_release_url(url: &str) -> Result<(), String> {
+    let s = url.trim();
+    let low = s.to_ascii_lowercase();
+    if low.contains("..") || low.contains("%2e") || low.contains('\\') || low.contains('@') {
+        return Err("Refused unsafe whisper.cpp download URL.".to_string());
+    }
+    if s.starts_with("https://github.com/ggml-org/whisper.cpp/releases/download/") && low.ends_with(".zip") {
+        return Ok(());
+    }
+    Err("Refused untrusted whisper.cpp binary URL.".to_string())
+}
+
+/// Validates a quantized Whisper GGML model URL from `huggingface.co/ggerganov/whisper.cpp`.
+pub fn validate_whisper_model_url(url: &str) -> Result<(), String> {
+    let s = url.trim();
+    let low = s.to_ascii_lowercase();
+    if low.contains("..") || low.contains("%2e") || low.contains('\\') || low.contains('@') {
+        return Err("Refused unsafe Whisper model URL.".to_string());
+    }
+    if s.starts_with("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-")
+        && (low.ends_with(".bin") || low.ends_with(".bin?download=true"))
+    {
+        return Ok(());
+    }
+    Err("Refused untrusted Whisper model URL.".to_string())
+}
+
 /// Validates a Hugging Face relative file path returned by the HF tree API (prevents path traversal).
 pub fn is_safe_hf_rel_path(rel: &str) -> bool {
     let s = rel.trim();
@@ -463,5 +491,9 @@ mod tests {
         assert!(validate_rom_update_url("https://github.com/d1same/rom/releases/download/v1.0.9/Rom_1.0.9_x64-setup.exe").is_ok());
         assert!(validate_rom_update_url("https://github.com/d1same/rom/../../evil/repo/releases/download/v1/a.exe").is_err());
         assert!(validate_rom_update_url("https://objects.githubusercontent.com/attacker/evil.exe").is_err());
+        assert!(validate_whisper_release_url("https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip").is_ok());
+        assert!(validate_whisper_release_url("https://evil.com/whisper-bin-x64.zip").is_err());
+        assert!(validate_whisper_model_url("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin?download=true").is_ok());
+        assert!(validate_whisper_model_url("https://huggingface.co/evil/repo/resolve/main/ggml-small.bin").is_err());
     }
 }

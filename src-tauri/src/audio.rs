@@ -1,17 +1,31 @@
-use serde::Serialize;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
-use crate::win32;
+use crate::state::{app_data_dir, AppState};
+use crate::{db, security, win32};
+
+const WHISPER_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
+const WHISPER_FALLBACK_URL: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
 
 static CALL_MONITOR_RUNNING: OnceLock<AtomicBool> = OnceLock::new();
+static WHISPER_DL_LOCK: OnceLock<AtomicBool> = OnceLock::new();
 
 fn monitor_flag() -> &'static AtomicBool {
     CALL_MONITOR_RUNNING.get_or_init(|| AtomicBool::new(false))
+}
+
+fn whisper_dl_lock() -> &'static AtomicBool {
+    WHISPER_DL_LOCK.get_or_init(|| AtomicBool::new(false))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,12 +37,347 @@ pub struct AudioStreamTelemetry {
     pub remote_loopback_active: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttStatus {
+    pub backend: String,
+    pub whisper_binary_installed: bool,
+    pub whisper_model_installed: bool,
+    pub active_whisper_model: String,
+    pub language_mode: String,
+    pub downloading: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttProgressEvent {
+    pub percent: u32,
+    pub status: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+pub fn whisper_dir() -> PathBuf {
+    let d = app_data_dir().join("whisper");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+pub fn find_whisper_cli() -> Option<PathBuf> {
+    let root = whisper_dir();
+    for candidate in ["whisper-cli.exe", "main.exe"] {
+        let direct = root.join(candidate);
+        if direct.exists() {
+            return Some(direct);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                for candidate in ["whisper-cli.exe", "main.exe"] {
+                    let sub = p.join(candidate);
+                    if sub.exists() {
+                        return Some(sub);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_whisper_model_key(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "base-q5_1" | "base" => "base-q5_1",
+        _ => "small-q5_1",
+    }
+}
+
+pub fn whisper_model_path(model_key: &str) -> PathBuf {
+    let key = normalize_whisper_model_key(model_key);
+    whisper_dir().join(format!("ggml-{}.bin", key))
+}
+
+pub fn get_stt_status(app: &AppHandle) -> SttStatus {
+    let (backend, model, lang) = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.stt_backend.clone(),
+                s.stt_whisper_model.clone(),
+                s.stt_language.clone(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                "whisper_builtin".to_string(),
+                "small-q5_1".to_string(),
+                "auto".to_string(),
+            )
+        });
+
+    SttStatus {
+        backend,
+        whisper_binary_installed: find_whisper_cli().is_some(),
+        whisper_model_installed: whisper_model_path(&model).exists(),
+        active_whisper_model: normalize_whisper_model_key(&model).to_string(),
+        language_mode: lang,
+        downloading: whisper_dl_lock().load(Ordering::Relaxed),
+    }
+}
+
+async fn resolve_whisper_win_url() -> String {
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("Rom-Desktop/1.0")
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return WHISPER_FALLBACK_URL.to_string();
+    };
+
+    if let Ok(resp) = client
+        .get(WHISPER_RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(releases) = resp.json::<Vec<GhRelease>>().await {
+                for rel in &releases {
+                    if let Some(asset) = rel.assets.iter().find(|a| {
+                        let n = a.name.to_lowercase();
+                        n == "whisper-bin-x64.zip"
+                            || (n.contains("whisper-bin") && n.contains("x64") && !n.contains("cuda") && n.ends_with(".zip"))
+                    }) {
+                        if security::validate_whisper_release_url(&asset.browser_download_url).is_ok() {
+                            return asset.browser_download_url.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    WHISPER_FALLBACK_URL.to_string()
+}
+
+async fn download_to_path(
+    app: &AppHandle,
+    url: &str,
+    dest: &Path,
+    stage: &str,
+    pct_start: u32,
+    pct_span: u32,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Rom-Desktop/1.0")
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed ({}): {}", stage, e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download failed ({}) HTTP {}", stage, resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let tmp = dest.with_extension("part");
+    let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u32 = pct_start;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(item) = stream.next().await {
+        let chunk = match item {
+            Ok(c) => c,
+            Err(e) => {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = f.write_all(&chunk) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        downloaded += chunk.len() as u64;
+        if total > 0 {
+            let pct = pct_start + (((downloaded * pct_span as u64) / total) as u32).min(pct_span);
+            if pct >= last_pct + 3 || pct == pct_start + pct_span {
+                last_pct = pct;
+                let _ = app.emit(
+                    "rom://stt-progress",
+                    SttProgressEvent {
+                        percent: pct,
+                        status: format!("{} ({} MB)", stage, downloaded / (1024 * 1024)),
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+        }
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    drop(f);
+    let _ = fs::remove_file(dest);
+    fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Downloads official Whisper.cpp Windows x64 CPU binary (~9 MB) + multilingual accent-resilient GGML model
+/// straight from GitHub & Hugging Face into `%APPDATA%\Rom\whisper\`.
+pub async fn ensure_whisper_installed(app: AppHandle, model_key: &str) -> Result<SttStatus, String> {
+    let key = normalize_whisper_model_key(model_key);
+    if find_whisper_cli().is_some() && whisper_model_path(key).exists() {
+        return Ok(get_stt_status(&app));
+    }
+
+    if whisper_dl_lock().swap(true, Ordering::SeqCst) {
+        return Err("Whisper accent speech download is already in progress.".to_string());
+    }
+
+    let res = install_whisper_inner(&app, key).await;
+    whisper_dl_lock().store(false, Ordering::SeqCst);
+
+    match res {
+        Ok(()) => {
+            let _ = app.emit(
+                "rom://stt-progress",
+                SttProgressEvent {
+                    percent: 100,
+                    status: format!("Whisper ({}) ready for all accents!", key),
+                    done: true,
+                    error: None,
+                },
+            );
+            Ok(get_stt_status(&app))
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "rom://stt-progress",
+                SttProgressEvent {
+                    percent: 0,
+                    status: "Whisper setup failed".to_string(),
+                    done: true,
+                    error: Some(e.clone()),
+                },
+            );
+            Err(e)
+        }
+    }
+}
+
+async fn install_whisper_inner(app: &AppHandle, key: &str) -> Result<(), String> {
+    if find_whisper_cli().is_none() {
+        let _ = app.emit(
+            "rom://stt-progress",
+            SttProgressEvent {
+                percent: 2,
+                status: "Downloading Whisper.cpp speech engine (~9 MB)...".to_string(),
+                done: false,
+                error: None,
+            },
+        );
+        let url = resolve_whisper_win_url().await;
+        security::validate_whisper_release_url(&url)?;
+
+        let zip_path = security::private_updates_dir().join("rom-whisper-win-x64.zip");
+        download_to_path(app, &url, &zip_path, "Downloading Whisper engine", 2, 18).await?;
+
+        let dst = whisper_dir();
+        #[cfg(target_os = "windows")]
+        {
+            let zip_clone = zip_path.clone();
+            let dst_clone = dst.clone();
+            // Zip-Slip-safe archive extraction
+            let extract_ps = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$dstFull = [System.IO.Path]::GetFullPath($env:ROM_ZIP_DST)
+if (-not $dstFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dstFull += [System.IO.Path]::DirectorySeparatorChar }
+$zip = [System.IO.Compression.ZipFile]::OpenRead($env:ROM_ZIP_SRC)
+try {
+    foreach ($entry in $zip.Entries) {
+        if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+        $outPath = [System.IO.Path]::GetFullPath((Join-Path $dstFull $entry.FullName))
+        if (-not $outPath.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Blocked unsafe archive traversal: $($entry.FullName)"
+        }
+        $parent = Split-Path -Parent $outPath
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)
+    }
+} finally {
+    $zip.Dispose()
+}
+"#;
+            let status = tokio::task::spawn_blocking(move || {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", extract_ps])
+                    .env("ROM_ZIP_SRC", zip_clone.to_string_lossy().to_string())
+                    .env("ROM_ZIP_DST", dst_clone.to_string_lossy().to_string())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Failed to extract Whisper engine: {}", e))?;
+            if !status.success() {
+                let _ = fs::remove_file(&zip_path);
+                return Err("Whisper archive extraction failed.".to_string());
+            }
+        }
+        let _ = fs::remove_file(&zip_path);
+    }
+
+    let model_dest = whisper_model_path(key);
+    if !model_dest.exists() {
+        let model_url = format!(
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{}.bin?download=true",
+            key
+        );
+        security::validate_whisper_model_url(&model_url)?;
+        download_to_path(
+            app,
+            &model_url,
+            &model_dest,
+            &format!("Downloading Whisper {} accent model", key),
+            22,
+            76,
+        )
+        .await?;
+    }
+
+    if find_whisper_cli().is_none() {
+        return Err("whisper-cli.exe was not found after extraction.".to_string());
+    }
+    Ok(())
+}
+
 /// Starts or stops RAM-only Dual-Stream WASAPI telemetry (zero raw audio files ever written to disk).
 pub fn set_ram_call_monitor(app: AppHandle, enable: bool) -> AudioStreamTelemetry {
     let was_running = monitor_flag().swap(enable, Ordering::SeqCst);
     if enable && !was_running {
         thread::spawn(move || {
-            // Strictly RAM-only circular buffer placeholder (256 KB max rolling PCM window, zero disk I/O)
             let mut ram_ring_kb: u32 = 0;
             while monitor_flag().load(Ordering::Relaxed) {
                 let call_active = win32::is_call_audio_active();
@@ -48,7 +397,6 @@ pub fn set_ram_call_monitor(app: AppHandle, enable: bool) -> AudioStreamTelemetr
                 );
                 thread::sleep(Duration::from_millis(500));
             }
-            // Immediately zero/drop telemetry on stop
             let _ = app.emit(
                 "rom://audio-telemetry",
                 AudioStreamTelemetry {
@@ -69,17 +417,231 @@ pub fn set_ram_call_monitor(app: AppHandle, enable: bool) -> AudioStreamTelemetr
     }
 }
 
-/// Zero-Alt-Tab local Voice Brain-Dump using Windows built-in Speech Recognition (100% local, zero cloud,
-/// RAM-only audio). Captures one quick spoken thought (up to 6s) and returns the transcribed text.
-pub fn capture_voice_brain_dump_once() -> Result<String, String> {
+/// Builds a compact MSP + personal memory vocabulary prompt so Whisper nails accents & technical jargon!
+fn build_whisper_vocab_prompt(known_clients: &[String]) -> String {
+    let mut terms: Vec<String> = vec![
+        "HaloPSA".into(),
+        "Cordon".into(),
+        "N-able".into(),
+        "Take Control".into(),
+        "IT Glue".into(),
+        "Entra ID".into(),
+        "Intune".into(),
+        "PowerShell".into(),
+        "Active Directory".into(),
+        "BitLocker".into(),
+        "Event Viewer".into(),
+        "RDP".into(),
+        "VLAN".into(),
+        "DHCP".into(),
+        "DNS".into(),
+        "Teams".into(),
+        "Outlook".into(),
+    ];
+    for c in known_clients.iter().take(12) {
+        if !c.trim().is_empty() {
+            terms.push(c.trim().to_string());
+        }
+    }
+    for m in db::get_speech_vocab_hints().into_iter().take(15) {
+        if !terms.iter().any(|t| t.eq_ignore_ascii_case(&m)) {
+            terms.push(m);
+        }
+    }
+    let joined = terms.join(", ");
+    joined.chars().take(420).collect()
+}
+
+/// Accent-Resilient Local Voice Capture:
+/// - Prefers built-in Whisper.cpp (`ggml-small-q5_1` / `ggml-base-q5_1`) with MSP + Memory vocabulary prompt
+///   (handles Indian, British, Australian, Middle Eastern, European, Hispanic, Asian, and non-native accents cleanly).
+/// - Ephemeral 16 kHz mono WAV is wiped immediately after transcription (zero retention).
+/// - Falls back cleanly to locale-aware Windows `System.Speech` if Whisper isn't installed yet.
+pub fn capture_voice_brain_dump_once(app: &AppHandle) -> Result<String, String> {
+    let (stt_backend, whisper_model, stt_lang, win_locale, known_clients) = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.stt_backend.clone(),
+                s.stt_whisper_model.clone(),
+                s.stt_language.clone(),
+                s.stt_windows_locale.clone(),
+                s.known_clients.clone(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                "whisper_builtin".to_string(),
+                "small-q5_1".to_string(),
+                "auto".to_string(),
+                "auto".to_string(),
+                vec![],
+            )
+        });
+
+    if stt_backend == "whisper_builtin" {
+        if let Some(cli) = find_whisper_cli() {
+            let model_path = whisper_model_path(&whisper_model);
+            if model_path.exists() {
+                let vocab = build_whisper_vocab_prompt(&known_clients);
+                return capture_with_whisper(&cli, &model_path, &stt_lang, &vocab);
+            }
+        }
+    }
+
+    capture_with_windows_speech(&win_locale)
+}
+
+#[cfg(target_os = "windows")]
+fn capture_with_whisper(
+    whisper_cli: &Path,
+    model_path: &Path,
+    language_mode: &str,
+    vocab_prompt: &str,
+) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let wav_path = security::private_cache_dir()
+        .join(format!("rom_ephemeral_mic_{}.wav", std::process::id()));
+    let _ = fs::remove_file(&wav_path);
+
+    // Record 5.5s crisp 16kHz 16-bit mono PCM via native Windows WinMM (zero external dependencies)
+    let rec_ps = r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class RomMci {
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+    public static extern int mciSendStringW(string cmd, StringBuilder ret, int retLen, IntPtr cb);
+}
+"@
+$alias = "rommic"
+[RomMci]::mciSendStringW("close $alias", $null, 0, [IntPtr]::Zero) | Out-Null
+$rc = [RomMci]::mciSendStringW("open new Type waveaudio Alias $alias", $null, 0, [IntPtr]::Zero)
+if ($rc -ne 0) { throw "No default microphone available (MCI $rc)" }
+[RomMci]::mciSendStringW("set $alias time format ms bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2", $null, 0, [IntPtr]::Zero) | Out-Null
+[RomMci]::mciSendStringW("record $alias", $null, 0, [IntPtr]::Zero) | Out-Null
+Start-Sleep -Milliseconds 5500
+[RomMci]::mciSendStringW("stop $alias", $null, 0, [IntPtr]::Zero) | Out-Null
+$outFile = $env:ROM_MIC_WAV
+[RomMci]::mciSendStringW("save $alias `"$outFile`"", $null, 0, [IntPtr]::Zero) | Out-Null
+[RomMci]::mciSendStringW("close $alias", $null, 0, [IntPtr]::Zero) | Out-Null
+"#;
+
+    let rec = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", rec_ps])
+        .env("ROM_MIC_WAV", wav_path.to_string_lossy().to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Microphone capture failed: {}", e))?;
+
+    if !rec.status.success() || !wav_path.exists() {
+        let _ = fs::remove_file(&wav_path);
+        let err = String::from_utf8_lossy(&rec.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Could not capture microphone audio — check Windows microphone permission.".to_string()
+        } else {
+            err
+        });
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(4);
+
+    let mut args: Vec<String> = vec![
+        "-m".into(),
+        model_path.to_string_lossy().to_string(),
+        "-f".into(),
+        wav_path.to_string_lossy().to_string(),
+        "-t".into(),
+        threads.to_string(),
+        "-nt".into(),
+        "-np".into(),
+        "--prompt".into(),
+        vocab_prompt.to_string(),
+    ];
+
+    match language_mode {
+        "en" => {
+            args.push("-l".into());
+            args.push("en".into());
+        }
+        "translate" => {
+            args.push("-l".into());
+            args.push("auto".into());
+            args.push("-tr".into());
+        }
+        _ => {
+            args.push("-l".into());
+            args.push("auto".into());
+        }
+    }
+
+    let out = Command::new(whisper_cli)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    // Zero-retention privacy: immediately delete the ephemeral mic clip!
+    let _ = fs::remove_file(&wav_path);
+
+    let out = out.map_err(|e| format!("Whisper transcription failed: {}", e))?;
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let cleaned = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && !l.eq_ignore_ascii_case("[BLANK_AUDIO]")
+                && !l.starts_with('[')
+                && !l.starts_with('(')
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string();
+
+    if cleaned.is_empty() {
+        return Err("Didn't catch clear speech — try speaking a bit closer to your mic.".to_string());
+    }
+    Ok(cleaned)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn capture_with_whisper(
+    _whisper_cli: &Path,
+    _model_path: &Path,
+    _language_mode: &str,
+    _vocab_prompt: &str,
+) -> Result<String, String> {
+    Err("Local microphone capture is Windows-only.".to_string())
+}
+
+fn capture_with_windows_speech(locale: &str) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+        let safe_locale = match locale.trim() {
+            "en-US" | "en-GB" | "en-AU" | "en-IN" | "en-CA" => locale.trim(),
+            _ => "auto",
+        };
+
         let script = r#"
 Add-Type -AssemblyName System.Speech
-$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$loc = $env:ROM_STT_LOCALE
+if ($loc -and $loc -ne 'auto') {
+    try { $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine([System.Globalization.CultureInfo]::GetCultureInfo($loc)) }
+    catch { $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine }
+} else {
+    $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+}
 $rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
 $rec.SetInputToDefaultAudioDevice()
 $rec.InitialSilenceTimeout = [TimeSpan]::FromSeconds(4)
@@ -91,6 +653,7 @@ $rec.Dispose()
 
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("ROM_STT_LOCALE", safe_locale)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Local speech engine failed to launch: {}", e))?;
@@ -99,7 +662,7 @@ $rec.Dispose()
         if text.is_empty() {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
             if err.is_empty() {
-                return Err("Didn't catch any speech — try speaking a bit closer or type a quick note.".to_string());
+                return Err("Didn't catch any speech — install Built-in Whisper AI in Settings for much better accent recognition!".to_string());
             }
             return Err(format!("Windows Speech Recognition unavailable: {}", err));
         }
@@ -107,6 +670,7 @@ $rec.Dispose()
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = locale;
         Err("Local Windows Speech Recognition is Windows-only.".to_string())
     }
 }

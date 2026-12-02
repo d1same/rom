@@ -68,6 +68,7 @@ fn update_settings(
             updated.github_update_token = guard.github_update_token.clone();
         }
         let changed = guard.toggle_hotkey != updated.toggle_hotkey
+            || guard.ask_hotkey != updated.ask_hotkey
             || guard.snip_hotkey != updated.snip_hotkey
             || guard.brain_dump_hotkey != updated.brain_dump_hotkey;
         *guard = updated.clone();
@@ -708,10 +709,94 @@ fn set_ram_call_monitor(app: AppHandle, enable: bool) -> audio::AudioStreamTelem
 }
 
 #[tauri::command]
-async fn capture_voice_brain_dump() -> Result<String, String> {
-    tokio::task::spawn_blocking(audio::capture_voice_brain_dump_once)
+async fn capture_voice_brain_dump(app: AppHandle) -> Result<String, String> {
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || audio::capture_voice_brain_dump_once(&app_clone))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_stt_status(app: AppHandle) -> audio::SttStatus {
+    audio::get_stt_status(&app)
+}
+
+#[tauri::command]
+async fn install_whisper_stt(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    model: Option<String>,
+) -> Result<audio::SttStatus, String> {
+    let chosen = model.unwrap_or_else(|| {
+        state
+            .settings
+            .lock()
+            .map(|s| s.stt_whisper_model.clone())
+            .unwrap_or_else(|_| "small-q5_1".to_string())
+    });
+    audio::ensure_whisper_installed(app, &chosen).await
+}
+
+// =========================================================================
+// LONG-TERM SELF-LEARNING MEMORY COMMANDS (SQLITE FTS5)
+// =========================================================================
+
+#[tauri::command]
+fn save_memory(
+    category: String,
+    title: String,
+    content: String,
+    client: Option<String>,
+    tags: Option<String>,
+    pinned: Option<bool>,
+    importance: Option<i64>,
+) -> Result<db::MemoryEntry, String> {
+    db::save_memory(
+        &category,
+        &title,
+        &content,
+        client.as_deref(),
+        tags.as_deref().unwrap_or(""),
+        pinned.unwrap_or(false),
+        importance.unwrap_or(3),
+    )
+}
+
+#[tauri::command]
+fn list_memories(
+    query: Option<String>,
+    category: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<db::MemoryEntry>, String> {
+    db::list_memories(
+        query.as_deref().unwrap_or(""),
+        category.as_deref(),
+        limit.unwrap_or(40),
+    )
+}
+
+#[tauri::command]
+fn recall_memories(
+    query: String,
+    active_client: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<db::MemoryEntry>, String> {
+    db::recall_memories(&query, active_client.as_deref(), limit.unwrap_or(6))
+}
+
+#[tauri::command]
+fn toggle_pin_memory(id: i64, pinned: bool) -> Result<(), String> {
+    db::toggle_pin_memory(id, pinned)
+}
+
+#[tauri::command]
+fn delete_memory(id: i64) -> Result<(), String> {
+    db::delete_memory(id)
+}
+
+#[tauri::command]
+fn get_memory_stats() -> Result<db::MemoryStats, String> {
+    db::get_memory_stats()
 }
 
 #[tauri::command]
@@ -800,11 +885,12 @@ fn lock_workstation() -> Result<String, String> {
 }
 
 fn register_global_hotkeys(app: &AppHandle) {
-    let (toggle_hk, snip_hk, dump_hk) = {
+    let (toggle_hk, ask_hk, snip_hk, dump_hk) = {
         let st = app.state::<AppState>();
         let s = st.settings.lock().ok();
         (
             s.as_ref().map(|x| x.toggle_hotkey.clone()).unwrap_or_else(|| "Ctrl+Shift+Space".to_string()),
+            s.as_ref().map(|x| x.ask_hotkey.clone()).unwrap_or_else(|| "Ctrl+Shift+K".to_string()),
             s.as_ref().map(|x| x.snip_hotkey.clone()).unwrap_or_else(|| "Ctrl+Alt+S".to_string()),
             s.as_ref().map(|x| x.brain_dump_hotkey.clone()).unwrap_or_else(|| "Ctrl+Alt+V".to_string()),
         )
@@ -840,15 +926,17 @@ fn register_global_hotkeys(app: &AppHandle) {
             }
         });
     }
-    let _ = gs.on_shortcut("Ctrl+Shift+K", |app_handle, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-            if let Some(mascot) = app_handle.get_webview_window("mascot") {
-                let _ = mascot.show();
+    if !ask_hk.trim().is_empty() && !ask_hk.eq_ignore_ascii_case("off") {
+        let _ = gs.on_shortcut(ask_hk.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                if let Some(mascot) = app_handle.get_webview_window("mascot") {
+                    let _ = mascot.show();
+                }
+                let _ = win32::show_hud_anchored(app_handle, Some("chat"));
+                let _ = app_handle.emit("rom://focus-command-bar", true);
             }
-            let _ = win32::show_hud_anchored(app_handle, None);
-            let _ = app_handle.emit("rom://focus-command-bar", true);
-        }
-    });
+        });
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -989,6 +1077,14 @@ pub fn run() {
             stop_speaking,
             set_ram_call_monitor,
             capture_voice_brain_dump,
+            get_stt_status,
+            install_whisper_stt,
+            save_memory,
+            list_memories,
+            recall_memories,
+            toggle_pin_memory,
+            delete_memory,
+            get_memory_stats,
             clear_clipboard_now,
             read_clipboard_now,
             capture_active_work_window,

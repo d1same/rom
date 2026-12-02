@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   AppWindow,
   Archive,
+  Brain,
   Check,
   CheckCircle2,
   ClipboardPaste,
@@ -29,6 +30,7 @@ import {
 import type {
   ActiveWindowContext,
   FixVaultEntry,
+  MemoryCategory,
   RomSettings,
   TroubleshootStep,
   WebSearchResult,
@@ -47,8 +49,10 @@ import {
   onRomEvent,
   openExternalUrl,
   readClipboardNow,
+  recallMemories,
   runSafeNetDiag,
   saveFixVaultEntry,
+  saveMemory,
   searchFixVault,
   setFocusSprintActive,
   setMascotState,
@@ -83,8 +87,11 @@ interface ChatMessage {
   diagOutput?: string;
   step?: TroubleshootStep;
   vaultHits?: FixVaultEntry[];
+  recalledMemoryCount?: number;
+  learnedNote?: string;
   wrongClientWarn?: { activeClient: string; mismatchedClient: string } | null;
   savedToVault?: boolean;
+  savedToMemory?: boolean;
 }
 
 interface Props {
@@ -327,6 +334,36 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
 
+          // Explicit "Remember ..." Long-Term Memory command
+          const rememberMatch = text.match(/^(?:remember(?:\s+that)?|don'?t forget(?:\s+that)?|save to memory:?|memorize:?)\s+(.+)$/i);
+          if (rememberMatch) {
+            const rawFact = rememberMatch[1].trim();
+            const safeScan = scanAndRedactSecrets(rawFact);
+            if (safeScan.detected) onSecretDetected(safeScan.kind);
+            const fLow = safeScan.redactedText.toLowerCase();
+            const cat: MemoryCategory =
+              /\b(prefer|always|never|keep|tone|style|don't use|use powershell|use cmd)\b/.test(fLow)
+                ? "preference"
+                : /\b(pronounce|pronounced|accent|word|spelled|acronym)\b/.test(fLow)
+                  ? "glossary"
+                  : activeContext?.detectedClient || /\b(vpn|mfa|firewall|server|tenant|subnet|duo|sonicwall)\b/.test(fLow)
+                    ? "client_env"
+                    : "fact";
+            const saved = await saveMemory({
+              category: cat,
+              title: safeScan.redactedText.slice(0, 64),
+              content: safeScan.redactedText,
+              client: activeContext?.detectedClient ?? null,
+              pinned: /\balways\b|\bnever\b|\bprefer\b/.test(fLow),
+              importance: 5,
+            });
+            pushRom({
+              text: `Got it — saved to my long-term memory (${saved.category.replace("_", " ")})${saved.client ? ` for ${saved.client}` : ""}: "${saved.content}"`,
+              learnedNote: "Stored in Today -> Memory",
+            });
+            return;
+          }
+
           // Web Search
           const searchMatch = text.match(/^(?:search|web search|web|google|look up)\s+(?:for\s+)?(.+)$/i);
           if (searchMatch) {
@@ -345,14 +382,56 @@ export const ChatTab: React.FC<Props> = ({
           }
         }
 
-        // === 2. SECRET GUARD + PROACTIVE FIX VAULT CHECK ===
+        // === 2. SECRET GUARD + PROACTIVE FIX VAULT + LONG-TERM MEMORY RECALL ===
         const scan = scanAndRedactSecrets(text);
         if (scan.detected) onSecretDetected(scan.kind);
 
-        const vaultHits =
+        // Silently auto-learn durable user preferences / workflow facts (secrets already redacted!)
+        let autoLearnedNote: string | undefined;
+        if (
+          settings.memoryEnabled &&
+          settings.memoryAutoLearn &&
+          !opts?.followUp &&
+          scan.redactedText.length >= 16 &&
+          scan.redactedText.length <= 240 &&
+          /\b(i prefer|i always use|our rmm is|we use|my team uses|at [a-z0-9]+ we use|always keep replies)\b/i.test(
+            scan.redactedText
+          )
+        ) {
+          try {
+            await saveMemory({
+              category: /\b(prefer|always|replies)\b/i.test(scan.redactedText)
+                ? "preference"
+                : "workflow",
+              title: scan.redactedText.slice(0, 60),
+              content: scan.redactedText,
+              client: activeContext?.detectedClient ?? null,
+              importance: 4,
+            });
+            autoLearnedNote = "Auto-learned into Rom's Memory";
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        const [vaultHits, recalledMems] = await Promise.all([
           !opts?.followUp && scan.redactedText.length >= 4
-            ? await searchFixVault(scan.redactedText, 2)
-            : [];
+            ? searchFixVault(scan.redactedText, 2)
+            : Promise.resolve([]),
+          settings.memoryEnabled
+            ? recallMemories(scan.redactedText, activeContext?.detectedClient ?? null, 6)
+            : Promise.resolve([]),
+        ]);
+
+        const memorySystemBlock =
+          recalledMems.length > 0
+            ? `\n\n<rom_personal_memory>\nUse these learned personal facts, preferences, and client notes when relevant:\n${recalledMems
+                .map(
+                  (m) =>
+                    `- [${m.category}${m.client ? ` | ${m.client}` : ""}] ${m.content}`
+                )
+                .join("\n")}\n</rom_personal_memory>`
+            : "";
 
         // === 3. ROUTE BY SELECTED HELPER MODE ===
         if (useMode === "fix") {
@@ -365,7 +444,7 @@ export const ChatTab: React.FC<Props> = ({
 
           const raw = await askOllamaStream({
             requestId: `fix-${Date.now()}`,
-            systemPrompt: buildTroubleshooterSystemPrompt(),
+            systemPrompt: buildTroubleshooterSystemPrompt() + memorySystemBlock,
             userPrompt: buildTroubleshooterUserPrompt(symptom, hist, opts?.followUp),
             imagesBase64: img ? [img] : undefined,
           });
@@ -377,7 +456,13 @@ export const ChatTab: React.FC<Props> = ({
               ? [...hist.slice(0, -1), step]
               : [...hist, step];
           setTsHistory(nextHist);
-          pushRom({ text: step.instruction, step, vaultHits });
+          pushRom({
+            text: step.instruction,
+            step,
+            vaultHits,
+            recalledMemoryCount: recalledMems.length,
+            learnedNote: autoLearnedNote,
+          });
           return;
         }
 
@@ -398,8 +483,15 @@ export const ChatTab: React.FC<Props> = ({
           systemPrompt = buildHaloReplySystemPrompt("quick_casual", settings.userStyleSamples);
         }
 
+        systemPrompt += memorySystemBlock;
+
         const reqId = `chat-${Date.now()}`;
-        const romId = pushRom({ text: "", vaultHits });
+        const romId = pushRom({
+          text: "",
+          vaultHits,
+          recalledMemoryCount: recalledMems.length,
+          learnedNote: autoLearnedNote,
+        });
 
         const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
           "rom://ai-chunk",
@@ -453,6 +545,8 @@ export const ChatTab: React.FC<Props> = ({
       activeContext,
       settings.userStyleSamples,
       settings.knownClients,
+      settings.memoryEnabled,
+      settings.memoryAutoLearn,
       tsSymptom,
       tsHistory,
       onSecretDetected,
@@ -768,6 +862,26 @@ export const ChatTab: React.FC<Props> = ({
                   m.role === "user" ? "" : "rom-panel w-full"
                 }`}
               >
+                {/* Recalled Memory / Auto-Learned indicator */}
+                {((m.recalledMemoryCount ?? 0) > 0 || m.learnedNote) && (
+                  <div
+                    style={{ color: "var(--rom-accent)" }}
+                    className="flex items-center gap-1.5 text-[10px] font-medium"
+                  >
+                    <Brain className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                    <span>
+                      {[
+                        (m.recalledMemoryCount ?? 0) > 0
+                          ? `Recalled ${m.recalledMemoryCount} ${m.recalledMemoryCount === 1 ? "memory" : "memories"}`
+                          : null,
+                        m.learnedNote ?? null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                )}
+
                 {/* Proactive Fix Vault hit */}
                 {m.vaultHits && m.vaultHits.length > 0 && (
                   <div
@@ -854,12 +968,25 @@ export const ChatTab: React.FC<Props> = ({
                         onClick={async () => {
                           await setMascotState("celebrate");
                           setTimeout(() => void setMascotState("idle"), 2000);
+                          if (settings.memoryEnabled && settings.memoryAutoLearn && m.step) {
+                            const safeSol = scanAndRedactSecrets(
+                              `Fix for ${tsSymptom || m.step.title}: ${m.step.instruction}${m.step.command ? ` (${m.step.command})` : ""}`
+                            );
+                            await saveMemory({
+                              category: "fact",
+                              title: m.step.title,
+                              content: safeSol.redactedText,
+                              client: activeContext?.detectedClient ?? null,
+                              importance: 4,
+                            }).catch(() => {});
+                          }
                           setMessages((prev) => [
                             ...prev,
                             {
                               id: `done-${Date.now()}`,
                               role: "rom",
-                              text: `Awesome — solved on Step ${m.step?.stepNumber}! Click "Save Fix" above if you want me to remember this for next time.`,
+                              text: `Awesome — solved on Step ${m.step?.stepNumber}! I've remembered what worked for next time.`,
+                              learnedNote: settings.memoryAutoLearn ? "Saved fix to Rom's Memory" : undefined,
                             },
                           ]);
                         }}
@@ -957,6 +1084,26 @@ export const ChatTab: React.FC<Props> = ({
                       className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] cursor-pointer"
                     >
                       <Volume2 className="w-3 h-3" /> Speak
+                    </button>
+                    <button
+                      disabled={m.savedToMemory}
+                      onClick={async () => {
+                        const safe = scanAndRedactSecrets(m.text);
+                        await saveMemory({
+                          category: "fact",
+                          title: m.step?.title || safe.redactedText.slice(0, 60),
+                          content: safe.redactedText,
+                          client: activeContext?.detectedClient ?? null,
+                          importance: 4,
+                        });
+                        setMessages((prev) =>
+                          prev.map((x) => (x.id === m.id ? { ...x, savedToMemory: true } : x))
+                        );
+                      }}
+                      className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Brain className="w-3 h-3" />
+                      {m.savedToMemory ? "Remembered" : "Remember"}
                     </button>
                     <button
                       disabled={m.savedToVault}

@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from "react";
 import {
+  Brain,
   Cpu,
   Crosshair,
   Download,
   EyeOff,
   HardDrive,
+  Keyboard,
+  Mic,
   Palette,
   Play,
   Plus,
@@ -22,6 +25,8 @@ import type {
   OllamaStatus,
   RomSettings,
   SkinId,
+  SttProgressEvent,
+  SttStatus,
   ThemeId,
   UpdateInfo,
   UpdateProgressEvent,
@@ -31,10 +36,13 @@ import type {
 import { SKIN_REGISTRY } from "../../skins/registry";
 import { ROM_THEMES } from "../../lib/themes";
 import { MascotRenderer } from "../../skins/MascotRenderer";
+import { ShortcutRecorder } from "../ui/ShortcutRecorder";
 import {
   autoSetupLocalAi,
   checkForUpdates,
+  getSttStatus,
   installUpdate,
+  installWhisperStt,
   inspectTargetWindow,
   onRomEvent,
   openExternalUrl,
@@ -101,16 +109,28 @@ export const SettingsTab: React.FC<Props> = ({
   const [inspecting, setInspecting] = useState(false);
   const [inspection, setInspection] = useState<WindowInspection | null>(null);
 
+  // Accent-Resilient Whisper STT status
+  const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
+  const [sttProgress, setSttProgress] = useState<SttProgressEvent | null>(null);
+
   const coreSkins = SKIN_REGISTRY.filter((s) => s.packGroup === "core");
   const bonusSkins = SKIN_REGISTRY.filter((s) => s.packGroup === "bonus");
 
   useEffect(() => {
+    void getSttStatus().then(setSttStatus);
     const unlisten = onRomEvent<UpdateProgressEvent>("rom://update-progress", setUpdProgress);
+    const unStt = onRomEvent<SttProgressEvent>("rom://stt-progress", (ev) => {
+      setSttProgress(ev);
+      if (ev.done) {
+        void getSttStatus().then(setSttStatus);
+      }
+    });
     const unTrigger = onRomEvent<boolean>("rom://trigger-update-check", () => {
       void runUpdateCheck();
     });
     return () => {
       void unlisten.then((u) => u());
+      void unStt.then((u) => u());
       void unTrigger.then((u) => u());
     };
   }, []);
@@ -583,20 +603,88 @@ export const SettingsTab: React.FC<Props> = ({
             <option value="hidden">Hidden in Tray</option>
           </select>
         </div>
+      </section>
 
+      {/* === 6B. CUSTOM KEYBOARD SHORTCUTS (CLICK TO RECORD ANY COMBO!) === */}
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[var(--rom-text-sec)]">Screen Snip Shortcut</span>
-          <select
-            value={settings.snipHotkey}
-            onChange={(e) => patch({ snipHotkey: e.target.value })}
-            className="rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
+            <Keyboard className="w-4 h-4 text-[var(--rom-accent)]" strokeWidth={1.75} />
+            Custom Keyboard Shortcuts
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              patch({
+                toggleHotkey: "Ctrl+Shift+Space",
+                askHotkey: "Ctrl+Shift+K",
+                snipHotkey: "Ctrl+Alt+S",
+                brainDumpHotkey: "Ctrl+Alt+V",
+              })
+            }
+            className="text-[10px] text-[var(--rom-text-muted)] hover:text-[var(--rom-accent)] cursor-pointer"
           >
-            <option value="Ctrl+Alt+S">Ctrl+Alt+S (Default — RMM Safe)</option>
-            <option value="Ctrl+Alt+Z">Ctrl+Alt+Z</option>
-            <option value="Alt+Shift+S">Alt+Shift+S</option>
-            <option value="off">Disabled (Use Double-Click / Button)</option>
-          </select>
+            Reset Defaults
+          </button>
         </div>
+        <p className="text-[10px] text-[var(--rom-text-muted)]">
+          Click any shortcut box and press your own keys (takes effect immediately — avoids RMM/RDP conflicts).
+        </p>
+        <div className="divide-y divide-[var(--rom-border)]">
+          <ShortcutRecorder
+            label="Quick Ask / Open Chat"
+            description="Pop open Rom Chat & focus message box"
+            value={settings.askHotkey}
+            onChange={(v) => patch({ askHotkey: v })}
+          />
+          <ShortcutRecorder
+            label="Screen Snip Vision"
+            description="Drag a box on any monitor to inspect"
+            value={settings.snipHotkey}
+            onChange={(v) => patch({ snipHotkey: v })}
+          />
+          <ShortcutRecorder
+            label="Voice Ask / Brain-Dump"
+            description="Speak a question or quick reminder"
+            value={settings.brainDumpHotkey}
+            onChange={(v) => patch({ brainDumpHotkey: v })}
+          />
+          <ShortcutRecorder
+            label="Show / Hide Rom"
+            description="Toggle Rom in and out of system tray"
+            value={settings.toggleHotkey}
+            onChange={(v) => patch({ toggleHotkey: v })}
+          />
+        </div>
+      </section>
+
+      {/* === 6C. LONG-TERM SELF-LEARNING MEMORY === */}
+      <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2">
+        <div className="flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
+          <Brain className="w-4 h-4 text-[var(--rom-accent)]" strokeWidth={1.75} />
+          Long-Term Smart Memory
+        </div>
+        <p className="text-[10px] text-[var(--rom-text-muted)]">
+          Rom remembers your tools, client setups, verified fixes & speech jargon locally in SQLite (manage in Today -&gt; Memory).
+        </p>
+        <label className="flex items-center justify-between gap-2 cursor-pointer">
+          <span className="text-[11px] text-[var(--rom-text-sec)]">Recall memories automatically in every chat</span>
+          <input
+            type="checkbox"
+            checked={settings.memoryEnabled}
+            onChange={(e) => patch({ memoryEnabled: e.target.checked })}
+            className="accent-emerald-400 w-4 h-4 cursor-pointer"
+          />
+        </label>
+        <label className="flex items-center justify-between gap-2 cursor-pointer">
+          <span className="text-[11px] text-[var(--rom-text-sec)]">Auto-learn preferences & fixes that worked</span>
+          <input
+            type="checkbox"
+            checked={settings.memoryAutoLearn}
+            onChange={(e) => patch({ memoryAutoLearn: e.target.checked })}
+            className="accent-emerald-400 w-4 h-4 cursor-pointer"
+          />
+        </label>
       </section>
 
       {/* === 7. 100% BUILT-IN LOCAL AI (HUGGING FACE GGUF — ZERO OLLAMA!) === */}
@@ -743,12 +831,122 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* === 8. VOICE & "SOUNDS LIKE ME" STYLE SAMPLES === */}
+      {/* === 8. ACCENT-RESILIENT TRANSCRIPTION (WHISPER AI) + VOICE & STYLE === */}
       <section className="rounded-[5px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] p-3 space-y-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
+            <Mic className="w-4 h-4 text-[var(--rom-accent)]" strokeWidth={1.75} />
+            Accent-Resilient Speech Recognition (Whisper AI)
+          </span>
+        </div>
+        <p className="text-[10px] text-[var(--rom-text-muted)]">
+          Uses local multilingual Whisper AI + your Memory glossary to understand diverse accents & MSP terms (zero cloud, audio wiped immediately).
+        </p>
+
+        <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="text-[10px] text-[var(--rom-text-muted)]">Speech Engine</span>
+            <select
+              value={settings.sttBackend}
+              onChange={(e) =>
+                patch({ sttBackend: e.target.value as "whisper_builtin" | "windows_native" })
+              }
+              className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
+            >
+              <option value="whisper_builtin">Whisper AI (Best for Accents)</option>
+              <option value="windows_native">Windows Built-in Speech</option>
+            </select>
+          </label>
+
+          {settings.sttBackend === "whisper_builtin" ? (
+            <label className="space-y-1">
+              <span className="text-[10px] text-[var(--rom-text-muted)]">Accent / Language Mode</span>
+              <select
+                value={settings.sttLanguage}
+                onChange={(e) =>
+                  patch({ sttLanguage: e.target.value as "auto" | "en" | "translate" })
+                }
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
+              >
+                <option value="auto">Auto-Detect (All Accents)</option>
+                <option value="en">English (All Global Accents)</option>
+                <option value="translate">Any Language -&gt; English</option>
+              </select>
+            </label>
+          ) : (
+            <label className="space-y-1">
+              <span className="text-[10px] text-[var(--rom-text-muted)]">Windows Accent Locale</span>
+              <select
+                value={settings.sttWindowsLocale}
+                onChange={(e) => patch({ sttWindowsLocale: e.target.value })}
+                className="w-full rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-xs text-[var(--rom-text)]"
+              >
+                <option value="auto">System Default</option>
+                <option value="en-US">English (US)</option>
+                <option value="en-GB">English (UK)</option>
+                <option value="en-AU">English (Australia)</option>
+                <option value="en-IN">English (India)</option>
+                <option value="en-CA">English (Canada)</option>
+              </select>
+            </label>
+          )}
+        </div>
+
+        {settings.sttBackend === "whisper_builtin" && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <select
+                value={settings.sttWhisperModel}
+                onChange={(e) =>
+                  patch({ sttWhisperModel: e.target.value as "small-q5_1" | "base-q5_1" })
+                }
+                className="flex-1 rounded-[4px] bg-[var(--rom-bg-input)] border border-[var(--rom-border-strong)] px-2 py-1 text-[11px] text-[var(--rom-text)]"
+              >
+                <option value="small-q5_1">Whisper Small (~181 MB — Best for Heavy Accents)</option>
+                <option value="base-q5_1">Whisper Base (~57 MB — Ultra-Fast CPU)</option>
+              </select>
+              {sttStatus?.whisperBinaryInstalled && sttStatus?.whisperModelInstalled ? (
+                <span className="text-[10px] font-semibold text-emerald-300 shrink-0">
+                  Whisper Ready
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={sttStatus?.downloading}
+                  onClick={() => void installWhisperStt(settings.sttWhisperModel)}
+                  className="rom-btn-primary inline-flex items-center gap-1 px-2 py-1 text-[10px] shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3 h-3" />
+                  Install Whisper
+                </button>
+              )}
+            </div>
+            {sttProgress && !sttProgress.done && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full rounded-[2px] bg-[var(--rom-bg-input)] overflow-hidden">
+                  <div
+                    style={{
+                      width: `${sttProgress.percent}%`,
+                      backgroundColor: "var(--rom-accent)",
+                    }}
+                    className="h-full transition-all duration-200"
+                  />
+                </div>
+                <div className="text-[10px] text-[var(--rom-text-muted)]">
+                  {sttProgress.status} ({sttProgress.percent}%)
+                </div>
+              </div>
+            )}
+            {sttProgress?.error && (
+              <div className="text-[10px] text-rose-300">{sttProgress.error}</div>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-1 border-t border-[var(--rom-border)]">
           <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--rom-text)]">
             <Volume2 className="w-4 h-4 text-[var(--rom-accent)]" />
-            Local Voice (Auto-Mutes on Teams Calls)
+            Local Voice Output (Auto-Mutes on Teams Calls)
           </span>
           <input
             type="checkbox"

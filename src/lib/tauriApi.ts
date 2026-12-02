@@ -12,10 +12,14 @@ import type {
   HardwareProfile,
   LaunchResult,
   MascotState,
+  MemoryCategory,
+  MemoryEntry,
+  MemoryStats,
   ModelProgressEvent,
   NetDiagResult,
   OllamaStatus,
   RomSettings,
+  SttStatus,
   UpdateInfo,
   VoiceStatus,
   WebSearchResponse,
@@ -29,6 +33,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   visibilityMode: "always",
   stealthOnScreenShare: true,
   toggleHotkey: "Ctrl+Shift+Space",
+  askHotkey: "Ctrl+Shift+K",
   snipHotkey: "Ctrl+Alt+S",
   brainDumpHotkey: "Ctrl+Alt+V",
   doubleCopyEnabled: true,
@@ -43,6 +48,12 @@ export const DEFAULT_SETTINGS: RomSettings = {
   voiceBackend: "windows_native",
   voiceAutoMuteOnCall: true,
   voiceSpeed: 1.05,
+  sttBackend: "whisper_builtin",
+  sttWhisperModel: "small-q5_1",
+  sttLanguage: "auto",
+  sttWindowsLocale: "auto",
+  memoryEnabled: true,
+  memoryAutoLearn: true,
   userStyleSamples: [],
   knownClients: [],
   rabbitHoleMinutes: 25,
@@ -393,6 +404,88 @@ export async function setRamCallMonitor(enable: boolean): Promise<AudioStreamTel
 
 export async function captureVoiceBrainDump(): Promise<string> {
   return invoke<string>("capture_voice_brain_dump");
+}
+
+export async function getSttStatus(): Promise<SttStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      backend: "whisper_builtin",
+      whisperBinaryInstalled: false,
+      whisperModelInstalled: false,
+      activeWhisperModel: "small-q5_1",
+      languageMode: "auto",
+      downloading: false,
+    };
+  }
+  return invoke<SttStatus>("get_stt_status");
+}
+
+export async function installWhisperStt(model?: string): Promise<SttStatus> {
+  return invoke<SttStatus>("install_whisper_stt", { model: model ?? null });
+}
+
+// === LONG-TERM SELF-LEARNING MEMORY ===
+export async function saveMemory(params: {
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  client?: string | null;
+  tags?: string;
+  pinned?: boolean;
+  importance?: number;
+}): Promise<MemoryEntry> {
+  return invoke<MemoryEntry>("save_memory", {
+    category: params.category,
+    title: params.title,
+    content: params.content,
+    client: params.client ?? null,
+    tags: params.tags ?? "",
+    pinned: params.pinned ?? false,
+    importance: params.importance ?? 3,
+  });
+}
+
+export async function listMemories(
+  query = "",
+  category?: string,
+  limit = 50
+): Promise<MemoryEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MemoryEntry[]>("list_memories", {
+    query,
+    category: category ?? null,
+    limit,
+  });
+}
+
+export async function recallMemories(
+  query: string,
+  activeClient?: string | null,
+  limit = 6
+): Promise<MemoryEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MemoryEntry[]>("recall_memories", {
+    query,
+    activeClient: activeClient ?? null,
+    limit,
+  });
+}
+
+export async function togglePinMemory(id: number, pinned: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("toggle_pin_memory", { id, pinned });
+}
+
+export async function deleteMemory(id: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("delete_memory", { id });
+}
+
+export async function getMemoryStats(): Promise<MemoryStats> {
+  if (!isTauriRuntime()) {
+    return { totalMemories: 0, pinnedMemories: 0, totalRecalls: 0, glossaryTerms: 0 };
+  }
+  return invoke<MemoryStats>("get_memory_stats");
 }
 
 export async function clearClipboardNow(): Promise<void> {

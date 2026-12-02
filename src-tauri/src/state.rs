@@ -55,6 +55,7 @@ pub struct RomSettings {
     pub visibility_mode: String, // "always" | "auto_peek" | "hidden"
     pub stealth_on_screen_share: bool,
     pub toggle_hotkey: String,
+    pub ask_hotkey: String,
     pub snip_hotkey: String,
     pub brain_dump_hotkey: String,
     pub double_copy_enabled: bool,
@@ -69,6 +70,12 @@ pub struct RomSettings {
     pub voice_backend: String, // "kokoro_sherpa" | "windows_native" | "off"
     pub voice_auto_mute_on_call: bool,
     pub voice_speed: f32,
+    pub stt_backend: String,      // "whisper_builtin" | "windows_native"
+    pub stt_whisper_model: String, // "small-q5_1" | "base-q5_1"
+    pub stt_language: String,     // "auto" | "en" | "translate"
+    pub stt_windows_locale: String, // "auto" | "en-US" | "en-GB" | "en-AU" | "en-IN" | "en-CA"
+    pub memory_enabled: bool,
+    pub memory_auto_learn: bool,
     pub user_style_samples: Vec<String>,
     pub known_clients: Vec<String>,
     pub rabbit_hole_minutes: u32,
@@ -91,6 +98,7 @@ impl Default for RomSettings {
             visibility_mode: "always".to_string(),
             stealth_on_screen_share: true,
             toggle_hotkey: "Ctrl+Shift+Space".to_string(),
+            ask_hotkey: "Ctrl+Shift+K".to_string(),
             snip_hotkey: "Ctrl+Alt+S".to_string(),
             brain_dump_hotkey: "Ctrl+Alt+V".to_string(),
             double_copy_enabled: true,
@@ -105,6 +113,12 @@ impl Default for RomSettings {
             voice_backend: "windows_native".to_string(),
             voice_auto_mute_on_call: true,
             voice_speed: 1.05,
+            stt_backend: "whisper_builtin".to_string(),
+            stt_whisper_model: "small-q5_1".to_string(),
+            stt_language: "auto".to_string(),
+            stt_windows_locale: "auto".to_string(),
+            memory_enabled: true,
+            memory_auto_learn: true,
             user_style_samples: Vec::new(),
             known_clients: Vec::new(),
             rabbit_hole_minutes: 25,

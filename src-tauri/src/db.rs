@@ -75,6 +75,32 @@ pub struct CallThreadRecord {
     pub halo_note: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEntry {
+    pub id: i64,
+    pub category: String, // "preference" | "client_env" | "workflow" | "fact" | "glossary"
+    pub title: String,
+    pub content: String,
+    pub client: Option<String>,
+    pub tags: String,
+    pub pinned: bool,
+    pub importance: i64, // 1..5
+    pub recall_count: i64,
+    pub last_recalled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStats {
+    pub total_memories: i64,
+    pub pinned_memories: i64,
+    pub total_recalls: i64,
+    pub glossary_terms: i64,
+}
+
 pub fn db_path() -> PathBuf {
     app_data_dir().join("rom.db")
 }
@@ -169,6 +195,44 @@ pub fn init_db() -> Result<(), String> {
             promises_json TEXT NOT NULL DEFAULT '[]',
             halo_note TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS rom_memory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL DEFAULT 'fact',
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            client TEXT,
+            tags TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            importance INTEGER NOT NULL DEFAULT 3,
+            recall_count INTEGER NOT NULL DEFAULT 0,
+            last_recalled_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS rom_memory_fts USING fts5(
+            category, title, content, client, tags,
+            content='rom_memory',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS rom_memory_ai AFTER INSERT ON rom_memory BEGIN
+            INSERT INTO rom_memory_fts(rowid, category, title, content, client, tags)
+            VALUES (new.id, new.category, new.title, new.content, COALESCE(new.client, ''), new.tags);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS rom_memory_ad AFTER DELETE ON rom_memory BEGIN
+            INSERT INTO rom_memory_fts(rom_memory_fts, rowid, category, title, content, client, tags)
+            VALUES ('delete', old.id, old.category, old.title, old.content, COALESCE(old.client, ''), old.tags);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS rom_memory_au AFTER UPDATE ON rom_memory BEGIN
+            INSERT INTO rom_memory_fts(rom_memory_fts, rowid, category, title, content, client, tags)
+            VALUES ('delete', old.id, old.category, old.title, old.content, COALESCE(old.client, ''), old.tags);
+            INSERT INTO rom_memory_fts(rowid, category, title, content, client, tags)
+            VALUES (new.id, new.category, new.title, new.content, COALESCE(new.client, ''), new.tags);
+        END;
         "#,
     )
     .map_err(|e| e.to_string())?;
@@ -709,4 +773,360 @@ pub fn update_call_thread_notes(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// =========================================================================
+// LONG-TERM SELF-LEARNING MEMORY (SQLITE FTS5 + CLIENT BOOST + REINFORCEMENT)
+// =========================================================================
+
+fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
+    Ok(MemoryEntry {
+        id: r.get(0)?,
+        category: r.get(1)?,
+        title: r.get(2)?,
+        content: r.get(3)?,
+        client: r.get(4)?,
+        tags: r.get(5)?,
+        pinned: r.get::<_, i64>(6)? != 0,
+        importance: r.get(7)?,
+        recall_count: r.get(8)?,
+        last_recalled_at: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+pub fn save_memory(
+    category: &str,
+    title: &str,
+    content: &str,
+    client: Option<&str>,
+    tags: &str,
+    pinned: bool,
+    importance: i64,
+) -> Result<MemoryEntry, String> {
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let clean_cat = match category.trim().to_lowercase().as_str() {
+        "preference" | "client_env" | "workflow" | "fact" | "glossary" => category.trim().to_lowercase(),
+        _ => "fact".to_string(),
+    };
+    let clean_title = title.trim();
+    let clean_content = content.trim();
+    if clean_content.is_empty() {
+        return Err("Memory content cannot be empty.".to_string());
+    }
+    let final_title = if clean_title.is_empty() {
+        clean_content.chars().take(60).collect::<String>()
+    } else {
+        clean_title.chars().take(120).collect::<String>()
+    };
+    let imp = importance.clamp(1, 5);
+    let clean_client = client.map(|c| c.trim()).filter(|c| !c.is_empty());
+
+    // Smart deduplication: if an exact content or same title+client exists, reinforce & update it!
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM rom_memory
+             WHERE lower(content) = lower(?1)
+                OR (lower(title) = lower(?2) AND COALESCE(lower(client), '') = COALESCE(lower(?3), ''))
+             LIMIT 1",
+            params![clean_content, final_title, clean_client],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let row_id = if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE rom_memory
+             SET category = ?1,
+                 title = ?2,
+                 content = ?3,
+                 client = COALESCE(?4, client),
+                 tags = CASE WHEN ?5 != '' THEN ?5 ELSE tags END,
+                 pinned = MAX(pinned, ?6),
+                 importance = MAX(importance, ?7),
+                 updated_at = ?8
+             WHERE id = ?9",
+            params![
+                clean_cat,
+                final_title,
+                clean_content,
+                clean_client,
+                tags.trim(),
+                if pinned { 1 } else { 0 },
+                imp,
+                now,
+                id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        id
+    } else {
+        conn.execute(
+            "INSERT INTO rom_memory (category, title, content, client, tags, pinned, importance, recall_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)",
+            params![
+                clean_cat,
+                final_title,
+                clean_content,
+                clean_client,
+                tags.trim(),
+                if pinned { 1 } else { 0 },
+                imp,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.last_insert_rowid()
+    };
+
+    conn.query_row(
+        "SELECT id, category, title, content, client, tags, pinned, importance, recall_count, last_recalled_at, created_at, updated_at
+         FROM rom_memory WHERE id = ?1",
+        params![row_id],
+        map_memory_row,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn list_memories(
+    query: &str,
+    category: Option<&str>,
+    limit: usize,
+) -> Result<Vec<MemoryEntry>, String> {
+    let conn = open_conn()?;
+    let trimmed = query.trim();
+    let lim = limit.clamp(1, 100) as i64;
+    let cat_filter = category
+        .map(|c| c.trim().to_lowercase())
+        .filter(|c| !c.is_empty() && c != "all");
+
+    if trimmed.is_empty() {
+        let mut out = Vec::new();
+        if let Some(cat) = cat_filter {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, category, title, content, client, tags, pinned, importance, recall_count, last_recalled_at, created_at, updated_at
+                     FROM rom_memory
+                     WHERE category = ?1
+                     ORDER BY pinned DESC, importance DESC, recall_count DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![cat, lim], map_memory_row).map_err(|e| e.to_string())?;
+            out.extend(rows.filter_map(Result::ok));
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, category, title, content, client, tags, pinned, importance, recall_count, last_recalled_at, created_at, updated_at
+                     FROM rom_memory
+                     ORDER BY pinned DESC, importance DESC, recall_count DESC, id DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![lim], map_memory_row).map_err(|e| e.to_string())?;
+            out.extend(rows.filter_map(Result::ok));
+        }
+        return Ok(out);
+    }
+
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() >= 2)
+        .take(12)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let fts_expr = tokens.join(" OR ");
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.category, m.title, m.content, m.client, m.tags, m.pinned, m.importance, m.recall_count, m.last_recalled_at, m.created_at, m.updated_at
+             FROM rom_memory_fts fts
+             JOIN rom_memory m ON m.id = fts.rowid
+             WHERE rom_memory_fts MATCH ?1
+             ORDER BY m.pinned DESC, bm25(rom_memory_fts, 1.0, 3.0, 2.0, 3.5, 2.0) ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![fts_expr, lim], map_memory_row)
+        .map_err(|e| e.to_string())?;
+    let mut res: Vec<MemoryEntry> = rows.filter_map(Result::ok).collect();
+    if let Some(cat) = cat_filter {
+        res.retain(|m| m.category == cat);
+    }
+    Ok(res)
+}
+
+/// Contextual Recall Engine: pulls Pinned core preferences + Active-Client facts + FTS5 BM25 matches,
+/// deduplicates cleanly, and reinforces `recall_count` so Rom continuously gets smarter!
+pub fn recall_memories(
+    query: &str,
+    active_client: Option<&str>,
+    limit: usize,
+) -> Result<Vec<MemoryEntry>, String> {
+    let conn = open_conn()?;
+    let max_items = limit.clamp(1, 12);
+    let mut selected: Vec<MemoryEntry> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    // 1. Always recall top Pinned preferences/facts (up to 3)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, category, title, content, client, tags, pinned, importance, recall_count, last_recalled_at, created_at, updated_at
+                 FROM rom_memory
+                 WHERE pinned = 1
+                 ORDER BY importance DESC, recall_count DESC, id DESC
+                 LIMIT 3",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(rows) = stmt.query_map([], map_memory_row) {
+            for m in rows.flatten() {
+                if selected.len() < max_items && seen_ids.insert(m.id) {
+                    selected.push(m);
+                }
+            }
+        };
+    }
+
+    // 2. Boost memories belonging to the currently active client window!
+    if let Some(client) = active_client.map(|c| c.trim()).filter(|c| c.len() >= 2) {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, category, title, content, client, tags, pinned, importance, recall_count, last_recalled_at, created_at, updated_at
+                 FROM rom_memory
+                 WHERE lower(COALESCE(client, '')) = lower(?1)
+                 ORDER BY importance DESC, recall_count DESC, id DESC
+                 LIMIT 3",
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(rows) = stmt.query_map(params![client], map_memory_row) {
+            for m in rows.flatten() {
+                if selected.len() < max_items && seen_ids.insert(m.id) {
+                    selected.push(m);
+                }
+            }
+        };
+    }
+
+    // 3. FTS5 BM25 contextual search on query words
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() >= 3)
+        .take(12)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    if !tokens.is_empty() && selected.len() < max_items {
+        let fts_expr = tokens.join(" OR ");
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT m.id, m.category, m.title, m.content, m.client, m.tags, m.pinned, m.importance, m.recall_count, m.last_recalled_at, m.created_at, m.updated_at
+             FROM rom_memory_fts fts
+             JOIN rom_memory m ON m.id = fts.rowid
+             WHERE rom_memory_fts MATCH ?1
+             ORDER BY bm25(rom_memory_fts, 1.0, 3.0, 2.0, 3.5, 2.0) ASC, m.importance DESC
+             LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![fts_expr, (max_items * 2) as i64], map_memory_row) {
+                for m in rows.flatten() {
+                    if selected.len() < max_items && seen_ids.insert(m.id) {
+                        selected.push(m);
+                    }
+                }
+            }
+        }
+    }
+
+    // Reinforce recalled memories
+    if !selected.is_empty() {
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        for m in &selected {
+            let _ = conn.execute(
+                "UPDATE rom_memory SET recall_count = recall_count + 1, last_recalled_at = ?1 WHERE id = ?2",
+                params![now, m.id],
+            );
+        }
+    }
+
+    Ok(selected)
+}
+
+/// Collects user glossary terms & client names from memory to feed into Whisper's accent/jargon prompt!
+pub fn get_speech_vocab_hints() -> Vec<String> {
+    let Ok(conn) = open_conn() else {
+        return vec![];
+    };
+    let mut terms = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT title, content, COALESCE(client, '') FROM rom_memory
+         WHERE category IN ('glossary', 'client_env')
+         ORDER BY pinned DESC, importance DESC, recall_count DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (title, content, client) in rows.flatten() {
+                if !client.trim().is_empty() {
+                    terms.push(client.trim().to_string());
+                }
+                if !title.trim().is_empty() {
+                    terms.push(title.trim().to_string());
+                }
+                if content.len() <= 48 && !content.trim().is_empty() {
+                    terms.push(content.trim().to_string());
+                }
+            }
+        }
+    }
+    terms
+}
+
+pub fn toggle_pin_memory(id: i64, pinned: bool) -> Result<(), String> {
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    conn.execute(
+        "UPDATE rom_memory SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+        params![if pinned { 1 } else { 0 }, now, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn delete_memory(id: i64) -> Result<(), String> {
+    let conn = open_conn()?;
+    conn.execute("DELETE FROM rom_memory WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get_memory_stats() -> Result<MemoryStats, String> {
+    let conn = open_conn()?;
+    let total_memories: i64 = conn
+        .query_row("SELECT COUNT(*) FROM rom_memory", [], |r| r.get(0))
+        .unwrap_or(0);
+    let pinned_memories: i64 = conn
+        .query_row("SELECT COUNT(*) FROM rom_memory WHERE pinned = 1", [], |r| r.get(0))
+        .unwrap_or(0);
+    let total_recalls: i64 = conn
+        .query_row("SELECT COALESCE(SUM(recall_count), 0) FROM rom_memory", [], |r| r.get(0))
+        .unwrap_or(0);
+    let glossary_terms: i64 = conn
+        .query_row("SELECT COUNT(*) FROM rom_memory WHERE category = 'glossary'", [], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(MemoryStats {
+        total_memories,
+        pinned_memories,
+        total_recalls,
+        glossary_terms,
+    })
 }

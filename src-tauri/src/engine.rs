@@ -871,17 +871,34 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
     let app_boot = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let (backend, model_id) = {
+        let (backend, model_id, stt_backend, stt_model) = {
             let st = app_boot.state::<AppState>();
             let res = st
                 .settings
                 .lock()
-                .map(|s| (s.ai_backend.clone(), s.ollama_model.clone()))
-                .unwrap_or_else(|_| ("builtin_llama".to_string(), "qwen3.5:4b".to_string()));
+                .map(|s| {
+                    (
+                        s.ai_backend.clone(),
+                        s.ollama_model.clone(),
+                        s.stt_backend.clone(),
+                        s.stt_whisper_model.clone(),
+                    )
+                })
+                .unwrap_or_else(|_| {
+                    (
+                        "builtin_llama".to_string(),
+                        "qwen3.5:4b".to_string(),
+                        "whisper_builtin".to_string(),
+                        "small-q5_1".to_string(),
+                    )
+                });
             res
         };
         if backend == "builtin_llama" {
             let _ = ensure_model_downloaded(&app_boot, &model_id).await;
+        }
+        if stt_backend == "whisper_builtin" {
+            let _ = crate::audio::ensure_whisper_installed(app_boot.clone(), &stt_model).await;
         }
     });
 

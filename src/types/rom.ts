@@ -34,6 +34,10 @@ export type AssistSubTab = "shrink" | "troubleshoot" | "error";
 
 export type VaultSubTab = "fixes" | "recap" | "calls";
 
+export type TodaySection = "radar" | "memory" | VaultSubTab;
+
+export type MemoryCategory = "preference" | "client_env" | "workflow" | "fact" | "glossary";
+
 export type ReplyTone = "quick_casual" | "calm_clear" | "internal_note";
 
 export type BlastRadius = "read_only" | "reversible" | "high_impact";
@@ -79,6 +83,7 @@ export interface RomSettings {
   visibilityMode: VisibilityMode;
   stealthOnScreenShare: boolean;
   toggleHotkey: string;
+  askHotkey: string;
   snipHotkey: string;
   brainDumpHotkey: string;
   doubleCopyEnabled: boolean;
@@ -93,6 +98,12 @@ export interface RomSettings {
   voiceBackend: "kokoro_sherpa" | "windows_native" | "off";
   voiceAutoMuteOnCall: boolean;
   voiceSpeed: number;
+  sttBackend: "whisper_builtin" | "windows_native";
+  sttWhisperModel: "small-q5_1" | "base-q5_1";
+  sttLanguage: "auto" | "en" | "translate";
+  sttWindowsLocale: string;
+  memoryEnabled: boolean;
+  memoryAutoLearn: boolean;
   userStyleSamples: string[];
   knownClients: string[];
   rabbitHoleMinutes: number;
@@ -289,4 +300,42 @@ export interface ActiveWindowCapture {
   blackFrameDetected: boolean;
   width: number;
   height: number;
+}
+
+export interface MemoryEntry {
+  id: number;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  client: string | null;
+  tags: string;
+  pinned: boolean;
+  importance: number;
+  recallCount: number;
+  lastRecalledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryStats {
+  totalMemories: number;
+  pinnedMemories: number;
+  totalRecalls: number;
+  glossaryTerms: number;
+}
+
+export interface SttStatus {
+  backend: string;
+  whisperBinaryInstalled: boolean;
+  whisperModelInstalled: boolean;
+  activeWhisperModel: string;
+  languageMode: string;
+  downloading: boolean;
+}
+
+export interface SttProgressEvent {
+  percent: number;
+  status: string;
+  done: boolean;
+  error: string | null;
 }

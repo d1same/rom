@@ -20,6 +20,7 @@ import type {
   OllamaStatus,
   RomSettings,
   TeamsLiveState,
+  TodaySection,
   UpdateInfo,
   VaultSubTab,
 } from "../types/rom";
@@ -57,7 +58,7 @@ export const HudApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<HudTab>("chat");
   const [hudPinned, setHudPinnedState] = useState(false);
   const [chatMode, setChatMode] = useState<ChatMode>("ask");
-  const [todaySection, setTodaySection] = useState<"radar" | VaultSubTab>("radar");
+  const [todaySection, setTodaySection] = useState<TodaySection>("radar");
 
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
@@ -158,6 +159,9 @@ export const HudApp: React.FC = () => {
       } else if (tab === "today" || tab === "radar") {
         setActiveTab("today");
         setTodaySection("radar");
+      } else if (tab === "memory") {
+        setActiveTab("today");
+        setTodaySection("memory");
       } else if (tab === "vault" || tab === "fixes" || tab === "recap" || tab === "calls") {
         setActiveTab("today");
         setTodaySection(tab === "vault" ? "fixes" : (tab as VaultSubTab));
@@ -503,12 +507,11 @@ export const HudApp: React.FC = () => {
           className="flex items-center justify-between px-3 py-1.5 border-t text-[10px]"
         >
           <span>
-            <kbd className="rom-kbd">Ctrl+Shift+K</kbd> Ask ·{" "}
-            <kbd className="rom-kbd">Ctrl+C×2</kbd> Explain ·{" "}
+            <kbd className="rom-kbd">{settings.askHotkey === "off" ? "Click Rom" : settings.askHotkey}</kbd> Ask ·{" "}
             <kbd className="rom-kbd">{settings.snipHotkey === "off" ? "Double-Click" : settings.snipHotkey}</kbd> Snip
           </span>
           <span>
-            <kbd className="rom-kbd">Ctrl+Shift+Space</kbd> Hide
+            <kbd className="rom-kbd">{settings.toggleHotkey === "off" ? "Tray" : settings.toggleHotkey}</kbd> Hide
           </span>
         </footer>
       </div>
