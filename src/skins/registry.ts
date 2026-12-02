@@ -7,7 +7,8 @@ export interface SkinMeta {
   vibe: string;
   accent: string;
   secondaryAccent: string;
-  packGroup: "core" | "pack4";
+  packGroup: "core" | "bonus";
+  packNumber?: number;
 }
 
 export const SKIN_REGISTRY: SkinMeta[] = [
@@ -19,6 +20,7 @@ export const SKIN_REGISTRY: SkinMeta[] = [
     accent: "#6bf5c5",
     secondaryAccent: "#8fa89b",
     packGroup: "core",
+    packNumber: 1,
   },
   {
     id: "cyber_wizard",
@@ -28,42 +30,45 @@ export const SKIN_REGISTRY: SkinMeta[] = [
     accent: "#6bf5c5",
     secondaryAccent: "#5ce1e6",
     packGroup: "core",
+    packNumber: 2,
   },
   {
     id: "neo_clip",
     name: "Neo-Clip",
     subtitle: "Glowing Cyber Paperclip",
-    vibe: "Sleek frosted chrome loop that flips upright on alerts",
+    vibe: "Sleek frosted chrome loop that springs upright on alerts",
     accent: "#5ce1e6",
     secondaryAccent: "#6bf5c5",
     packGroup: "core",
-  },
-  {
-    id: "stealth_orb",
-    name: "Stealth Orb",
-    subtitle: "Minimal Telemetry Ring",
-    vibe: "Zero-distraction frosted glass orb — boss-walks-by safe",
-    accent: "#5ce1e6",
-    secondaryAccent: "#6bf5c5",
-    packGroup: "pack4",
+    packNumber: 3,
   },
   {
     id: "cyber_rover",
     name: "Cyber Rover",
     subtitle: "Companion Bot Pup",
-    vibe: "Modern XP Search Pup homage with perked alert ears & visor cone",
+    vibe: "Matte-sage & cream puppy bot with wagging tail & perked alert ears",
     accent: "#6bf5c5",
     secondaryAccent: "#8fa89b",
-    packGroup: "pack4",
+    packGroup: "core",
+    packNumber: 4,
+  },
+  {
+    id: "stealth_orb",
+    name: "Stealth Orb",
+    subtitle: "Minimal Telemetry Ring",
+    vibe: "Bonus — zero-distraction frosted glass orb for boss-walks-by mode",
+    accent: "#5ce1e6",
+    secondaryAccent: "#6bf5c5",
+    packGroup: "bonus",
   },
   {
     id: "rack_mate",
     name: "RackMate",
     subtitle: "1U Mini-Server Blade",
-    vibe: "SysAdmin NOC buddy with rack ears, RJ45 tail & status LEDs",
+    vibe: "Bonus — SysAdmin NOC buddy with rack ears, RJ45 tail & status LEDs",
     accent: "#6bf5c5",
     secondaryAccent: "#5ce1e6",
-    packGroup: "pack4",
+    packGroup: "bonus",
   },
 ];
 

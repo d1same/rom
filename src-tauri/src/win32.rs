@@ -47,7 +47,7 @@ pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
         (
             "gemma4:26b-a4b".to_string(),
             format!(
-                "{:.0} GB RAM detected — Gemma 4 26B-A4B MoE (~4B active params) gives server-grade reasoning locally.",
+                "{:.0} GB RAM detected — Gemma 4 26B-A4B MoE (~4B active params) delivers server-grade reasoning locally.",
                 total_gb
             ),
         )
@@ -55,15 +55,15 @@ pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
         (
             "gemma4:e4b".to_string(),
             format!(
-                "{:.0} GB RAM detected — Gemma 4 E4B (~4.5 GB) is the sweet spot for speed & reasoning.",
+                "{:.0} GB RAM detected — Gemma 4 E4B (~8 GB) or Qwen 3.5 9B is the sweet spot for deep reasoning & vision.",
                 total_gb
             ),
         )
     } else {
         (
-            "gemma4:e2b".to_string(),
+            "qwen3.5:4b".to_string(),
             format!(
-                "{:.0} GB RAM workstation — Gemma 4 E2B (~2.5 GB Q4) keeps Cordon, Teams & Outlook butter-smooth.",
+                "{:.0} GB RAM workstation — Qwen 3.5 4B (~2.7 GB Q4, native vision & top OCR) leaves ~2 GB more RAM free than Gemma 4 E2B (~4.6 GB) alongside Cordon & Teams.",
                 total_gb
             ),
         )

@@ -199,7 +199,16 @@ async fn ask_ollama_stream(
         }
     }
 
-    let _ = set_mascot_state(app.clone(), state.clone(), "scanning".to_string(), None);
+    let active_anim = if images_base64
+        .as_ref()
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        "scanning"
+    } else {
+        "thinking"
+    };
+    let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
 
     let result = ollama::stream_chat(
         &app,

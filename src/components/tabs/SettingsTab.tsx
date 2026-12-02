@@ -1,10 +1,12 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Cpu,
   EyeOff,
   HardDrive,
+  Play,
   Plus,
   RefreshCw,
+  Square,
   Trash2,
   Volume2,
 } from "lucide-react";
@@ -28,13 +30,26 @@ interface Props {
   onRefreshDiagnostics: () => Promise<void>;
 }
 
-const PREVIEW_STATES: MascotState[] = [
-  "idle",
-  "scanning",
-  "alert",
-  "on_call",
-  "on_hold",
-  "focus_sprint",
+const PREVIEW_STATES: { id: MascotState; label: string }[] = [
+  { id: "idle", label: "Idle" },
+  { id: "thinking", label: "Thinking" },
+  { id: "scanning", label: "Scanning" },
+  { id: "alert", label: "Alert" },
+  { id: "on_call", label: "On Call" },
+  { id: "on_hold", label: "On Hold" },
+  { id: "speaking", label: "Speaking" },
+  { id: "focus_sprint", label: "Focus" },
+  { id: "celebrate", label: "Celebrate" },
+  { id: "sleeping", label: "Snooze" },
+];
+
+const BUILTIN_MODELS = [
+  { id: "qwen3.5:4b", label: "qwen3.5:4b (Best 16GB CPU + Vision, ~2.7 GB)" },
+  { id: "gemma4:e2b", label: "gemma4:e2b (Warm Human Tone + Vision, ~4.6 GB)" },
+  { id: "phi4-mini", label: "phi4-mini (Ultra-Fast Text-Only, ~2.5 GB)" },
+  { id: "qwen3-vl:8b", label: "qwen3-vl:8b (Top Screenshot OCR, ~6 GB)" },
+  { id: "gemma4:e4b", label: "gemma4:e4b (24–32GB Sweet Spot, ~8 GB)" },
+  { id: "gemma4:26b-a4b", label: "gemma4:26b-a4b (32GB+ MoE Powerhouse)" },
 ];
 
 export const SettingsTab: React.FC<Props> = ({
@@ -46,10 +61,32 @@ export const SettingsTab: React.FC<Props> = ({
 }) => {
   const [newSample, setNewSample] = useState("");
   const [previewState, setPreviewState] = useState<MascotState>("idle");
+  const [demoCycling, setDemoCycling] = useState(false);
   const [unloading, setUnloading] = useState(false);
+
+  const coreSkins = SKIN_REGISTRY.filter((s) => s.packGroup === "core");
+  const bonusSkins = SKIN_REGISTRY.filter((s) => s.packGroup === "bonus");
+
+  useEffect(() => {
+    if (!demoCycling) return;
+    let idx = PREVIEW_STATES.findIndex((s) => s.id === previewState);
+    const timer = setInterval(() => {
+      idx = (idx + 1) % PREVIEW_STATES.length;
+      const next = PREVIEW_STATES[idx].id;
+      setPreviewState(next);
+      void setMascotState(next, next === "alert" ? 3 : 0);
+    }, 2200);
+    return () => clearInterval(timer);
+  }, [demoCycling, previewState]);
 
   const patch = (partial: Partial<RomSettings>) => {
     void onUpdateSettings({ ...settings, ...partial });
+  };
+
+  const selectPreviewState = (st: MascotState) => {
+    setDemoCycling(false);
+    setPreviewState(st);
+    void setMascotState(st, st === "alert" ? 3 : 0);
   };
 
   const addStyleSample = () => {
@@ -63,40 +100,51 @@ export const SettingsTab: React.FC<Props> = ({
 
   return (
     <div className="space-y-4 text-xs">
-      {/* === MASCOT SKIN PACK SWITCHER === */}
-      <section className="space-y-2">
-        <div className="flex items-center justify-between">
+      {/* === 4 CORE MASCOT PACKS + LIVE 10-STATE ANIMATION PLAYGROUND === */}
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
-            Mascot & Icon Packs (6 Included)
+            4 Core Mascot Packs (Live Interactive)
           </h3>
-          <div className="flex items-center gap-1">
-            {PREVIEW_STATES.map((st) => (
-              <button
-                key={st}
-                onClick={() => {
-                  setPreviewState(st);
-                  void setMascotState(st, st === "alert" ? 3 : 0);
-                }}
-                className={`px-1.5 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
-                  previewState === st
-                    ? "bg-emerald-400/20 text-emerald-200 border border-emerald-400/40"
-                    : "bg-slate-800/70 text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {st.replace("_", " ")}
-              </button>
-            ))}
-          </div>
+          <button
+            onClick={() => setDemoCycling((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold border cursor-pointer ${
+              demoCycling
+                ? "bg-amber-400/20 border-amber-400/45 text-amber-200"
+                : "bg-emerald-400/15 border-emerald-400/35 text-emerald-200"
+            }`}
+          >
+            {demoCycling ? <Square className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+            {demoCycling ? "Stop Demo" : "Cycle All 10"}
+          </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-2">
-          {SKIN_REGISTRY.map((skin) => {
+        {/* 10 Animated States Bar */}
+        <div className="flex flex-wrap gap-1">
+          {PREVIEW_STATES.map((st) => (
+            <button
+              key={st.id}
+              onClick={() => selectPreviewState(st.id)}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition cursor-pointer ${
+                previewState === st.id
+                  ? "bg-emerald-400/20 text-emerald-200 border border-emerald-400/45"
+                  : "bg-slate-800/70 text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              {st.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Core 4 Grid */}
+        <div className="grid grid-cols-2 gap-2">
+          {coreSkins.map((skin) => {
             const active = settings.skin === skin.id;
             return (
               <button
                 key={skin.id}
                 onClick={() => patch({ skin: skin.id as SkinId })}
-                className={`rounded-xl p-2 border text-left transition flex flex-col items-center gap-1 cursor-pointer ${
+                className={`rounded-xl p-2.5 border text-left transition flex items-center gap-2.5 cursor-pointer ${
                   active
                     ? "bg-emerald-400/12 border-emerald-400/60 shadow-[0_0_16px_rgba(107,245,197,0.14)]"
                     : "bg-[#13191f] border-slate-800 hover:border-slate-600"
@@ -107,16 +155,61 @@ export const SettingsTab: React.FC<Props> = ({
                   state={previewState}
                   alertCount={3}
                   size={56}
+                  interactive
                 />
-                <span className="font-semibold text-slate-100 text-[11px] truncate max-w-full">
-                  {skin.name}
-                </span>
-                <span className="text-[10px] text-slate-400 truncate max-w-full">
-                  {skin.subtitle}
-                </span>
+                <div className="min-w-0">
+                  <div className="text-[9px] font-bold uppercase tracking-wider text-emerald-300/80">
+                    Pack #{skin.packNumber}
+                  </div>
+                  <div className="font-semibold text-slate-100 text-xs truncate">
+                    {skin.name}
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    {skin.subtitle}
+                  </div>
+                </div>
               </button>
             );
           })}
+        </div>
+
+        {/* Bonus 2 Skins */}
+        <div className="space-y-1.5 pt-1">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            Bonus Packs
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {bonusSkins.map((skin) => {
+              const active = settings.skin === skin.id;
+              return (
+                <button
+                  key={skin.id}
+                  onClick={() => patch({ skin: skin.id as SkinId })}
+                  className={`rounded-xl p-2 border text-left transition flex items-center gap-2 cursor-pointer ${
+                    active
+                      ? "bg-cyan-400/12 border-cyan-400/60"
+                      : "bg-[#13191f] border-slate-800 hover:border-slate-600"
+                  }`}
+                >
+                  <MascotRenderer
+                    skin={skin.id}
+                    state={previewState}
+                    alertCount={3}
+                    size={44}
+                    interactive
+                  />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-100 text-[11px] truncate">
+                      {skin.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {skin.subtitle}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </section>
 
@@ -167,12 +260,12 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* === LOCAL GEMMA 4 & 16GB RAM GUARDRAIL === */}
+      {/* === 100% LOCAL AI (QWEN 3.5 / GEMMA 4 / PHI-4) & RAM GUARDRAIL === */}
       <section className="rounded-xl border border-slate-800 bg-[#13191f] p-3 space-y-2.5">
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
             <Cpu className="w-4 h-4 text-cyan-300" />
-            100% Local AI (Ollama / Gemma 4)
+            100% Local AI (Ollama)
           </span>
           <button
             onClick={() => void onRefreshDiagnostics()}
@@ -197,21 +290,19 @@ export const SettingsTab: React.FC<Props> = ({
 
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-[10px] text-slate-400">Active Gemma 4 Model</span>
+            <span className="text-[10px] text-slate-400">Active Local Model</span>
             <select
               value={settings.ollamaModel}
               onChange={(e) => patch({ ollamaModel: e.target.value })}
               className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-slate-100"
             >
-              <option value="gemma4:e2b">gemma4:e2b (16GB RAM default)</option>
-              <option value="gemma4:e4b">gemma4:e4b (24-32GB RAM)</option>
-              <option value="gemma4:12b">gemma4:12b (12GB+ VRAM)</option>
-              <option value="gemma4:26b-a4b">gemma4:26b-a4b (32GB+ MoE)</option>
+              {BUILTIN_MODELS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
               {ollama?.installedModels
-                .filter(
-                  (m) =>
-                    !["gemma4:e2b", "gemma4:e4b", "gemma4:12b", "gemma4:26b-a4b"].includes(m)
-                )
+                .filter((m) => !BUILTIN_MODELS.some((b) => b.id === m))
                 .map((m) => (
                   <option key={m} value={m}>
                     {m}

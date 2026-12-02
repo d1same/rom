@@ -18,7 +18,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   doubleCopyEnabled: true,
   clipboardSecretAutoClearSec: 30,
   ollamaUrl: "http://127.0.0.1:11434",
-  ollamaModel: "gemma4:e2b",
+  ollamaModel: "qwen3.5:4b",
   ollamaKeepAlive: "3m",
   ollamaNumCtx: 4096,
   ramGuardrailMinFreeGb: 3.5,

@@ -150,18 +150,18 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Shift+X)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
 
-    let skin_rom = MenuItem::with_id(app, "skin:rom_classic", "Rom Classic (Pocket-CRT)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let skin_wiz = MenuItem::with_id(app, "skin:cyber_wizard", "SysWizard (Cyber Merlin)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let skin_clip = MenuItem::with_id(app, "skin:neo_clip", "Neo-Clip (Cyber Paperclip)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let skin_orb = MenuItem::with_id(app, "skin:stealth_orb", "Stealth Orb (Minimal Ring)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let skin_rov = MenuItem::with_id(app, "skin:cyber_rover", "Cyber Rover (Bot Pup)", true, None::<&str>).map_err(|e| e.to_string())?;
-    let skin_rack = MenuItem::with_id(app, "skin:rack_mate", "RackMate (1U Server)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skin_rom = MenuItem::with_id(app, "skin:rom_classic", "1. Rom Classic (Pocket-CRT)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skin_wiz = MenuItem::with_id(app, "skin:cyber_wizard", "2. SysWizard (Cyber Merlin)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skin_clip = MenuItem::with_id(app, "skin:neo_clip", "3. Neo-Clip (Cyber Paperclip)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skin_rov = MenuItem::with_id(app, "skin:cyber_rover", "4. Cyber Rover (Bot Pup)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skin_orb = MenuItem::with_id(app, "skin:stealth_orb", "Bonus: Stealth Orb (Minimal)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skin_rack = MenuItem::with_id(app, "skin:rack_mate", "Bonus: RackMate (1U Server)", true, None::<&str>).map_err(|e| e.to_string())?;
 
     let skins_menu = Submenu::with_items(
         app,
         "Mascot Skin Pack",
         true,
-        &[&skin_rom, &skin_wiz, &skin_clip, &skin_orb, &skin_rov, &skin_rack],
+        &[&skin_rom, &skin_wiz, &skin_clip, &skin_rov, &skin_orb, &skin_rack],
     )
     .map_err(|e| e.to_string())?;
 

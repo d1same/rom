@@ -49,7 +49,7 @@ impl Default for RomSettings {
             double_copy_enabled: true,
             clipboard_secret_auto_clear_sec: 30,
             ollama_url: "http://127.0.0.1:11434".to_string(),
-            ollama_model: "gemma4:e2b".to_string(),
+            ollama_model: "qwen3.5:4b".to_string(),
             ollama_keep_alive: "3m".to_string(),
             ollama_num_ctx: 4096,
             ram_guardrail_min_free_gb: 3.5,

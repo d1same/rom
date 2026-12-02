@@ -1,12 +1,20 @@
 import React from "react";
 import type { MascotState } from "../types/rom";
+import { StateFxOverlay } from "./StateFxOverlay";
 
 interface Props {
   state: MascotState;
   alertCount: number;
+  lookX?: number;
+  lookY?: number;
 }
 
-export const RackMateSvg: React.FC<Props> = ({ state, alertCount }) => {
+export const RackMateSvg: React.FC<Props> = ({
+  state,
+  alertCount,
+  lookX = 0,
+  lookY = 0,
+}) => {
   const isHold = state === "on_hold";
   const isCall = state === "on_call" || isHold;
   const isAlert = state === "alert";
@@ -14,9 +22,13 @@ export const RackMateSvg: React.FC<Props> = ({ state, alertCount }) => {
   const isSpeak = state === "speaking";
   const isFocus = state === "focus_sprint";
   const isCelebrate = state === "celebrate";
+  const isThink = state === "thinking";
+  const isSleep = state === "sleeping";
 
   const glowColor = isHold ? "#ffb347" : "#6bf5c5";
   const badgeText = alertCount > 9 ? "9+" : String(Math.max(1, alertCount));
+  const ex = (lookX * 4).toFixed(1);
+  const ey = (lookY * 2.5).toFixed(1);
 
   return (
     <svg viewBox="0 0 220 210" className="w-full h-full overflow-visible">
@@ -104,12 +116,32 @@ export const RackMateSvg: React.FC<Props> = ({ state, alertCount }) => {
       </g>
 
       {/* OLED Pixel Expressions */}
-      <g filter="url(#rack-glow)">
+      <g
+        filter="url(#rack-glow)"
+        style={{
+          transform: `translate(${ex}px, ${ey}px)`,
+          transition: "transform 160ms ease-out",
+        }}
+      >
         {(state === "idle" || state === "on_call" || isCelebrate) && (
           <g className="anim-blink" stroke={glowColor} strokeWidth="3.2" fill="none" strokeLinecap="round">
             <path d="M 84 115 L 90 108 L 96 115" />
             <path d="M 124 115 L 130 108 L 136 115" />
             <path d="M 103 119 Q 110 125 117 119" />
+          </g>
+        )}
+
+        {isThink && (
+          <g fill="#5ce1e6">
+            <rect x="87" y="106" width="10" height="10" rx="2.5" />
+            <rect x="123" y="106" width="10" height="10" rx="2.5" />
+          </g>
+        )}
+
+        {isSleep && (
+          <g stroke="#5ce1e6" strokeWidth="3" fill="none" strokeLinecap="round" opacity="0.7">
+            <path d="M 84 114 Q 90 118 96 114" />
+            <path d="M 124 114 Q 130 118 136 114" />
           </g>
         )}
 
@@ -198,7 +230,7 @@ export const RackMateSvg: React.FC<Props> = ({ state, alertCount }) => {
 
       {/* Alert Badge */}
       {isAlert && (
-        <g filter="url(#rack-glow)" transform="translate(154, 52)">
+        <g filter="url(#rack-glow)" transform="translate(154, 52)" className="anim-pop-in">
           <rect x="0" y="0" width="40" height="32" rx="9" fill="#ffb347" stroke="#ffd28a" strokeWidth="1.5" />
           <polygon points="8,30 14,30 5,38" fill="#ffb347" />
           <text
@@ -214,6 +246,8 @@ export const RackMateSvg: React.FC<Props> = ({ state, alertCount }) => {
           </text>
         </g>
       )}
+
+      <StateFxOverlay state={state} />
     </svg>
   );
 };

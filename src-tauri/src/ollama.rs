@@ -41,6 +41,8 @@ struct ChatRequest {
     messages: Vec<ChatMessage>,
     stream: bool,
     keep_alive: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     options: ChatOptions,
 }
 
@@ -127,6 +129,13 @@ pub async fn stream_chat(
         .build()
         .map_err(|e| e.to_string())?;
 
+    // Disable verbose chain-of-thought stalls on Qwen3 / Qwen3.5 so CPU replies stay instant & ADHD-snappy
+    let disable_think = if model.to_lowercase().starts_with("qwen3") {
+        Some(false)
+    } else {
+        None
+    };
+
     let req_body = ChatRequest {
         model: model.to_string(),
         messages: vec![
@@ -143,6 +152,7 @@ pub async fn stream_chat(
         ],
         stream: true,
         keep_alive: keep_alive.to_string(),
+        think: disable_think,
         options: ChatOptions {
             num_ctx: num_ctx.clamp(2048, 8192),
             temperature: 0.35,

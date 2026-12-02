@@ -87,6 +87,7 @@ export const MascotApp: React.FC = () => {
           state={mascotState}
           alertCount={alertCount}
           size={settings.mascotSize}
+          interactive
         />
       </div>
     </div>

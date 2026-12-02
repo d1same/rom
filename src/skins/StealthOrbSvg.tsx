@@ -1,22 +1,34 @@
 import React from "react";
 import type { MascotState } from "../types/rom";
+import { StateFxOverlay } from "./StateFxOverlay";
 
 interface Props {
   state: MascotState;
   alertCount: number;
+  lookX?: number;
+  lookY?: number;
 }
 
-export const StealthOrbSvg: React.FC<Props> = ({ state, alertCount }) => {
+export const StealthOrbSvg: React.FC<Props> = ({
+  state,
+  alertCount,
+  lookX = 0,
+  lookY = 0,
+}) => {
   const isHold = state === "on_hold";
   const isCall = state === "on_call" || isHold;
   const isAlert = state === "alert";
   const isScan = state === "scanning";
   const isSpeak = state === "speaking";
   const isFocus = state === "focus_sprint";
+  const isThink = state === "thinking";
+  const isSleep = state === "sleeping";
 
-  const coreColor = isAlert || isHold ? "#ffb347" : "#6bf5c5";
+  const coreColor = isAlert || isHold ? "#ffb347" : isThink ? "#5ce1e6" : "#6bf5c5";
   const ringColor = isAlert || isHold ? "#ffb347" : "#5ce1e6";
   const badgeText = alertCount > 9 ? "9+" : String(Math.max(1, alertCount));
+  const ex = (lookX * 5).toFixed(1);
+  const ey = (lookY * 5).toFixed(1);
 
   return (
     <svg viewBox="0 0 220 210" className="w-full h-full overflow-visible">
@@ -97,11 +109,17 @@ export const StealthOrbSvg: React.FC<Props> = ({ state, alertCount }) => {
           <rect x="123" y="103" width="5" height="14" rx="2.5" className="anim-speak-1" />
         </g>
       ) : (
-        <g filter="url(#orb-glow)">
+        <g
+          filter="url(#orb-glow)"
+          style={{
+            transform: `translate(${ex}px, ${ey}px)`,
+            transition: "transform 160ms ease-out",
+          }}
+        >
           {/* Glowing pulse ring + core */}
-          <circle cx="110" cy="110" r="31" fill="none" stroke={coreColor} strokeWidth={isAlert ? "3.2" : "1.8"} opacity={isAlert ? 0.95 : 0.45} />
-          <circle cx="110" cy="110" r="26" fill="url(#orb-core)" />
-          <circle cx="110" cy="110" r="13" fill={coreColor} />
+          <circle cx="110" cy="110" r="31" fill="none" stroke={coreColor} strokeWidth={isAlert ? "3.2" : "1.8"} opacity={isSleep ? 0.25 : isAlert ? 0.95 : 0.45} />
+          <circle cx="110" cy="110" r={isSleep ? 18 : 26} fill="url(#orb-core)" className={isSleep ? "" : "anim-wave"} />
+          <circle cx="110" cy="110" r={isSleep ? 8 : 13} fill={coreColor} opacity={isSleep ? 0.55 : 1} />
         </g>
       )}
 
@@ -134,7 +152,7 @@ export const StealthOrbSvg: React.FC<Props> = ({ state, alertCount }) => {
 
       {/* Alert Speech Bubble + Bell */}
       {isAlert && (
-        <g filter="url(#orb-glow)" transform="translate(144, 46)">
+        <g filter="url(#orb-glow)" transform="translate(144, 46)" className="anim-pop-in">
           <rect x="0" y="8" width="36" height="32" rx="9" fill="#ffb347" stroke="#ffd28a" strokeWidth="1.5" />
           <polygon points="8,38 14,38 5,46" fill="#ffb347" />
           <text
@@ -149,11 +167,15 @@ export const StealthOrbSvg: React.FC<Props> = ({ state, alertCount }) => {
             {badgeText}
           </text>
           <g transform="translate(24, -4)">
-            <path d="M 8 2 C 4 2 2.5 5.5 2.5 9.5 L 1 12 L 15 12 L 13.5 9.5 C 13.5 5.5 12 2 8 2 Z" fill="#ffb347" />
-            <circle cx="8" cy="13.8" r="1.8" fill="#ffb347" />
+            <g className="anim-bell">
+              <path d="M 8 2 C 4 2 2.5 5.5 2.5 9.5 L 1 12 L 15 12 L 13.5 9.5 C 13.5 5.5 12 2 8 2 Z" fill="#ffb347" />
+              <circle cx="8" cy="13.8" r="1.8" fill="#ffb347" />
+            </g>
           </g>
         </g>
       )}
+
+      <StateFxOverlay state={state} />
     </svg>
   );
 };

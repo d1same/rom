@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { MascotState, SkinId } from "../types/rom";
 import { RomClassicSvg } from "./RomClassicSvg";
 import { CyberWizardSvg } from "./CyberWizardSvg";
@@ -12,6 +12,7 @@ interface MascotRendererProps {
   state: MascotState;
   alertCount?: number;
   size?: number;
+  interactive?: boolean;
   className?: string;
 }
 
@@ -20,35 +21,133 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
   state,
   alertCount = 0,
   size,
+  interactive = false,
   className = "",
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [look, setLook] = useState({ x: 0, y: 0 });
+  const [squishKey, setSquishKey] = useState(0);
+  const [hovering, setHovering] = useState(false);
+
+  // Subtle ambient curious glances when idle & cursor isn't over Rom
+  useEffect(() => {
+    if (!interactive || hovering || state !== "idle") {
+      if (state === "thinking") setLook({ x: 0.75, y: -0.65 });
+      else if (state === "scanning") setLook({ x: 0.65, y: 0 });
+      else if (!hovering) setLook({ x: 0, y: 0 });
+      return;
+    }
+
+    const glancePoints = [
+      { x: 0, y: 0 },
+      { x: 0.6, y: -0.2 },
+      { x: 0, y: 0 },
+      { x: -0.55, y: 0.15 },
+      { x: 0.25, y: -0.35 },
+      { x: 0, y: 0 },
+    ];
+    let idx = 0;
+    const timer = setInterval(() => {
+      idx = (idx + 1) % glancePoints.length;
+      setLook(glancePoints[idx]);
+    }, 2900);
+
+    return () => clearInterval(timer);
+  }, [interactive, hovering, state]);
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!interactive || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+    const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+    setLook({
+      x: Math.max(-1, Math.min(1, nx)),
+      y: Math.max(-1, Math.min(1, ny)),
+    });
+  };
+
+  const handleClickFeedback = () => {
+    if (!interactive) return;
+    setSquishKey((k) => k + 1);
+  };
+
   const motionClass =
-    state === "alert" ? "anim-alert" : "anim-float";
+    state === "alert"
+      ? "anim-alert"
+      : state === "celebrate"
+        ? "anim-celebrate"
+        : state === "thinking"
+          ? "anim-thinking"
+          : state === "on_call"
+            ? "anim-call"
+            : state === "on_hold"
+              ? "anim-hold"
+              : state === "sleeping"
+                ? "anim-sleep"
+                : "anim-float";
+
+  const sharedProps = {
+    state,
+    alertCount,
+    lookX: look.x,
+    lookY: look.y,
+  };
 
   const renderSkin = () => {
     switch (skin) {
       case "cyber_wizard":
-        return <CyberWizardSvg state={state} alertCount={alertCount} />;
+        return <CyberWizardSvg {...sharedProps} />;
       case "neo_clip":
-        return <NeoClipSvg state={state} alertCount={alertCount} />;
+        return <NeoClipSvg {...sharedProps} />;
       case "stealth_orb":
-        return <StealthOrbSvg state={state} alertCount={alertCount} />;
+        return <StealthOrbSvg {...sharedProps} />;
       case "cyber_rover":
-        return <CyberRoverSvg state={state} alertCount={alertCount} />;
+        return <CyberRoverSvg {...sharedProps} />;
       case "rack_mate":
-        return <RackMateSvg state={state} alertCount={alertCount} />;
+        return <RackMateSvg {...sharedProps} />;
       case "rom_classic":
       default:
-        return <RomClassicSvg state={state} alertCount={alertCount} />;
+        return <RomClassicSvg {...sharedProps} />;
     }
   };
 
+  // Subtle 3D parallax lean toward cursor when hovering
+  const tiltStyle: React.CSSProperties = interactive
+    ? {
+        transform: `rotate(${(look.x * 4.5).toFixed(2)}deg) translate(${(look.x * 2.5).toFixed(1)}px, ${(look.y * 2).toFixed(1)}px)`,
+        transition: "transform 180ms ease-out",
+      }
+    : {};
+
   return (
     <div
+      ref={containerRef}
       style={size ? { width: size, height: size } : undefined}
-      className={`relative flex items-center justify-center ${motionClass} ${className}`}
+      onMouseEnter={() => setHovering(true)}
+      onMouseLeave={() => {
+        setHovering(false);
+        setLook({ x: 0, y: 0 });
+      }}
+      onMouseMove={handleMouseMove}
+      onMouseDown={handleClickFeedback}
+      className={`relative flex items-center justify-center ${className}`}
     >
-      {renderSkin()}
+      {/* Tactile sparkle ring burst on click/pat */}
+      {squishKey > 0 && interactive && (
+        <div
+          key={`spark-${squishKey}`}
+          className="pointer-events-none absolute inset-4 rounded-full border-2 border-emerald-300/75 anim-spark-burst"
+        />
+      )}
+
+      <div
+        key={`squish-${squishKey}`}
+        className={`w-full h-full flex items-center justify-center ${squishKey > 0 ? "anim-squish" : ""}`}
+      >
+        <div style={tiltStyle} className={`w-full h-full flex items-center justify-center ${motionClass}`}>
+          {renderSkin()}
+        </div>
+      </div>
     </div>
   );
 };

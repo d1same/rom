@@ -1,12 +1,14 @@
 export type MascotState =
   | "idle"
+  | "thinking"
   | "scanning"
   | "alert"
   | "on_call"
   | "on_hold"
   | "speaking"
   | "focus_sprint"
-  | "celebrate";
+  | "celebrate"
+  | "sleeping";
 
 export type SkinId =
   | "rom_classic"
