@@ -1,7 +1,7 @@
 {
   "name": "rom",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Local-first, ADHD-friendly MSP AI Desktop Companion for Windows 11",
   "type": "module",
   "scripts": {

@@ -1,4 +1,4 @@
-import type { BlastRadius, HudTab, ReplyTone, TroubleshootStep } from "../types/rom";
+import type { AssistSubTab, BlastRadius, ReplyTone, TroubleshootStep } from "../types/rom";
 
 export const BANNED_AI_CLICHES = [
   "i hope this email finds you well",
@@ -16,9 +16,9 @@ export const BANNED_AI_CLICHES = [
 ];
 
 /**
- * Classifies double-copied text to open the most useful Rom tab automatically.
+ * Classifies double-copied text to open the exact right Assist tool automatically.
  */
-export function detectSuggestedTab(text: string): HudTab {
+export function detectSuggestedAssistSubTab(text: string): AssistSubTab {
   const sample = text.trim();
   const isErrorLike =
     /\b0x[0-9a-fA-F]{6,8}\b/.test(sample) ||
@@ -30,6 +30,32 @@ export function detectSuggestedTab(text: string): HudTab {
 
   if (isErrorLike) return "error";
   return "shrink";
+}
+
+/**
+ * Wrong-Client / Wrong-Tenant Guardrail:
+ * Checks if draft or clipboard text mentions a DIFFERENT known client than the active window's tenant!
+ */
+export function detectWrongClientMismatch(
+  text: string,
+  activeClient: string | null,
+  knownClients: string[]
+): { mismatchedClient: string; activeClient: string } | null {
+  if (!activeClient || knownClients.length < 2 || !text.trim()) return null;
+  const activeLow = activeClient.trim().toLowerCase();
+  const textLow = text.toLowerCase();
+
+  for (const client of knownClients) {
+    const cTrim = client.trim();
+    const cLow = cTrim.toLowerCase();
+    if (cLow.length < 2 || cLow === activeLow) continue;
+    const escaped = cLow.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wordRe = new RegExp(`\\b${escaped}\\b`, "i");
+    if (wordRe.test(textLow)) {
+      return { mismatchedClient: cTrim, activeClient };
+    }
+  }
+  return null;
 }
 
 export function buildShrinkItPrompt(calmFilter: boolean, hasImage: boolean): string {
@@ -195,9 +221,52 @@ RULES:
 - Keep it concise and genuinely human.${samplesBlock}`;
 }
 
-/**
- * Strips any sneaky AI clichés that might slip through local quantization.
- */
+export function buildCallPromiseSystemPrompt(): string {
+  return `You are Rom, summarizing a client phone call / Teams call for an MSP SysAdmin with ADHD.
+Return STRICT valid JSON only (no markdown fences):
+{
+  "summary": "2-3 crisp plain-English sentences summarizing the call.",
+  "promises": ["Every verbal follow-up promise made by the tech, e.g. 'Check Contoso VPN after lunch'"],
+  "haloNote": "Concise bulleted HaloPSA time-entry note (Call With, Issue Discussed, Action Taken / Next Step)."
+}`;
+}
+
+export function parseCallSummaryJson(raw: string): {
+  summary: string;
+  promises: string[];
+  haloNote: string;
+} {
+  const cleaned = raw
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  const s = cleaned.indexOf("{");
+  const e = cleaned.lastIndexOf("}");
+  const slice = s >= 0 && e > s ? cleaned.slice(s, e + 1) : cleaned;
+  try {
+    const parsed = JSON.parse(slice) as {
+      summary?: string;
+      promises?: string[];
+      haloNote?: string;
+    };
+    return {
+      summary: parsed.summary?.trim() || cleaned,
+      promises: Array.isArray(parsed.promises)
+        ? parsed.promises.map((p) => String(p).trim()).filter(Boolean)
+        : [],
+      haloNote: parsed.haloNote?.trim() || parsed.summary?.trim() || cleaned,
+    };
+  } catch {
+    return {
+      summary: cleaned,
+      promises: [],
+      haloNote: cleaned,
+    };
+  }
+}
+
 export function sanitizeCliches(text: string): string {
   let out = text.trim();
   for (const phrase of BANNED_AI_CLICHES) {

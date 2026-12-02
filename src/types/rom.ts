@@ -14,18 +14,24 @@ export type SkinId =
   | "rom_classic"
   | "cyber_wizard"
   | "neo_clip"
-  | "stealth_orb"
   | "cyber_rover"
+  | "stealth_orb"
   | "rack_mate";
+
+export type ThemeId =
+  | "mint_phosphor"
+  | "cyber_amber"
+  | "cobalt_noc"
+  | "synth_violet"
+  | "stealth_slate";
 
 export type VisibilityMode = "always" | "auto_peek" | "hidden";
 
-export type HudTab =
-  | "shrink"
-  | "troubleshoot"
-  | "error"
-  | "reply"
-  | "settings";
+export type HudTab = "radar" | "assist" | "reply" | "vault" | "settings";
+
+export type AssistSubTab = "shrink" | "troubleshoot" | "error";
+
+export type VaultSubTab = "fixes" | "recap" | "calls";
 
 export type ReplyTone = "quick_casual" | "calm_clear" | "internal_note";
 
@@ -33,30 +39,68 @@ export type BlastRadius = "read_only" | "reversible" | "high_impact";
 
 export interface MonitorAnchor {
   monitorName: string;
-  xRatio: number; // 0.0 - 1.0 within monitor work area
-  yRatio: number; // 0.0 - 1.0 within monitor work area
+  xRatio: number;
+  yRatio: number;
+}
+
+export interface PinnedOcrZone {
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  enabled: boolean;
+  pollIntervalSec: number;
+}
+
+export interface ActiveWindowContext {
+  appName: string;
+  windowTitle: string;
+  detectedClient: string | null;
+  detectedTicket: string | null;
+  dwellSeconds: number;
+  isTeams: boolean;
+  isReadingPage: boolean;
+}
+
+export interface ContextAnchor {
+  appName: string;
+  windowTitle: string;
+  client: string | null;
+  ticketId: string | null;
+  savedAt: string;
 }
 
 export interface RomSettings {
   skin: SkinId;
-  mascotSize: number; // 64..200
+  theme: ThemeId;
+  mascotSize: number;
   visibilityMode: VisibilityMode;
-  stealthOnScreenShare: boolean; // WDA_EXCLUDEFROMCAPTURE
-  toggleHotkey: string; // e.g. "Ctrl+Shift+Space"
-  snipHotkey: string; // e.g. "Ctrl+Shift+X"
+  stealthOnScreenShare: boolean;
+  toggleHotkey: string;
+  snipHotkey: string;
+  brainDumpHotkey: string;
   doubleCopyEnabled: boolean;
-  clipboardSecretAutoClearSec: number; // 0 = disabled, default 30
+  clipboardSecretAutoClearSec: number;
   ollamaUrl: string;
   ollamaModel: string;
-  ollamaKeepAlive: string; // "3m"
-  ollamaNumCtx: number; // 4096 default for 16GB RAM
-  ramGuardrailMinFreeGb: number; // 3.5 default
+  ollamaKeepAlive: string;
+  ollamaNumCtx: number;
+  ramGuardrailMinFreeGb: number;
   voiceEnabled: boolean;
   voiceBackend: "kokoro_sherpa" | "windows_native" | "off";
   voiceAutoMuteOnCall: boolean;
-  voiceSpeed: number; // 0.8 - 1.3
-  userStyleSamples: string[]; // 10-15 past replies for "Sounds Like Me"
-  cloudFallbackEnabled: boolean; // OFF by default
+  voiceSpeed: number;
+  userStyleSamples: string[];
+  knownClients: string[];
+  rabbitHoleMinutes: number;
+  focusSprintMinutes: number;
+  toastWatcherEnabled: boolean;
+  teamsWatcherEnabled: boolean;
+  autoCheckUpdates: boolean;
+  githubUpdateToken: string;
+  pinnedOcrZone: PinnedOcrZone | null;
+  cloudFallbackEnabled: boolean;
   monitorAnchor: MonitorAnchor | null;
 }
 
@@ -103,10 +147,101 @@ export interface TroubleshootStep {
   outcome?: "worked" | "failed" | "explained";
 }
 
-export interface IncomingContextPayload {
-  source: "double_copy" | "snip" | "manual";
-  text?: string;
-  imageBase64?: string;
-  suggestedTab: HudTab;
-  secretWarning?: string | null;
+export interface FocusRadarItem {
+  id: number;
+  title: string;
+  detail: string;
+  urgency: "urgent" | "normal" | "promise";
+  source: string;
+  client: string | null;
+  ticketId: string | null;
+  windowHint: string | null;
+  completed: boolean;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface FixVaultEntry {
+  id: number;
+  title: string;
+  symptom: string;
+  rootCause: string;
+  resolution: string;
+  errorCodes: string;
+  tags: string;
+  timesReused: number;
+  createdAt: string;
+}
+
+export interface TimelineSummaryRow {
+  label: string;
+  client: string | null;
+  ticketId: string | null;
+  totalMinutes: number;
+  billableMinutes: number;
+  appName: string;
+}
+
+export interface DailyRecap {
+  date: string;
+  entries: TimelineSummaryRow[];
+  haloMarkdown: string;
+  ticketsCompleted: number;
+  callsHandled: number;
+  fixesVaulted: number;
+  totalTrackedMinutes: number;
+}
+
+export interface CallThreadRecord {
+  id: number;
+  callerLabel: string;
+  isMeeting: boolean;
+  status: "active" | "on_hold" | "ended";
+  client: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  durationSec: number;
+  transcriptNotes: string;
+  summary: string;
+  promises: string[];
+  haloNote: string;
+}
+
+export interface TeamsLiveState {
+  inCall: boolean;
+  onHold: boolean;
+  isMeeting: boolean;
+  activeCaller: string | null;
+  heldCallers: string[];
+}
+
+export interface AudioStreamTelemetry {
+  active: boolean;
+  ramOnlyBufferKb: number;
+  micActive: boolean;
+  remoteLoopbackActive: boolean;
+}
+
+export interface WindowInspection {
+  appName: string;
+  windowTitle: string;
+  detectedClient: string | null;
+  detectedTicket: string | null;
+  rawTokens: string[];
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseNotes: string;
+  downloadUrl: string | null;
+  assetName: string | null;
+  releasePageUrl: string;
+  needsTokenHint?: boolean;
+}
+
+export interface UpdateProgressEvent {
+  percent: number;
+  status: string;
 }

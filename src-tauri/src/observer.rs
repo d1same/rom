@@ -1,0 +1,641 @@
+use chrono::Local;
+use regex::Regex;
+use rusqlite::Connection;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::fs;
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::state::{ActiveWindowContext, AppState, ContextAnchor};
+use crate::{db, tray, win32};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RabbitHoleNudge {
+    pub ticket_or_title: String,
+    pub minutes: u64,
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingNudge {
+    pub title: String,
+    pub app_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInspection {
+    pub app_name: String,
+    pub window_title: String,
+    pub detected_client: Option<String>,
+    pub detected_ticket: Option<String>,
+    pub raw_tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamsLiveState {
+    pub in_call: bool,
+    pub on_hold: bool,
+    pub is_meeting: bool,
+    pub active_caller: Option<String>,
+    pub held_callers: Vec<String>,
+}
+
+fn ticket_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:ticket\s*#?|#|INC|SR|REQ)[- ]?(\d{4,7})").unwrap()
+    })
+}
+
+fn bracket_tenant_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[([A-Za-z0-9 &._-]{2,32})\]").unwrap())
+}
+
+pub fn extract_ticket_id(title: &str) -> Option<String> {
+    ticket_regex()
+        .captures(title)
+        .and_then(|c| c.get(1))
+        .map(|m| format!("#{}", m.as_str()))
+}
+
+pub fn extract_client_name(title: &str, known_clients: &[String]) -> Option<String> {
+    let lower = title.to_lowercase();
+    for client in known_clients {
+        let trimmed = client.trim();
+        if trimmed.len() >= 2 && lower.contains(&trimmed.to_lowercase()) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    // Cordon tenant badge pattern: "[Contoso] HaloPSA - Ticket #4821"
+    if let Some(cap) = bracket_tenant_regex().captures(title) {
+        if let Some(m) = cap.get(1) {
+            let candidate = m.as_str().trim();
+            if !candidate.eq_ignore_ascii_case("external")
+                && !candidate.eq_ignore_ascii_case("cordon")
+            {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+
+    // HaloPSA / IT Glue / Take Control title heuristic: "ClientName | HaloPSA" or "ClientName - IT Glue"
+    for sep in [" | ", " - ", " — "] {
+        let parts: Vec<&str> = title.split(sep).map(|p| p.trim()).collect();
+        if parts.len() >= 2 {
+            for (idx, part) in parts.iter().enumerate() {
+                let p_low = part.to_lowercase();
+                if (p_low.contains("halopsa")
+                    || p_low.contains("it glue")
+                    || p_low.contains("take control")
+                    || p_low.contains("n-able"))
+                    && idx > 0
+                {
+                    let prev = parts[idx - 1];
+                    if prev.len() >= 2 && prev.len() <= 36 && !prev.starts_with('#') {
+                        return Some(prev.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_reading_heavy_window(title: &str) -> bool {
+    let l = title.to_lowercase();
+    l.contains("microsoft learn")
+        || l.contains("learn.microsoft.com")
+        || l.contains("reddit")
+        || l.contains("spiceworks")
+        || l.contains("server fault")
+        || l.contains("stack overflow")
+        || l.contains("github")
+        || l.contains("documentation")
+        || l.contains("knowledge base")
+}
+
+fn is_deep_work_app(app_name: &str, title: &str) -> bool {
+    let a = app_name.to_lowercase();
+    let t = title.to_lowercase();
+    t.contains("halopsa")
+        || t.contains("halo")
+        || t.contains("it glue")
+        || t.contains("n-able")
+        || t.contains("take control")
+        || a.contains("mstsc")
+        || a.contains("cordon")
+        || a.contains("powershell")
+        || a.contains("windowsterminal")
+        || extract_ticket_id(title).is_some()
+}
+
+/// Captures the currently focused window metadata on Windows 11 (~0% CPU).
+pub fn get_foreground_window_info() -> Option<(String, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{CloseHandle, HWND};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        };
+
+        unsafe {
+            let hwnd: HWND = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            let title = if len > 0 {
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                String::from_utf16_lossy(&buf[..copied as usize])
+            } else {
+                String::new()
+            };
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut app_name = "unknown".to_string();
+            if pid != 0 {
+                if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = vec![0u16; 512];
+                    let mut size = pbuf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(pbuf.as_mut_ptr()),
+                        &mut size,
+                    )
+                    .is_ok()
+                    {
+                        let full_path = String::from_utf16_lossy(&pbuf[..size as usize]);
+                        if let Some(name) = full_path.rsplit(['\\', '/']).next() {
+                            app_name = name.to_string();
+                        }
+                    }
+                    let _ = CloseHandle(handle);
+                }
+            }
+
+            Some((app_name, title))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Enumerates visible Microsoft Teams windows to detect 1-on-1 calls, multi-person meetings,
+/// and simultaneous Call A (On Hold) + Call B (Active) switches.
+fn detect_teams_live_state() -> TeamsLiveState {
+    let windows = win32::enumerate_visible_windows();
+    let call_audio = win32::is_call_audio_active();
+
+    let mut active_callers: Vec<String> = Vec::new();
+    let mut held_callers: Vec<String> = Vec::new();
+    let mut is_meeting = false;
+
+    for (app, title) in windows {
+        let a_low = app.to_lowercase();
+        if !a_low.contains("ms-teams") && !a_low.contains("teams.exe") {
+            continue;
+        }
+        let t_low = title.to_lowercase();
+        // Skip the generic main Teams chat window when no call indicator is present
+        if title.eq_ignore_ascii_case("microsoft teams") || t_low.starts_with("chat |") || t_low.starts_with("activity |") {
+            continue;
+        }
+
+        if t_low.contains("meeting") || t_low.contains("standup") || t_low.contains("sync") || t_low.contains("huddle") {
+            is_meeting = true;
+        }
+
+        let clean_label = title
+            .replace("| Microsoft Teams", "")
+            .replace("- Microsoft Teams", "")
+            .trim()
+            .to_string();
+
+        if clean_label.is_empty() {
+            continue;
+        }
+
+        if t_low.contains("on hold") || t_low.contains("(hold)") {
+            held_callers.push(clean_label);
+        } else if t_low.contains("call") || call_audio || clean_label.contains('(') || clean_label.chars().filter(|c| c.is_ascii_digit()).count() >= 7 {
+            active_callers.push(clean_label);
+        }
+    }
+
+    // If two separate Teams call windows exist and audio is active, treat the non-foreground one as held
+    if active_callers.len() >= 2 {
+        let first = active_callers.remove(0);
+        for other in active_callers.drain(..) {
+            if !held_callers.contains(&other) {
+                held_callers.push(other);
+            }
+        }
+        active_callers.push(first);
+    }
+
+    let in_call = !active_callers.is_empty() || !held_callers.is_empty() || call_audio;
+    let on_hold = active_callers.is_empty() && !held_callers.is_empty();
+    let active_caller = active_callers.into_iter().next().or_else(|| {
+        if call_audio {
+            Some("Active Teams Call".to_string())
+        } else {
+            None
+        }
+    });
+
+    TeamsLiveState {
+        in_call,
+        on_hold,
+        is_meeting,
+        active_caller,
+        held_callers,
+    }
+}
+
+/// Zero-MSIX Windows 11 notification catch-up: safely shadow-copies `wpndatabase.db` + `-wal`
+/// to %TEMP% (never locking WpnUserService) and parses new MSP notifications.
+fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, String, String)> {
+    let mut results = Vec::new();
+    let Some(local_app) = dirs::data_local_dir() else {
+        return results;
+    };
+    let notif_dir = local_app
+        .join("Microsoft")
+        .join("Windows")
+        .join("Notifications");
+    let src_db = notif_dir.join("wpndatabase.db");
+    if !src_db.exists() {
+        return results;
+    }
+
+    let tmp_dir = std::env::temp_dir().join("rom_wpn_shadow");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let dst_db = tmp_dir.join("wpndatabase.db");
+    if fs::copy(&src_db, &dst_db).is_err() {
+        return results;
+    }
+    for ext in ["wpndatabase.db-wal", "wpndatabase.db-shm"] {
+        let s = notif_dir.join(ext);
+        if s.exists() {
+            let _ = fs::copy(&s, tmp_dir.join(ext));
+        }
+    }
+
+    let Ok(conn) = Connection::open(&dst_db) else {
+        return results;
+    };
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT Id, Payload FROM Notification WHERE Payload IS NOT NULL ORDER BY Id DESC LIMIT 20",
+    ) else {
+        return results;
+    };
+
+    let tag_re = Regex::new(r"<text[^>]*>([^<]+)</text>").ok();
+    let initial_seed = seen_ids.is_empty();
+
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    }) {
+        for row in rows.flatten() {
+            let (id, bytes) = row;
+            if seen_ids.contains(&id) {
+                continue;
+            }
+            seen_ids.insert(id);
+            if initial_seed {
+                continue; // Don't flood Radar with old notifications on first boot
+            }
+
+            let xml = String::from_utf8_lossy(&bytes);
+            let mut texts = Vec::new();
+            if let Some(ref re) = tag_re {
+                for cap in re.captures_iter(&xml) {
+                    if let Some(m) = cap.get(1) {
+                        let t = m.as_str().trim();
+                        if !t.is_empty() {
+                            texts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            if texts.is_empty() {
+                continue;
+            }
+
+            let title = texts[0].clone();
+            let body = texts.get(1).cloned().unwrap_or_default();
+            let joined = format!("{} {}", title, body).to_lowercase();
+
+            // Route MSP-relevant alerts (Teams, Outlook, Halo, N-able, urgent/SLA/call)
+            let source = if joined.contains("halo") || joined.contains("ticket") || joined.contains("sla") {
+                "halo"
+            } else if joined.contains("teams") || joined.contains("call") || joined.contains("mentioned") {
+                "teams"
+            } else if joined.contains("outlook") || joined.contains("re:") || joined.contains("urgent") {
+                "outlook"
+            } else {
+                continue;
+            };
+
+            results.push((title, body, source.to_string()));
+        }
+    }
+
+    results
+}
+
+/// Built-in "Inspect Target Window" diagnostic helper (waits 3s so user can click Cordon/Teams).
+pub fn inspect_window_after_delay(
+    delay_ms: u64,
+    known_clients: &[String],
+) -> Result<WindowInspection, String> {
+    thread::sleep(Duration::from_millis(delay_ms.clamp(0, 6000)));
+    let (app_name, window_title) =
+        get_foreground_window_info().ok_or_else(|| "No active window detected".to_string())?;
+    let detected_client = extract_client_name(&window_title, known_clients);
+    let detected_ticket = extract_ticket_id(&window_title);
+    let raw_tokens: Vec<String> = window_title
+        .split(['|', '-', '—', '[', ']'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    Ok(WindowInspection {
+        app_name,
+        window_title,
+        detected_client,
+        detected_ticket,
+        raw_tokens,
+    })
+}
+
+/// Spawns the ultra-lightweight Layer-1 Background Observer:
+/// - Active window & client/ticket context tracking
+/// - Context-Switch Anchor (remembers last Halo ticket before a call/interruption)
+/// - Rabbit-Hole Brake (hyperfocus drift nudge)
+/// - Reading-Overwhelm nudge
+/// - Auto-Timeline logging into SQLite for EOD Halo recap
+/// - Zero-MSIX Windows 11 Toast Watcher
+/// - Microsoft Teams Call & Hold-Switch thread manager
+pub fn spawn_background_observer(app: AppHandle) {
+    thread::spawn(move || {
+        let mut current_key = String::new();
+        let mut current_app = String::new();
+        let mut current_title = String::new();
+        let mut current_client: Option<String> = None;
+        let mut current_ticket: Option<String> = None;
+        let mut dwell_start = Instant::now();
+        let mut last_timeline_flush = Instant::now();
+        let mut rabbit_nudged_key = String::new();
+        let mut reading_nudged_key = String::new();
+
+        let mut last_toast_poll = Instant::now();
+        let mut seen_toast_ids: HashSet<i64> = HashSet::new();
+
+        let mut prev_teams_in_call = false;
+        let mut prev_teams_on_hold = false;
+        let mut prev_active_caller: Option<String> = None;
+
+        loop {
+            thread::sleep(Duration::from_millis(1500));
+
+            let (known_clients, rabbit_min, toast_enabled, teams_enabled) = {
+                let st = app.state::<AppState>();
+                let cfg = match st.settings.lock() {
+                    Ok(s) => (
+                        s.known_clients.clone(),
+                        s.rabbit_hole_minutes.max(5) as u64,
+                        s.toast_watcher_enabled,
+                        s.teams_watcher_enabled,
+                    ),
+                    Err(_) => (vec![], 25, true, true),
+                };
+                cfg
+            };
+
+            // 1. Active Window Focus, Dwell, Context-Switch Anchor & Auto-Timeline
+            if let Some((app_name, title)) = get_foreground_window_info() {
+                if !app_name.eq_ignore_ascii_case("rom.exe") && !title.is_empty() {
+                    let client = extract_client_name(&title, &known_clients);
+                    let ticket = extract_ticket_id(&title);
+                    let key = format!("{}::{}", app_name, ticket.as_deref().unwrap_or(&title));
+                    let is_teams = app_name.to_lowercase().contains("teams");
+                    let is_reading = is_reading_heavy_window(&title);
+
+                    if key != current_key {
+                        let elapsed = dwell_start.elapsed().as_secs();
+                        if !current_key.is_empty() && elapsed >= 20 {
+                            let _ = db::record_timeline_chunk(
+                                &current_app,
+                                &current_title,
+                                current_client.as_deref(),
+                                current_ticket.as_deref(),
+                                elapsed,
+                            );
+                            // If leaving deep-work (Halo/RDP/Cordon) into Teams/Outlook, anchor it!
+                            if is_deep_work_app(&current_app, &current_title) && (is_teams || app_name.to_lowercase().contains("outlook")) {
+                                let anchor = ContextAnchor {
+                                    app_name: current_app.clone(),
+                                    window_title: current_title.clone(),
+                                    client: current_client.clone(),
+                                    ticket_id: current_ticket.clone(),
+                                    saved_at: Local::now().format("%H:%M").to_string(),
+                                };
+                                if let Ok(mut guard) = app.state::<AppState>().last_work_anchor.lock() {
+                                    *guard = Some(anchor.clone());
+                                }
+                                let _ = app.emit("rom://context-anchor", anchor);
+                            }
+                        }
+
+                        current_key = key.clone();
+                        current_app = app_name.clone();
+                        current_title = title.clone();
+                        current_client = client.clone();
+                        current_ticket = ticket.clone();
+                        dwell_start = Instant::now();
+                        last_timeline_flush = Instant::now();
+                    } else if last_timeline_flush.elapsed().as_secs() >= 60 {
+                        let _ = db::record_timeline_chunk(
+                            &current_app,
+                            &current_title,
+                            current_client.as_deref(),
+                            current_ticket.as_deref(),
+                            60,
+                        );
+                        last_timeline_flush = Instant::now();
+                    }
+
+                    let dwell_sec = dwell_start.elapsed().as_secs();
+                    let ctx = ActiveWindowContext {
+                        app_name: app_name.clone(),
+                        window_title: title.clone(),
+                        detected_client: client.clone(),
+                        detected_ticket: ticket.clone(),
+                        dwell_seconds: dwell_sec,
+                        is_teams,
+                        is_reading_page: is_reading,
+                    };
+                    if let Ok(mut g) = app.state::<AppState>().active_context.lock() {
+                        *g = Some(ctx.clone());
+                    }
+                    let _ = app.emit("rom://active-context", ctx);
+
+                    // Rabbit-Hole Brake nudge
+                    if dwell_sec >= rabbit_min * 60 && rabbit_nudged_key != current_key {
+                        rabbit_nudged_key = current_key.clone();
+                        let _ = app.emit(
+                            "rom://rabbit-hole-nudge",
+                            RabbitHoleNudge {
+                                ticket_or_title: ticket
+                                    .clone()
+                                    .unwrap_or_else(|| title.chars().take(48).collect()),
+                                minutes: dwell_sec / 60,
+                                client: client.clone(),
+                            },
+                        );
+                    }
+
+                    // Reading-Overwhelm nudge (>3 min on long doc/Reddit/MS Learn)
+                    if is_reading && dwell_sec >= 180 && reading_nudged_key != current_key {
+                        reading_nudged_key = current_key.clone();
+                        let _ = app.emit(
+                            "rom://reading-nudge",
+                            ReadingNudge {
+                                title: title.chars().take(60).collect(),
+                                app_name: app_name.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+
+            // 2. Zero-MSIX Toast Notification Catch-Up (every 12s)
+            if toast_enabled && last_toast_poll.elapsed().as_secs() >= 12 {
+                last_toast_poll = Instant::now();
+                let new_toasts = poll_windows_notifications(&mut seen_toast_ids);
+                if !new_toasts.is_empty() {
+                    for (title, body, src) in new_toasts {
+                        let urgency = if title.to_lowercase().contains("urgent")
+                            || body.to_lowercase().contains("down")
+                            || body.to_lowercase().contains("sla")
+                        {
+                            "urgent"
+                        } else {
+                            "normal"
+                        };
+                        let _ = db::add_radar_item(
+                            &title,
+                            &body,
+                            urgency,
+                            &src,
+                            None,
+                            extract_ticket_id(&format!("{} {}", title, body)).as_deref(),
+                            Some(&src),
+                        );
+                    }
+                    let count = db::count_active_radar();
+                    let in_sprint = app
+                        .state::<AppState>()
+                        .focus_sprint_active
+                        .load(Ordering::Relaxed);
+                    if !in_sprint {
+                        if let Ok(mut ms) = app.state::<AppState>().mascot_state.lock() {
+                            if *ms == "idle" {
+                                *ms = "alert".to_string();
+                                let _ = app.emit("rom://mascot-state", "alert");
+                            }
+                        }
+                    }
+                    let _ = app.emit("rom://alert-count", count);
+                    let _ = app.emit("rom://radar-updated", count);
+                    tray::update_tray_visuals(&app);
+                }
+            }
+
+            // 3. Microsoft Teams Call & Hold-Switch State Machine
+            if teams_enabled {
+                let teams = detect_teams_live_state();
+                let changed = teams.in_call != prev_teams_in_call
+                    || teams.on_hold != prev_teams_on_hold
+                    || teams.active_caller != prev_active_caller;
+
+                if changed {
+                    if teams.in_call {
+                        if let Some(ref caller) = teams.active_caller {
+                            let client = extract_client_name(caller, &known_clients);
+                            let _ = db::upsert_call_thread(
+                                caller,
+                                teams.is_meeting,
+                                if teams.on_hold { "on_hold" } else { "active" },
+                                client.as_deref(),
+                            );
+                        }
+                        for held in &teams.held_callers {
+                            let client = extract_client_name(held, &known_clients);
+                            let _ = db::upsert_call_thread(
+                                held,
+                                false,
+                                "on_hold",
+                                client.as_deref(),
+                            );
+                        }
+
+                        let new_anim = if teams.on_hold { "on_hold" } else { "on_call" };
+                        if let Ok(mut ms) = app.state::<AppState>().mascot_state.lock() {
+                            *ms = new_anim.to_string();
+                        }
+                        let _ = app.emit("rom://mascot-state", new_anim);
+                        tray::update_tray_visuals(&app);
+                    } else if prev_teams_in_call {
+                        // Call ended -> mark open thread ended & restore idle (or focus sprint)
+                        if let Some(ref last_caller) = prev_active_caller {
+                            let _ = db::upsert_call_thread(last_caller, false, "ended", None);
+                        }
+                        let restore = if app
+                            .state::<AppState>()
+                            .focus_sprint_active
+                            .load(Ordering::Relaxed)
+                        {
+                            "focus_sprint"
+                        } else {
+                            "idle"
+                        };
+                        if let Ok(mut ms) = app.state::<AppState>().mascot_state.lock() {
+                            *ms = restore.to_string();
+                        }
+                        let _ = app.emit("rom://mascot-state", restore);
+                        tray::update_tray_visuals(&app);
+                    }
+
+                    let _ = app.emit("rom://teams-state", teams.clone());
+                    prev_teams_in_call = teams.in_call;
+                    prev_teams_on_hold = teams.on_hold;
+                    prev_active_caller = teams.active_caller;
+                }
+            }
+        }
+    });
+}

@@ -1,10 +1,18 @@
+mod audio;
+mod db;
+mod observer;
+mod ocr;
 mod ollama;
 mod state;
 mod tray;
+mod updater;
 mod voice;
 mod win32;
 
-use state::{save_settings_to_disk, AppState, RomSettings};
+use state::{
+    save_settings_to_disk, ActiveWindowContext, AppState, ContextAnchor, PinnedOcrZone, RomSettings,
+};
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager, PhysicalSize, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -25,13 +33,13 @@ pub fn toggle_mascot_and_hud(app: &AppHandle) {
     }
 }
 
+// =========================================================================
+// SETTINGS, WINDOW & MASCOT COMMANDS
+// =========================================================================
+
 #[tauri::command]
 fn get_settings(state: tauri::State<'_, AppState>) -> Result<RomSettings, String> {
-    state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .map_err(|e| e.to_string())
+    state.settings.lock().map(|s| s.clone()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -50,7 +58,6 @@ fn update_settings(
     }
     save_settings_to_disk(&updated)?;
 
-    // Apply mascot size (window includes room for floating badges & soundwaves)
     if let Some(mascot) = app.get_webview_window("mascot") {
         let pad_size = clamped_size + 32;
         let _ = mascot.set_size(PhysicalSize::new(pad_size, pad_size));
@@ -90,15 +97,12 @@ fn set_mascot_state(
     }
     let _ = app.emit("rom://mascot-state", mascot_state.clone());
 
-    // Auto-Peek: if Rom is in auto_peek mode and an alert or call arrives, peek out!
     let vis_mode = state
         .settings
         .lock()
         .map(|s| s.visibility_mode.clone())
         .unwrap_or_else(|_| "always".to_string());
-    if vis_mode == "auto_peek"
-        && matches!(mascot_state.as_str(), "alert" | "on_call" | "on_hold")
-    {
+    if vis_mode == "auto_peek" && matches!(mascot_state.as_str(), "alert" | "on_call" | "on_hold") {
         if let Some(mascot) = app.get_webview_window("mascot") {
             let _ = mascot.show();
             win32::force_dwm_repaint(&mascot);
@@ -107,6 +111,17 @@ fn set_mascot_state(
 
     tray::update_tray_visuals(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn set_focus_sprint_active(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    active: bool,
+) -> Result<(), String> {
+    state.focus_sprint_active.store(active, Ordering::SeqCst);
+    let anim = if active { "focus_sprint" } else { "idle" };
+    set_mascot_state(app, state, anim.to_string(), None)
 }
 
 #[tauri::command]
@@ -129,7 +144,6 @@ fn hide_hud(app: AppHandle) -> Result<(), String> {
     if let Some(hud) = app.get_webview_window("hud") {
         let _ = hud.hide();
     }
-    // If in Auto-Peek mode, gently tuck mascot back into tray once HUD closes
     let vis = app
         .state::<AppState>()
         .settings
@@ -148,6 +162,48 @@ fn hide_hud(app: AppHandle) -> Result<(), String> {
 fn save_mascot_position(app: AppHandle) -> Result<(), String> {
     win32::save_mascot_anchor(&app)
 }
+
+#[tauri::command]
+fn focus_window_beacon(query: String) -> bool {
+    win32::focus_window_beacon(&query)
+}
+
+#[tauri::command]
+fn get_active_context(state: tauri::State<'_, AppState>) -> Option<ActiveWindowContext> {
+    state.active_context.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn get_context_anchor(state: tauri::State<'_, AppState>) -> Option<ContextAnchor> {
+    state.last_work_anchor.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn clear_context_anchor(state: tauri::State<'_, AppState>) {
+    if let Ok(mut g) = state.last_work_anchor.lock() {
+        *g = None;
+    }
+}
+
+#[tauri::command]
+async fn inspect_target_window(
+    state: tauri::State<'_, AppState>,
+    delay_ms: Option<u64>,
+) -> Result<observer::WindowInspection, String> {
+    let known = state
+        .settings
+        .lock()
+        .map(|s| s.known_clients.clone())
+        .unwrap_or_default();
+    let d = delay_ms.unwrap_or(3000);
+    tokio::task::spawn_blocking(move || observer::inspect_window_after_delay(d, &known))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// =========================================================================
+// OLLAMA LOCAL AI & HARDWARE COMMANDS
+// =========================================================================
 
 #[tauri::command]
 fn get_hardware_profile(state: tauri::State<'_, AppState>) -> win32::HardwareProfile {
@@ -191,7 +247,6 @@ async fn ask_ollama_stream(
         )
     };
 
-    // 16 GB RAM Guardrail check
     if !force_bypass_ram_guard.unwrap_or(false) {
         let hw = win32::get_hardware_profile(min_free);
         if let Some(warn) = hw.ram_guardrail_warning {
@@ -199,11 +254,7 @@ async fn ask_ollama_stream(
         }
     }
 
-    let active_anim = if images_base64
-        .as_ref()
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
+    let active_anim = if images_base64.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
         "scanning"
     } else {
         "thinking"
@@ -223,7 +274,12 @@ async fn ask_ollama_stream(
     )
     .await;
 
-    let _ = set_mascot_state(app.clone(), state, "idle".to_string(), None);
+    let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
+        "focus_sprint"
+    } else {
+        "idle"
+    };
+    let _ = set_mascot_state(app.clone(), state, restore.to_string(), None);
     result
 }
 
@@ -236,14 +292,22 @@ async fn unload_ollama_model(state: tauri::State<'_, AppState>) -> Result<(), St
     ollama::unload_model(&url, &model).await
 }
 
+// =========================================================================
+// REGION SNIP VISION & PINNED-ZONE OCR COMMANDS
+// =========================================================================
+
 #[tauri::command]
-fn start_region_snip(app: AppHandle) -> Result<(), String> {
+fn start_region_snip(app: AppHandle, state: tauri::State<'_, AppState>, mode: Option<String>) -> Result<(), String> {
+    if let Ok(mut m) = state.snip_mode.lock() {
+        *m = mode.unwrap_or_else(|| "vision".to_string());
+    }
     win32::open_snip_overlay(&app)
 }
 
 #[tauri::command]
 fn complete_region_snip(
     app: AppHandle,
+    state: tauri::State<'_, AppState>,
     x: i32,
     y: i32,
     width: i32,
@@ -252,15 +316,40 @@ fn complete_region_snip(
     if let Some(snip) = app.get_webview_window("snip") {
         let _ = snip.hide();
     }
-    // Brief pause so the translucent snip overlay fully clears from DWM before BitBlt
     std::thread::sleep(std::time::Duration::from_millis(65));
 
-    let capture = win32::capture_screen_region(x, y, width, height)?;
+    let mode = state
+        .snip_mode
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "vision".to_string());
 
+    if mode == "pin_ocr" {
+        let zone = PinnedOcrZone {
+            label: "HaloPSA Queue".to_string(),
+            x,
+            y,
+            width,
+            height,
+            enabled: true,
+            poll_interval_sec: 8,
+        };
+        let updated = {
+            let mut s = state.settings.lock().map_err(|e| e.to_string())?;
+            s.pinned_ocr_zone = Some(zone);
+            save_settings_to_disk(&s)?;
+            s.clone()
+        };
+        let _ = app.emit("rom://settings-updated", updated);
+        let _ = win32::show_hud_anchored(&app, Some("settings"));
+        return win32::capture_screen_region(x, y, width, height);
+    }
+
+    let capture = win32::capture_screen_region(x, y, width, height)?;
     if let Some(mascot) = app.get_webview_window("mascot") {
         let _ = mascot.show();
     }
-    let _ = win32::show_hud_anchored(&app, Some("shrink"));
+    let _ = win32::show_hud_anchored(&app, Some("assist"));
     let _ = app.emit("rom://snip-captured", capture.clone());
     Ok(capture)
 }
@@ -272,6 +361,143 @@ fn cancel_region_snip(app: AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+
+// =========================================================================
+// FOCUS RADAR, FIX VAULT, EOD RECAP & TEAMS CALL THREADS (SQLITE)
+// =========================================================================
+
+#[tauri::command]
+fn list_radar_items(include_completed: Option<bool>) -> Result<Vec<db::FocusRadarItem>, String> {
+    db::list_radar_items(include_completed.unwrap_or(false))
+}
+
+#[tauri::command]
+fn add_radar_item(
+    app: AppHandle,
+    title: String,
+    detail: Option<String>,
+    urgency: Option<String>,
+    source: Option<String>,
+    client: Option<String>,
+    ticket_id: Option<String>,
+    window_hint: Option<String>,
+) -> Result<db::FocusRadarItem, String> {
+    let item = db::add_radar_item(
+        &title,
+        detail.as_deref().unwrap_or(""),
+        urgency.as_deref().unwrap_or("normal"),
+        source.as_deref().unwrap_or("manual"),
+        client.as_deref(),
+        ticket_id.as_deref(),
+        window_hint.as_deref(),
+    )?;
+    let cnt = db::count_active_radar();
+    let _ = app.emit("rom://alert-count", cnt);
+    let _ = app.emit("rom://radar-updated", cnt);
+    Ok(item)
+}
+
+#[tauri::command]
+fn complete_radar_item(app: AppHandle, id: i64, completed: bool) -> Result<(), String> {
+    db::complete_radar_item(id, completed)?;
+    let cnt = db::count_active_radar();
+    let _ = app.emit("rom://alert-count", cnt);
+    let _ = app.emit("rom://radar-updated", cnt);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_radar_item(app: AppHandle, id: i64) -> Result<(), String> {
+    db::delete_radar_item(id)?;
+    let cnt = db::count_active_radar();
+    let _ = app.emit("rom://alert-count", cnt);
+    let _ = app.emit("rom://radar-updated", cnt);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_fix_vault_entry(
+    title: String,
+    symptom: String,
+    root_cause: String,
+    resolution: String,
+    error_codes: String,
+    tags: String,
+) -> Result<db::FixVaultEntry, String> {
+    db::save_fix_vault_entry(&title, &symptom, &root_cause, &resolution, &error_codes, &tags)
+}
+
+#[tauri::command]
+fn search_fix_vault(query: String, limit: Option<usize>) -> Result<Vec<db::FixVaultEntry>, String> {
+    db::search_fix_vault(&query, limit.unwrap_or(15))
+}
+
+#[tauri::command]
+fn increment_fix_reused(id: i64) -> Result<(), String> {
+    db::increment_fix_reused(id)
+}
+
+#[tauri::command]
+fn delete_fix_vault_entry(id: i64) -> Result<(), String> {
+    db::delete_fix_vault_entry(id)
+}
+
+#[tauri::command]
+fn get_daily_recap(date: Option<String>) -> Result<db::DailyRecap, String> {
+    db::get_daily_recap(date.as_deref())
+}
+
+#[tauri::command]
+fn list_call_threads() -> Result<Vec<db::CallThreadRecord>, String> {
+    db::list_call_threads()
+}
+
+#[tauri::command]
+fn start_manual_call_thread(
+    app: AppHandle,
+    caller_label: String,
+    is_meeting: bool,
+    client: Option<String>,
+) -> Result<db::CallThreadRecord, String> {
+    let rec = db::upsert_call_thread(&caller_label, is_meeting, "active", client.as_deref())?;
+    let _ = app.emit("rom://mascot-state", "on_call");
+    Ok(rec)
+}
+
+#[tauri::command]
+fn set_call_thread_status(
+    app: AppHandle,
+    id: i64,
+    transcript_notes: String,
+    summary: String,
+    promises: Vec<String>,
+    halo_note: String,
+    duration_sec: i64,
+    status: Option<String>,
+) -> Result<(), String> {
+    db::update_call_thread_notes(
+        id,
+        &transcript_notes,
+        &summary,
+        &promises,
+        &halo_note,
+        duration_sec,
+        status.as_deref(),
+    )?;
+    if let Some(ref st) = status {
+        let anim = match st.as_str() {
+            "on_hold" => "on_hold",
+            "active" => "on_call",
+            _ => "idle",
+        };
+        let _ = app.emit("rom://mascot-state", anim);
+    }
+    Ok(())
+}
+
+// =========================================================================
+// VOICE, RAM-ONLY CALL AUDIO & CLIPBOARD COMMANDS
+// =========================================================================
 
 #[tauri::command]
 fn get_voice_status(app: AppHandle) -> voice::VoiceStatus {
@@ -290,22 +516,66 @@ fn stop_speaking(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_ram_call_monitor(app: AppHandle, enable: bool) -> audio::AudioStreamTelemetry {
+    audio::set_ram_call_monitor(app, enable)
+}
+
+#[tauri::command]
+async fn capture_voice_brain_dump() -> Result<String, String> {
+    tokio::task::spawn_blocking(audio::capture_voice_brain_dump_once)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn clear_clipboard_now() -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text("").map_err(|e| e.to_string())
 }
 
+// =========================================================================
+// IN-APP AUTO-UPDATER (GITHUB RELEASES)
+// =========================================================================
+
+#[tauri::command]
+async fn check_for_updates(
+    state: tauri::State<'_, AppState>,
+) -> Result<updater::UpdateInfo, String> {
+    let token = state
+        .settings
+        .lock()
+        .map(|s| s.github_update_token.clone())
+        .unwrap_or_default();
+    updater::check_for_updates(&token).await
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    download_url: String,
+) -> Result<(), String> {
+    let token = state
+        .settings
+        .lock()
+        .map(|s| s.github_update_token.clone())
+        .unwrap_or_default();
+    updater::download_and_install(app, download_url, token).await
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 fn register_global_hotkeys(app: &AppHandle) {
-    let (toggle_hk, snip_hk) = {
+    let (toggle_hk, snip_hk, dump_hk) = {
         let st = app.state::<AppState>();
         let s = st.settings.lock().ok();
         (
-            s.as_ref()
-                .map(|x| x.toggle_hotkey.clone())
-                .unwrap_or_else(|| "Ctrl+Shift+Space".to_string()),
-            s.as_ref()
-                .map(|x| x.snip_hotkey.clone())
-                .unwrap_or_else(|| "Ctrl+Shift+X".to_string()),
+            s.as_ref().map(|x| x.toggle_hotkey.clone()).unwrap_or_else(|| "Ctrl+Shift+Space".to_string()),
+            s.as_ref().map(|x| x.snip_hotkey.clone()).unwrap_or_else(|| "Ctrl+Shift+X".to_string()),
+            s.as_ref().map(|x| x.brain_dump_hotkey.clone()).unwrap_or_else(|| "Ctrl+Alt+V".to_string()),
         )
     };
 
@@ -317,7 +587,19 @@ fn register_global_hotkeys(app: &AppHandle) {
     });
     let _ = gs.on_shortcut(snip_hk.as_str(), |app_handle, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
+            if let Ok(mut m) = app_handle.state::<AppState>().snip_mode.lock() {
+                *m = "vision".to_string();
+            }
             let _ = win32::open_snip_overlay(app_handle);
+        }
+    });
+    let _ = gs.on_shortcut(dump_hk.as_str(), |app_handle, _shortcut, event| {
+        if event.state() == ShortcutState::Pressed {
+            if let Some(mascot) = app_handle.get_webview_window("mascot") {
+                let _ = mascot.show();
+            }
+            let _ = win32::show_hud_anchored(app_handle, Some("radar"));
+            let _ = app_handle.emit("rom://trigger-brain-dump", true);
         }
     });
 }
@@ -325,6 +607,7 @@ fn register_global_hotkeys(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::init();
+    let _ = db::init_db();
     let app_state = AppState::load();
 
     tauri::Builder::default()
@@ -335,14 +618,14 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // Apply stealth affinity & no-activate styles to mascot and HUD
-            let (stealth, vis_mode, mascot_size) = {
+            let (stealth, vis_mode, mascot_size, auto_updates) = {
                 let st = handle.state::<AppState>();
                 let s = st.settings.lock().unwrap();
                 (
                     s.stealth_on_screen_share,
                     s.visibility_mode.clone(),
                     s.mascot_size.clamp(64, 200),
+                    s.auto_check_updates,
                 )
             };
 
@@ -357,7 +640,6 @@ pub fn run() {
                     let _ = mascot.hide();
                 }
 
-                // Mitigate mixed-DPI black background glitch on monitor changes
                 let m_clone = mascot.clone();
                 mascot.on_window_event(move |event| {
                     if let WindowEvent::ScaleFactorChanged { .. } = event {
@@ -372,7 +654,13 @@ pub fn run() {
 
             let _ = tray::setup_tray(&handle);
             register_global_hotkeys(&handle);
-            win32::spawn_double_copy_watcher(handle);
+            win32::spawn_double_copy_watcher(handle.clone());
+            observer::spawn_background_observer(handle.clone());
+            ocr::spawn_pinned_ocr_watcher(handle.clone());
+
+            if auto_updates {
+                updater::spawn_background_update_checker(handle);
+            }
 
             Ok(())
         })
@@ -380,9 +668,15 @@ pub fn run() {
             get_settings,
             update_settings,
             set_mascot_state,
+            set_focus_sprint_active,
             toggle_hud,
             hide_hud,
             save_mascot_position,
+            focus_window_beacon,
+            get_active_context,
+            get_context_anchor,
+            clear_context_anchor,
+            inspect_target_window,
             get_hardware_profile,
             check_ollama_status,
             ask_ollama_stream,
@@ -390,10 +684,27 @@ pub fn run() {
             start_region_snip,
             complete_region_snip,
             cancel_region_snip,
+            list_radar_items,
+            add_radar_item,
+            complete_radar_item,
+            delete_radar_item,
+            save_fix_vault_entry,
+            search_fix_vault,
+            increment_fix_reused,
+            delete_fix_vault_entry,
+            get_daily_recap,
+            list_call_threads,
+            start_manual_call_thread,
+            set_call_thread_status,
             get_voice_status,
             speak_text,
             stop_speaking,
+            set_ram_call_monitor,
+            capture_voice_brain_dump,
             clear_clipboard_now,
+            check_for_updates,
+            install_update,
+            get_app_version,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rom");

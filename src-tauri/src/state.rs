@@ -14,13 +14,49 @@ pub struct MonitorAnchor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PinnedOcrZone {
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub enabled: bool,
+    pub poll_interval_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWindowContext {
+    pub app_name: String,
+    pub window_title: String,
+    pub detected_client: Option<String>,
+    pub detected_ticket: Option<String>,
+    pub dwell_seconds: u64,
+    pub is_teams: bool,
+    pub is_reading_page: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextAnchor {
+    pub app_name: String,
+    pub window_title: String,
+    pub client: Option<String>,
+    pub ticket_id: Option<String>,
+    pub saved_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RomSettings {
     pub skin: String,
+    pub theme: String, // "mint_phosphor" | "cyber_amber" | "cobalt_noc" | "synth_violet" | "stealth_slate"
     pub mascot_size: u32,
     pub visibility_mode: String, // "always" | "auto_peek" | "hidden"
     pub stealth_on_screen_share: bool,
     pub toggle_hotkey: String,
     pub snip_hotkey: String,
+    pub brain_dump_hotkey: String,
     pub double_copy_enabled: bool,
     pub clipboard_secret_auto_clear_sec: u32,
     pub ollama_url: String,
@@ -33,6 +69,14 @@ pub struct RomSettings {
     pub voice_auto_mute_on_call: bool,
     pub voice_speed: f32,
     pub user_style_samples: Vec<String>,
+    pub known_clients: Vec<String>,
+    pub rabbit_hole_minutes: u32,
+    pub focus_sprint_minutes: u32,
+    pub toast_watcher_enabled: bool,
+    pub teams_watcher_enabled: bool,
+    pub auto_check_updates: bool,
+    pub github_update_token: String,
+    pub pinned_ocr_zone: Option<PinnedOcrZone>,
     pub cloud_fallback_enabled: bool,
     pub monitor_anchor: Option<MonitorAnchor>,
 }
@@ -41,11 +85,13 @@ impl Default for RomSettings {
     fn default() -> Self {
         Self {
             skin: "rom_classic".to_string(),
+            theme: "mint_phosphor".to_string(),
             mascot_size: 136,
             visibility_mode: "always".to_string(),
             stealth_on_screen_share: true,
             toggle_hotkey: "Ctrl+Shift+Space".to_string(),
             snip_hotkey: "Ctrl+Shift+X".to_string(),
+            brain_dump_hotkey: "Ctrl+Alt+V".to_string(),
             double_copy_enabled: true,
             clipboard_secret_auto_clear_sec: 30,
             ollama_url: "http://127.0.0.1:11434".to_string(),
@@ -58,6 +104,14 @@ impl Default for RomSettings {
             voice_auto_mute_on_call: true,
             voice_speed: 1.05,
             user_style_samples: Vec::new(),
+            known_clients: Vec::new(),
+            rabbit_hole_minutes: 25,
+            focus_sprint_minutes: 25,
+            toast_watcher_enabled: true,
+            teams_watcher_enabled: true,
+            auto_check_updates: true,
+            github_update_token: String::new(),
+            pinned_ocr_zone: None,
             cloud_fallback_enabled: false,
             monitor_anchor: None,
         }
@@ -69,6 +123,10 @@ pub struct AppState {
     pub mascot_state: Mutex<String>,
     pub alert_count: Mutex<u32>,
     pub is_speaking: AtomicBool,
+    pub focus_sprint_active: AtomicBool,
+    pub snip_mode: Mutex<String>, // "vision" | "pin_ocr"
+    pub active_context: Mutex<Option<ActiveWindowContext>>,
+    pub last_work_anchor: Mutex<Option<ContextAnchor>>,
 }
 
 impl AppState {
@@ -79,6 +137,10 @@ impl AppState {
             mascot_state: Mutex::new("idle".to_string()),
             alert_count: Mutex::new(0),
             is_speaking: AtomicBool::new(false),
+            focus_sprint_active: AtomicBool::new(false),
+            snip_mode: Mutex::new("vision".to_string()),
+            active_context: Mutex::new(None),
+            last_work_anchor: Mutex::new(None),
         }
     }
 }
@@ -97,7 +159,15 @@ pub fn settings_file_path() -> PathBuf {
 pub fn load_settings_from_disk() -> Option<RomSettings> {
     let path = settings_file_path();
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    // Merge with defaults gracefully so upgrading from v0.1 -> v1.0 never drops settings!
+    let mut val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let mut def = serde_json::to_value(RomSettings::default()).ok()?;
+    if let (Some(def_obj), Some(val_obj)) = (def.as_object_mut(), val.as_object_mut()) {
+        for (k, v) in val_obj.iter() {
+            def_obj.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::from_value(def).ok()
 }
 
 pub fn save_settings_to_disk(settings: &RomSettings) -> Result<(), String> {

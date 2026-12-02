@@ -514,6 +514,150 @@ unsafe fn has_active_session(
     false
 }
 
+/// Enumerates visible top-level windows across all 3-5 monitors returning (process_name, window_title).
+pub fn enumerate_visible_windows() -> Vec<(String, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible,
+        };
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            if title.trim().is_empty() {
+                return BOOL(1);
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut app_name = "unknown".to_string();
+            if pid != 0 {
+                if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = vec![0u16; 512];
+                    let mut size = pbuf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(pbuf.as_mut_ptr()),
+                        &mut size,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&pbuf[..size as usize]);
+                        if let Some(name) = full.rsplit(['\\', '/']).next() {
+                            app_name = name.to_string();
+                        }
+                    }
+                    let _ = CloseHandle(handle);
+                }
+            }
+
+            let vec_ptr = lparam.0 as *mut Vec<(String, String)>;
+            if !vec_ptr.is_null() {
+                (*vec_ptr).push((app_name, title));
+            }
+            BOOL(1)
+        }
+
+        let mut list: Vec<(String, String)> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut list as *mut _ as isize));
+        }
+        list
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Multi-Monitor Window Beacon: finds a matching window across 3-5 monitors, restores it,
+/// brings it to the foreground, and flashes its frame so your eyes immediately lock onto it.
+pub fn focus_window_beacon(query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, FlashWindowEx, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+            IsWindowVisible, SetForegroundWindow, ShowWindow, FLASHWINFO, FLASHW_ALL, SW_RESTORE,
+        };
+
+        struct SearchCtx {
+            needle: String,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            let title = String::from_utf16_lossy(&buf[..copied as usize]).to_lowercase();
+            let ctx = &mut *(lparam.0 as *mut SearchCtx);
+            if title.contains(&ctx.needle) {
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = SearchCtx {
+            needle,
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(find_proc), LPARAM(&mut ctx as *mut _ as isize));
+            if let Some(hwnd) = ctx.found {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                let mut fwi = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_ALL,
+                    uCount: 3,
+                    dwTimeout: 120,
+                };
+                let _ = FlashWindowEx(&mut fwi);
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = needle;
+        false
+    }
+}
+
 /// Ultra-lightweight Double-Copy (Ctrl+C twice within 650ms) detector using Win32 GetClipboardSequenceNumber().
 /// Runs at ~0% CPU, needs zero browser extensions, and works even with Cordon Screen-Capture Protection ON.
 pub fn spawn_double_copy_watcher(app: AppHandle) {

@@ -8,12 +8,18 @@ use crate::win32;
 
 const TRAY_ID: &str = "rom-tray";
 
-fn accent_for_state(state: &str) -> [u8; 4] {
+fn accent_for_state(state: &str, theme: &str) -> [u8; 4] {
     match state {
-        "alert" | "on_hold" => [255, 179, 71, 255],       // Warm Amber
-        "scanning" | "on_call" => [92, 225, 230, 255],    // Bright Cyan
-        "focus_sprint" => [167, 139, 250, 255],           // Calm Violet
-        _ => [107, 245, 197, 255],                        // Glowing Mint
+        "alert" | "on_hold" => [255, 179, 71, 255],
+        "scanning" | "on_call" | "thinking" => [92, 225, 230, 255],
+        "focus_sprint" => [167, 139, 250, 255],
+        _ => match theme {
+            "cyber_amber" => [255, 179, 71, 255],
+            "cobalt_noc" => [56, 189, 248, 255],
+            "synth_violet" => [167, 139, 250, 255],
+            "stealth_slate" => [203, 213, 225, 255],
+            _ => [107, 245, 197, 255],
+        },
     }
 }
 
@@ -44,11 +50,11 @@ fn fill_circle(rgba: &mut [u8], size: usize, cx: i32, cy: i32, r: i32, c: [u8; 4
     }
 }
 
-/// Renders a crisp 32x32 RGBA system tray icon tailored to the active mascot skin & state.
-pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
+/// Renders a crisp 32x32 RGBA system tray icon tailored to the active mascot skin, state & theme.
+pub fn render_tray_icon(skin: &str, state: &str, theme: &str) -> Image<'static> {
     let size: usize = 32;
     let mut rgba = vec![0u8; size * size * 4];
-    let accent = accent_for_state(state);
+    let accent = accent_for_state(state, theme);
     let dark = [24u8, 32, 38, 255];
     let sage = [139u8, 168, 154, 255];
     let cream = [233u8, 239, 231, 255];
@@ -56,7 +62,6 @@ pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
 
     match skin {
         "cyber_wizard" => {
-            // Pointy slate hat + dark visor + glowing mint eyes + cream beard
             for row in 0..14 {
                 let half = (row * 10) / 14 + 1;
                 fill_rect(&mut rgba, size, 16 - half, 2 + row, half * 2, 1, slate);
@@ -68,7 +73,6 @@ pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
             fill_rect(&mut rgba, size, 9, 25, 14, 5, cream);
         }
         "neo_clip" => {
-            // Sleek glowing horizontal paperclip capsule
             fill_rect(&mut rgba, size, 4, 10, 24, 12, cream);
             fill_rect(&mut rgba, size, 7, 13, 18, 6, dark);
             fill_rect(&mut rgba, size, 10, 15, 3, 2, accent);
@@ -77,13 +81,11 @@ pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
             fill_rect(&mut rgba, size, 4, 22, 24, 1, accent);
         }
         "stealth_orb" => {
-            // Minimal concentric telemetry ring
             fill_circle(&mut rgba, size, 16, 16, 13, slate);
             fill_circle(&mut rgba, size, 16, 16, 9, dark);
             fill_circle(&mut rgba, size, 16, 16, 5, accent);
         }
         "cyber_rover" => {
-            // Cute sage ears + rounded head + dark visor + glowing eyes
             fill_rect(&mut rgba, size, 3, 10, 5, 11, sage);
             fill_rect(&mut rgba, size, 24, 10, 5, 11, sage);
             fill_rect(&mut rgba, size, 7, 7, 18, 19, cream);
@@ -92,7 +94,6 @@ pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
             fill_rect(&mut rgba, size, 17, 14, 3, 3, accent);
         }
         "rack_mate" => {
-            // 1U server chassis + rack ears + OLED face + LED pips
             fill_rect(&mut rgba, size, 2, 9, 4, 14, slate);
             fill_rect(&mut rgba, size, 26, 9, 4, 14, slate);
             fill_rect(&mut rgba, size, 6, 8, 20, 16, dark);
@@ -104,7 +105,6 @@ pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
             fill_rect(&mut rgba, size, 23, 21, 2, 2, accent);
         }
         _ => {
-            // Rom Classic Pocket-CRT
             fill_rect(&mut rgba, size, 15, 2, 2, 5, sage);
             fill_circle(&mut rgba, size, 16, 3, 2, accent);
             fill_rect(&mut rgba, size, 4, 7, 24, 21, dark);
@@ -123,11 +123,11 @@ pub fn render_tray_icon(skin: &str, state: &str) -> Image<'static> {
 
 pub fn update_tray_visuals(app: &AppHandle) {
     let state_ref = app.state::<AppState>();
-    let skin = state_ref
+    let (skin, theme) = state_ref
         .settings
         .lock()
-        .map(|s| s.skin.clone())
-        .unwrap_or_else(|_| "rom_classic".to_string());
+        .map(|s| (s.skin.clone(), s.theme.clone()))
+        .unwrap_or_else(|_| ("rom_classic".to_string(), "mint_phosphor".to_string()));
     let mascot_state = state_ref
         .mascot_state
         .lock()
@@ -135,20 +135,23 @@ pub fn update_tray_visuals(app: &AppHandle) {
         .unwrap_or_else(|_| "idle".to_string());
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let icon = render_tray_icon(&skin, &mascot_state);
+        let icon = render_tray_icon(&skin, &mascot_state, &theme);
         let _ = tray.set_icon(Some(icon));
-        let tooltip = format!("Rom ({}) — {}", skin.replace('_', " "), mascot_state.replace('_', " "));
+        let tooltip = format!(
+            "Rom v{} ({}) — {}",
+            env!("CARGO_PKG_VERSION"),
+            skin.replace('_', " "),
+            mascot_state.replace('_', " ")
+        );
         let _ = tray.set_tooltip(Some(tooltip));
     }
 }
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
-    let toggle_item = MenuItem::with_id(app, "toggle_mascot", "Show / Hide Rom (Ctrl+Shift+Space)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let hud_item = MenuItem::with_id(app, "open_hud", "Open Command HUD", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Shift+X)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let toggle_item = MenuItem::with_id(app, "toggle_mascot", "Show / Hide Rom (Ctrl+Shift+Space)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let hud_item = MenuItem::with_id(app, "open_hud", "Open Focus Radar HUD", true, None::<&str>).map_err(|e| e.to_string())?;
+    let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Shift+X)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let dump_item = MenuItem::with_id(app, "brain_dump", "Voice Brain-Dump (Ctrl+Alt+V)", true, None::<&str>).map_err(|e| e.to_string())?;
 
     let skin_rom = MenuItem::with_id(app, "skin:rom_classic", "1. Rom Classic (Pocket-CRT)", true, None::<&str>).map_err(|e| e.to_string())?;
     let skin_wiz = MenuItem::with_id(app, "skin:cyber_wizard", "2. SysWizard (Cyber Merlin)", true, None::<&str>).map_err(|e| e.to_string())?;
@@ -156,43 +159,54 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let skin_rov = MenuItem::with_id(app, "skin:cyber_rover", "4. Cyber Rover (Bot Pup)", true, None::<&str>).map_err(|e| e.to_string())?;
     let skin_orb = MenuItem::with_id(app, "skin:stealth_orb", "Bonus: Stealth Orb (Minimal)", true, None::<&str>).map_err(|e| e.to_string())?;
     let skin_rack = MenuItem::with_id(app, "skin:rack_mate", "Bonus: RackMate (1U Server)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let skins_menu = Submenu::with_items(app, "Mascot Skin Pack", true, &[&skin_rom, &skin_wiz, &skin_clip, &skin_rov, &skin_orb, &skin_rack]).map_err(|e| e.to_string())?;
 
-    let skins_menu = Submenu::with_items(
-        app,
-        "Mascot Skin Pack",
-        true,
-        &[&skin_rom, &skin_wiz, &skin_clip, &skin_rov, &skin_orb, &skin_rack],
-    )
-    .map_err(|e| e.to_string())?;
+    let th_mint = MenuItem::with_id(app, "theme:mint_phosphor", "Mint Phosphor (Default)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_amber = MenuItem::with_id(app, "theme:cyber_amber", "Cyber Amber (Warm Terminal)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_cobalt = MenuItem::with_id(app, "theme:cobalt_noc", "Cobalt NOC (Electric Blue)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_violet = MenuItem::with_id(app, "theme:synth_violet", "Synth Violet (Cozy Lo-Fi)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let th_slate = MenuItem::with_id(app, "theme:stealth_slate", "Stealth Slate (Monochrome)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let themes_menu = Submenu::with_items(app, "HUD Color Theme", true, &[&th_mint, &th_amber, &th_cobalt, &th_violet, &th_slate]).map_err(|e| e.to_string())?;
 
     let vis_always = MenuItem::with_id(app, "vis:always", "Always Visible", true, None::<&str>).map_err(|e| e.to_string())?;
     let vis_peek = MenuItem::with_id(app, "vis:auto_peek", "Auto-Peek (Focus Friendly)", true, None::<&str>).map_err(|e| e.to_string())?;
     let vis_hidden = MenuItem::with_id(app, "vis:hidden", "Hidden in Tray", true, None::<&str>).map_err(|e| e.to_string())?;
-    let vis_menu = Submenu::with_items(app, "Visibility Mode", true, &[&vis_always, &vis_peek, &vis_hidden])
-        .map_err(|e| e.to_string())?;
+    let vis_menu = Submenu::with_items(app, "Visibility Mode", true, &[&vis_always, &vis_peek, &vis_hidden]).map_err(|e| e.to_string())?;
 
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Rom", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let update_item = MenuItem::with_id(app, "check_updates", "Check for Updates...", true, None::<&str>).map_err(|e| e.to_string())?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Rom", true, None::<&str>).map_err(|e| e.to_string())?;
 
     let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
 
     let menu = Menu::with_items(
         app,
-        &[&toggle_item, &hud_item, &snip_item, &sep1, &skins_menu, &vis_menu, &sep2, &quit_item],
+        &[
+            &toggle_item,
+            &hud_item,
+            &snip_item,
+            &dump_item,
+            &sep1,
+            &skins_menu,
+            &themes_menu,
+            &vis_menu,
+            &sep2,
+            &update_item,
+            &quit_item,
+        ],
     )
     .map_err(|e| e.to_string())?;
 
     let state_ref = app.state::<AppState>();
-    let initial_skin = state_ref
+    let (initial_skin, initial_theme) = state_ref
         .settings
         .lock()
-        .map(|s| s.skin.clone())
-        .unwrap_or_else(|_| "rom_classic".to_string());
+        .map(|s| (s.skin.clone(), s.theme.clone()))
+        .unwrap_or_else(|_| ("rom_classic".to_string(), "mint_phosphor".to_string()));
 
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(render_tray_icon(&initial_skin, "idle"))
-        .tooltip("Rom — Local MSP Companion")
+        .icon(render_tray_icon(&initial_skin, "idle", &initial_theme))
+        .tooltip(format!("Rom v{} — Local MSP Companion", env!("CARGO_PKG_VERSION")))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -211,13 +225,30 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             if id == "toggle_mascot" {
                 crate::toggle_mascot_and_hud(app);
             } else if id == "open_hud" {
-                let _ = win32::show_hud_anchored(app, Some("shrink"));
+                let _ = win32::show_hud_anchored(app, Some("radar"));
             } else if id == "region_snip" {
+                if let Ok(mut m) = app.state::<AppState>().snip_mode.lock() {
+                    *m = "vision".to_string();
+                }
                 let _ = win32::open_snip_overlay(app);
+            } else if id == "brain_dump" {
+                let _ = win32::show_hud_anchored(app, Some("radar"));
+                let _ = app.emit("rom://trigger-brain-dump", true);
+            } else if id == "check_updates" {
+                let _ = win32::show_hud_anchored(app, Some("settings"));
+                let _ = app.emit("rom://trigger-update-check", true);
             } else if let Some(skin) = id.strip_prefix("skin:") {
                 let st = app.state::<AppState>();
                 if let Ok(mut settings) = st.settings.lock() {
                     settings.skin = skin.to_string();
+                    let _ = save_settings_to_disk(&settings);
+                    let _ = app.emit("rom://settings-updated", settings.clone());
+                }
+                update_tray_visuals(app);
+            } else if let Some(theme) = id.strip_prefix("theme:") {
+                let st = app.state::<AppState>();
+                if let Ok(mut settings) = st.settings.lock() {
+                    settings.theme = theme.to_string();
                     let _ = save_settings_to_disk(&settings);
                     let _ = app.emit("rom://settings-updated", settings.clone());
                 }

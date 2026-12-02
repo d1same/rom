@@ -1,12 +1,17 @@
-import React, { useState } from "react";
-import { Check, Copy, MessageSquareText, Sparkles } from "lucide-react";
-import type { ReplyTone, RomSettings } from "../../types/rom";
-import { buildHaloReplySystemPrompt, sanitizeCliches } from "../../lib/prompts";
+import React, { useMemo, useState } from "react";
+import { AlertTriangle, Check, Copy, MessageSquareText, Sparkles } from "lucide-react";
+import type { ActiveWindowContext, ReplyTone, RomSettings } from "../../types/rom";
+import {
+  buildHaloReplySystemPrompt,
+  detectWrongClientMismatch,
+  sanitizeCliches,
+} from "../../lib/prompts";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { askOllamaStream, copyToClipboard, onRomEvent } from "../../lib/tauriApi";
 
 interface Props {
   settings: RomSettings;
+  activeContext: ActiveWindowContext | null;
   onSecretDetected: (kind: string | null) => void;
 }
 
@@ -16,13 +21,26 @@ const TONE_OPTIONS: { id: ReplyTone; label: string; hint: string }[] = [
   { id: "internal_note", label: "Internal Tech Note", hint: "Bulleted Halo PSA facts" },
 ];
 
-export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) => {
+export const HaloReplyTab: React.FC<Props> = ({
+  settings,
+  activeContext,
+  onSecretDetected,
+}) => {
   const [context, setContext] = useState("");
   const [tone, setTone] = useState<ReplyTone>("quick_casual");
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Wrong-Client / Wrong-Tenant Guardrail!
+  const clientWarning = useMemo(() => {
+    const activeClient = activeContext?.detectedClient ?? null;
+    return (
+      detectWrongClientMismatch(draft, activeClient, settings.knownClients) ||
+      detectWrongClientMismatch(context, activeClient, settings.knownClients)
+    );
+  }, [draft, context, activeContext, settings.knownClients]);
 
   const generateDraft = async () => {
     if (!context.trim()) return;
@@ -62,6 +80,18 @@ export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) =>
 
   return (
     <div className="space-y-3">
+      {/* Wrong-Client / Wrong-Tenant Guardrail Alert */}
+      {clientWarning && (
+        <div className="rounded-xl border border-rose-500/55 bg-rose-500/15 p-3 flex items-start gap-2 text-xs text-rose-200">
+          <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+          <div>
+            <strong>Wrong-Client Guardrail!</strong> Your active window looks like{" "}
+            <span className="underline font-bold">{clientWarning.activeClient}</span>, but this reply mentions{" "}
+            <span className="underline font-bold text-amber-200">{clientWarning.mismatchedClient}</span>. Double-check your Cordon tenant before pasting!
+          </div>
+        </div>
+      )}
+
       {/* Tone Dial */}
       <div className="grid grid-cols-3 gap-1.5">
         {TONE_OPTIONS.map((t) => (
@@ -71,7 +101,7 @@ export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) =>
             title={t.hint}
             className={`rounded-lg px-2 py-2 text-[11px] font-semibold border transition cursor-pointer ${
               tone === t.id
-                ? "bg-emerald-400/15 border-emerald-400/50 text-emerald-200"
+                ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
                 : "bg-[#13191f] border-slate-700/70 text-slate-400 hover:text-slate-200"
             }`}
           >
@@ -85,7 +115,7 @@ export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) =>
         onChange={(e) => setContext(e.target.value)}
         rows={3}
         placeholder="Rough brain-dump or client message (e.g. 'fixed print spooler on DC2, cleared stuck queue, ask Sarah to test printing again')..."
-        className="w-full rounded-xl bg-[#13191f] border border-slate-700/80 focus:border-emerald-400/60 focus:outline-none p-3 text-xs text-slate-100 placeholder:text-slate-500 resize-none select-text"
+        className="w-full rounded-xl bg-[#13191f] border border-slate-700/80 focus:border-[var(--rom-accent)] focus:outline-none p-3 text-xs text-slate-100 placeholder:text-slate-500 resize-none select-text"
       />
 
       <div className="flex items-center justify-between gap-2">
@@ -97,7 +127,7 @@ export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) =>
         <button
           disabled={loading || !context.trim()}
           onClick={() => void generateDraft()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-45 text-slate-950 font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--rom-accent)] hover:brightness-110 disabled:opacity-45 text-slate-950 font-semibold px-3.5 py-1.5 text-xs transition cursor-pointer"
         >
           <Sparkles className="w-3.5 h-3.5" />
           {loading ? "Drafting..." : "Draft Human Reply"}
@@ -111,9 +141,9 @@ export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) =>
       )}
 
       {draft && (
-        <div className="rounded-xl border border-emerald-400/30 bg-[#121920] p-3 space-y-2">
+        <div className="rounded-xl border border-[var(--rom-border)] bg-[#121920] p-3 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--rom-accent)]">
               <MessageSquareText className="w-3.5 h-3.5" />
               Ready for Halo (Never Auto-Sends)
             </span>
@@ -123,7 +153,7 @@ export const HaloReplyTab: React.FC<Props> = ({ settings, onSecretDetected }) =>
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1600);
               }}
-              className="inline-flex items-center gap-1 rounded-lg bg-emerald-400/20 hover:bg-emerald-400/30 border border-emerald-400/40 px-2.5 py-1 text-xs font-semibold text-emerald-200 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--rom-accent-soft)] border border-[var(--rom-border)] px-2.5 py-1 text-xs font-semibold text-[var(--rom-accent)] cursor-pointer"
             >
               {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? "Copied!" : "1-Click Copy"}

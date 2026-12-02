@@ -1,4 +1,4 @@
-name: Build Windows Installer (.exe / .msi)
+name: Build & Auto-Release Windows Installer (.exe / .msi)
 
 on:
   push:
@@ -35,6 +35,27 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Compute automatic release version for In-App Auto-Updater
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+            $tag = "${{ github.ref_name }}"
+          } else {
+            # Every push to main gets a monotonically increasing version (1.0.<run_number>)
+            # so installed copies of Rom automatically detect & install updates in-app!
+            $ver = "1.0.${{ github.run_number }}"
+            $tag = "v$ver"
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Building Rom $tag (semver: $ver)"
+
+          (Get-Content package.json) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content package.json
+          (Get-Content src-tauri/tauri.conf.json) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" | Set-Content src-tauri/tauri.conf.json
+          (Get-Content src-tauri/Cargo.toml) -replace '^version = "[^"]+"', "version = `"$ver`"" | Set-Content src-tauri/Cargo.toml
+
       - name: Type-check & build frontend
         run: npm run build
 
@@ -43,16 +64,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: "Rom ${{ github.ref_name }}"
-          releaseBody: "Local-first, ADHD-friendly MSP AI Desktop Companion for Windows 11. Download the `.exe` (recommended) or `.msi` installer below."
+          tagName: ${{ github.event_name == 'push' && steps.version.outputs.tag || '' }}
+          releaseName: "Rom ${{ steps.version.outputs.tag }}"
+          releaseBody: |
+            ## Rom ${{ steps.version.outputs.tag }} — Local-First, ADHD-Friendly MSP AI Companion (Windows 11)
+
+            - **First-time install:** Download and run `Rom_*_x64-setup.exe` below (current-user install, no admin UAC required).
+            - **Already installed?** Rom checks GitHub Releases automatically and installs updates inside the app!
+            - **Local AI:** Install [Ollama](https://ollama.com) and run `ollama pull qwen3.5:4b` (or `gemma4:e2b`).
           releaseDraft: false
           prerelease: false
 
       - name: Upload Windows installers as build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rom-windows-installers
+          name: rom-windows-installers-${{ steps.version.outputs.tag }}
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi

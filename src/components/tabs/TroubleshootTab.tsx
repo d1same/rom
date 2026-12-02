@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  Archive,
   CheckCircle2,
   HelpCircle,
   Play,
@@ -14,7 +15,12 @@ import {
   parseTroubleshootJson,
 } from "../../lib/prompts";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
-import { askOllamaStream, setMascotState, speakText } from "../../lib/tauriApi";
+import {
+  askOllamaStream,
+  saveFixVaultEntry,
+  setMascotState,
+  speakText,
+} from "../../lib/tauriApi";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 
 interface Props {
@@ -27,6 +33,7 @@ export const TroubleshootTab: React.FC<Props> = ({ onSecretDetected }) => {
   const [followUpNote, setFollowUpNote] = useState("");
   const [loading, setLoading] = useState(false);
   const [solved, setSolved] = useState(false);
+  const [vaulted, setVaulted] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const currentStep = steps[steps.length - 1] ?? null;
@@ -144,19 +151,44 @@ export const TroubleshootTab: React.FC<Props> = ({ onSecretDetected }) => {
           </div>
 
           {solved ? (
-            <div className="rounded-xl border border-emerald-400/45 bg-emerald-500/12 p-4 text-center space-y-2">
+            <div className="rounded-xl border border-emerald-400/45 bg-emerald-500/12 p-4 text-center space-y-2.5">
               <div className="text-sm font-bold text-emerald-300">
                 Nice work! Issue resolved on Step {currentStep.stepNumber}.
               </div>
               <p className="text-xs text-slate-300">
-                Ready to draft a clean Halo note in the <strong>Halo Reply</strong> tab?
+                Save this fix to your local Fix Vault so Rom surfaces it automatically next time!
               </p>
-              <button
-                onClick={resetSession}
-                className="rounded-lg bg-emerald-400/20 hover:bg-emerald-400/30 border border-emerald-400/40 px-3 py-1.5 text-xs font-medium text-emerald-200 cursor-pointer"
-              >
-                Start Another Ticket
-              </button>
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  disabled={vaulted}
+                  onClick={async () => {
+                    await saveFixVaultEntry({
+                      title: currentStep.title,
+                      symptom,
+                      rootCause: currentStep.whyThisStep,
+                      resolution: [currentStep.instruction, currentStep.command]
+                        .filter(Boolean)
+                        .join("\n\n"),
+                      errorCodes: "",
+                      tags: "troubleshooter",
+                    });
+                    setVaulted(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 text-slate-950 disabled:opacity-60 px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  {vaulted ? "Saved to Fix Vault!" : "Remember This Fix"}
+                </button>
+                <button
+                  onClick={() => {
+                    setVaulted(false);
+                    resetSession();
+                  }}
+                  className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
+                >
+                  New Ticket
+                </button>
+              </div>
             </div>
           ) : (
             <div className="rounded-xl border border-emerald-400/30 bg-[#141c23] p-3.5 space-y-3">

@@ -1,20 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActiveWindowContext,
+  AudioStreamTelemetry,
+  CallThreadRecord,
+  ContextAnchor,
+  DailyRecap,
+  FixVaultEntry,
+  FocusRadarItem,
   HardwareProfile,
   MascotState,
   OllamaStatus,
   RomSettings,
+  UpdateInfo,
   VoiceStatus,
+  WindowInspection,
 } from "../types/rom";
 
 export const DEFAULT_SETTINGS: RomSettings = {
   skin: "rom_classic",
+  theme: "mint_phosphor",
   mascotSize: 136,
   visibilityMode: "always",
   stealthOnScreenShare: true,
   toggleHotkey: "Ctrl+Shift+Space",
   snipHotkey: "Ctrl+Shift+X",
+  brainDumpHotkey: "Ctrl+Alt+V",
   doubleCopyEnabled: true,
   clipboardSecretAutoClearSec: 30,
   ollamaUrl: "http://127.0.0.1:11434",
@@ -27,6 +38,14 @@ export const DEFAULT_SETTINGS: RomSettings = {
   voiceAutoMuteOnCall: true,
   voiceSpeed: 1.05,
   userStyleSamples: [],
+  knownClients: [],
+  rabbitHoleMinutes: 25,
+  focusSprintMinutes: 25,
+  toastWatcherEnabled: true,
+  teamsWatcherEnabled: true,
+  autoCheckUpdates: true,
+  githubUpdateToken: "",
+  pinnedOcrZone: null,
   cloudFallbackEnabled: false,
   monitorAnchor: null,
 };
@@ -45,12 +64,14 @@ export async function updateSettings(newSettings: RomSettings): Promise<RomSetti
   return invoke<RomSettings>("update_settings", { newSettings });
 }
 
-export async function setMascotState(
-  mascotState: MascotState,
-  alertCount?: number
-): Promise<void> {
+export async function setMascotState(mascotState: MascotState, alertCount?: number): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("set_mascot_state", { mascotState, alertCount: alertCount ?? null });
+}
+
+export async function setFocusSprintActive(active: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_focus_sprint_active", { active });
 }
 
 export async function toggleHud(tab?: string): Promise<boolean> {
@@ -68,14 +89,47 @@ export async function saveMascotPosition(): Promise<void> {
   await invoke("save_mascot_position");
 }
 
+export async function focusWindowBeacon(query: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("focus_window_beacon", { query });
+}
+
+export async function getActiveContext(): Promise<ActiveWindowContext | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ActiveWindowContext | null>("get_active_context");
+}
+
+export async function getContextAnchor(): Promise<ContextAnchor | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ContextAnchor | null>("get_context_anchor");
+}
+
+export async function clearContextAnchor(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("clear_context_anchor");
+}
+
+export async function inspectTargetWindow(delayMs = 3000): Promise<WindowInspection> {
+  if (!isTauriRuntime()) {
+    return {
+      appName: "cordon.exe",
+      windowTitle: "[Contoso] Ticket #4821 — HaloPSA",
+      detectedClient: "Contoso",
+      detectedTicket: "#4821",
+      rawTokens: ["Contoso", "Ticket #4821", "HaloPSA"],
+    };
+  }
+  return invoke<WindowInspection>("inspect_target_window", { delayMs });
+}
+
 export async function getHardwareProfile(): Promise<HardwareProfile> {
   if (!isTauriRuntime()) {
     return {
       totalRamGb: 16,
       availableRamGb: 7.4,
       cpuCores: 8,
-      recommendedModel: "gemma4:e2b",
-      recommendedReason: "16 GB RAM workstation — Gemma 4 E2B (~2.5 GB Q4) keeps Cordon & Teams smooth.",
+      recommendedModel: "qwen3.5:4b",
+      recommendedReason: "16 GB RAM workstation — Qwen 3.5 4B (~2.7 GB Q4, native vision) keeps Cordon & Teams smooth.",
       ramGuardrailWarning: null,
     };
   }
@@ -87,8 +141,8 @@ export async function checkOllamaStatus(): Promise<OllamaStatus> {
     return {
       reachable: false,
       installedModels: [],
-      activeModel: "gemma4:e2b",
-      error: "Running in browser preview mode (no local Tauri backend).",
+      activeModel: "qwen3.5:4b",
+      error: "Running in browser preview mode.",
     };
   }
   return invoke<OllamaStatus>("check_ollama_status");
@@ -102,7 +156,7 @@ export async function askOllamaStream(params: {
   forceBypassRamGuard?: boolean;
 }): Promise<string> {
   if (!isTauriRuntime()) {
-    return "Preview mode: start Rom via Tauri to query local Ollama (`gemma4:e2b`).";
+    return "Preview mode: start Rom on Windows 11 with Ollama running locally.";
   }
   return invoke<string>("ask_ollama_stream", {
     requestId: params.requestId,
@@ -118,17 +172,12 @@ export async function unloadOllamaModel(): Promise<void> {
   await invoke("unload_ollama_model");
 }
 
-export async function startRegionSnip(): Promise<void> {
+export async function startRegionSnip(mode: "vision" | "pin_ocr" = "vision"): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("start_region_snip");
+  await invoke("start_region_snip", { mode });
 }
 
-export async function completeRegionSnip(
-  x: number,
-  y: number,
-  width: number,
-  height: number
-): Promise<void> {
+export async function completeRegionSnip(x: number, y: number, width: number, height: number): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("complete_region_snip", { x, y, width, height });
 }
@@ -138,6 +187,124 @@ export async function cancelRegionSnip(): Promise<void> {
   await invoke("cancel_region_snip");
 }
 
+// === RADAR ===
+export async function listRadarItems(includeCompleted = false): Promise<FocusRadarItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<FocusRadarItem[]>("list_radar_items", { includeCompleted });
+}
+
+export async function addRadarItem(params: {
+  title: string;
+  detail?: string;
+  urgency?: "urgent" | "normal" | "promise";
+  source?: string;
+  client?: string;
+  ticketId?: string;
+  windowHint?: string;
+}): Promise<FocusRadarItem> {
+  return invoke<FocusRadarItem>("add_radar_item", {
+    title: params.title,
+    detail: params.detail ?? "",
+    urgency: params.urgency ?? "normal",
+    source: params.source ?? "manual",
+    client: params.client ?? null,
+    ticketId: params.ticketId ?? null,
+    windowHint: params.windowHint ?? null,
+  });
+}
+
+export async function completeRadarItem(id: number, completed: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("complete_radar_item", { id, completed });
+}
+
+export async function deleteRadarItem(id: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("delete_radar_item", { id });
+}
+
+// === PERSONAL FIX VAULT ===
+export async function saveFixVaultEntry(params: {
+  title: string;
+  symptom: string;
+  rootCause: string;
+  resolution: string;
+  errorCodes: string;
+  tags: string;
+}): Promise<FixVaultEntry> {
+  return invoke<FixVaultEntry>("save_fix_vault_entry", params);
+}
+
+export async function searchFixVault(query: string, limit = 15): Promise<FixVaultEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<FixVaultEntry[]>("search_fix_vault", { query, limit });
+}
+
+export async function incrementFixReused(id: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("increment_fix_reused", { id });
+}
+
+export async function deleteFixVaultEntry(id: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("delete_fix_vault_entry", { id });
+}
+
+// === EOD RECAP & CALL THREADS ===
+export async function getDailyRecap(date?: string): Promise<DailyRecap> {
+  if (!isTauriRuntime()) {
+    return {
+      date: new Date().toISOString().slice(0, 10),
+      entries: [],
+      haloMarkdown: "No entries in preview mode.",
+      ticketsCompleted: 0,
+      callsHandled: 0,
+      fixesVaulted: 0,
+      totalTrackedMinutes: 0,
+    };
+  }
+  return invoke<DailyRecap>("get_daily_recap", { date: date ?? null });
+}
+
+export async function listCallThreads(): Promise<CallThreadRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CallThreadRecord[]>("list_call_threads");
+}
+
+export async function startManualCallThread(
+  callerLabel: string,
+  isMeeting: boolean,
+  client?: string
+): Promise<CallThreadRecord> {
+  return invoke<CallThreadRecord>("start_manual_call_thread", {
+    callerLabel,
+    isMeeting,
+    client: client ?? null,
+  });
+}
+
+export async function setCallThreadStatus(params: {
+  id: number;
+  transcriptNotes: string;
+  summary: string;
+  promises: string[];
+  haloNote: string;
+  durationSec: number;
+  status?: "active" | "on_hold" | "ended";
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_call_thread_status", {
+    id: params.id,
+    transcriptNotes: params.transcriptNotes,
+    summary: params.summary,
+    promises: params.promises,
+    haloNote: params.haloNote,
+    durationSec: params.durationSec,
+    status: params.status ?? null,
+  });
+}
+
+// === VOICE, AUDIO & CLIPBOARD ===
 export async function getVoiceStatus(): Promise<VoiceStatus> {
   if (!isTauriRuntime()) {
     return {
@@ -161,9 +328,46 @@ export async function stopSpeaking(): Promise<void> {
   await invoke("stop_speaking");
 }
 
+export async function setRamCallMonitor(enable: boolean): Promise<AudioStreamTelemetry> {
+  if (!isTauriRuntime()) {
+    return { active: enable, ramOnlyBufferKb: 0, micActive: false, remoteLoopbackActive: false };
+  }
+  return invoke<AudioStreamTelemetry>("set_ram_call_monitor", { enable });
+}
+
+export async function captureVoiceBrainDump(): Promise<string> {
+  return invoke<string>("capture_voice_brain_dump");
+}
+
 export async function clearClipboardNow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("clear_clipboard_now");
+}
+
+// === IN-APP AUTO-UPDATER ===
+export async function checkForUpdates(): Promise<UpdateInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: "1.0.0",
+      latestVersion: "1.0.0",
+      updateAvailable: false,
+      releaseNotes: "Preview mode",
+      downloadUrl: null,
+      assetName: null,
+      releasePageUrl: "https://github.com/d1same/rom/releases",
+    };
+  }
+  return invoke<UpdateInfo>("check_for_updates");
+}
+
+export async function installUpdate(downloadUrl: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("install_update", { downloadUrl });
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) return "1.0.0";
+  return invoke<string>("get_app_version");
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
