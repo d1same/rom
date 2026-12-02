@@ -48,6 +48,16 @@ pub struct ContextAnchor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RecentActivityItem {
+    pub app_name: String,
+    pub window_title: String,
+    pub client: Option<String>,
+    pub ticket_id: Option<String>,
+    pub seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RomSettings {
     pub skin: String,
     pub theme: String, // "obsidian_sage" | "carbon_amber" | "nordic_slate" | "espresso_copper" | "monochrome_ink" | "paper_light"
@@ -77,6 +87,7 @@ pub struct RomSettings {
     pub stt_windows_locale: String, // "auto" | "en-US" | "en-GB" | "en-AU" | "en-IN" | "en-CA"
     pub memory_enabled: bool,
     pub memory_auto_learn: bool,
+    pub auto_web_search: bool,
     pub user_style_samples: Vec<String>,
     pub known_clients: Vec<String>,
     pub rabbit_hole_minutes: u32,
@@ -121,6 +132,7 @@ impl Default for RomSettings {
             stt_windows_locale: "auto".to_string(),
             memory_enabled: true,
             memory_auto_learn: true,
+            auto_web_search: true,
             user_style_samples: Vec::new(),
             known_clients: Vec::new(),
             rabbit_hole_minutes: 25,
@@ -146,6 +158,7 @@ pub struct AppState {
     pub snip_mode: Mutex<String>, // "vision" | "pin_ocr"
     pub active_context: Mutex<Option<ActiveWindowContext>>,
     pub last_work_anchor: Mutex<Option<ContextAnchor>>,
+    pub recent_activity: Mutex<Vec<RecentActivityItem>>,
 }
 
 impl AppState {
@@ -161,6 +174,7 @@ impl AppState {
             snip_mode: Mutex::new("vision".to_string()),
             active_context: Mutex::new(None),
             last_work_anchor: Mutex::new(None),
+            recent_activity: Mutex::new(Vec::new()),
         }
     }
 }

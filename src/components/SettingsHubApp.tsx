@@ -844,6 +844,21 @@ export const SettingsHubApp: React.FC = () => {
                     </select>
                   </div>
 
+                  <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--rom-border)] cursor-pointer">
+                    <div>
+                      <div className="font-medium">Auto Live Web Search</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                        Automatically searches the web for error codes, KBs, CVEs, docs &amp; current info (redacts secrets first)
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.autoWebSearch}
+                      onChange={(e) => void patch({ autoWebSearch: e.target.checked })}
+                      className="accent-emerald-400 w-4 h-4 cursor-pointer shrink-0"
+                    />
+                  </label>
+
                   {modelProgress && !modelProgress.done && !modelProgress.error && (
                     <div className="space-y-1 pt-1">
                       <div className="flex justify-between text-[10px]">

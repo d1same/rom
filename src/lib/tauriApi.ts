@@ -19,6 +19,7 @@ import type {
   MonitorInfo,
   NetDiagResult,
   OllamaStatus,
+  RecentActivityItem,
   RomSettings,
   SttStatus,
   UpdateInfo,
@@ -56,6 +57,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   sttWindowsLocale: "auto",
   memoryEnabled: true,
   memoryAutoLearn: true,
+  autoWebSearch: true,
   userStyleSamples: [],
   knownClients: [],
   rabbitHoleMinutes: 25,
@@ -149,11 +151,36 @@ export async function hideThoughtCloud(): Promise<void> {
 }
 
 export async function acceptThoughtCloud(
-  mode: "shrink" | "reply" | "fix",
+  mode: "shrink" | "reply" | "fix" | "ask",
   text: string
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("accept_thought_cloud", { mode, text });
+}
+
+export async function getRecentActivity(): Promise<RecentActivityItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RecentActivityItem[]>("get_recent_activity");
+}
+
+export async function getActiveAlertCount(): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("get_active_alert_count");
+}
+
+export async function completeAllRadarItems(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("complete_all_radar_items");
+}
+
+export async function openNotificationApp(appHint: string, title?: string): Promise<string> {
+  if (!isTauriRuntime()) return `Opened ${appHint}`;
+  return invoke<string>("open_notification_app", { appHint, title: title ?? null });
+}
+
+export async function fetchWebSnippet(url: string): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("fetch_web_snippet", { url });
 }
 
 export async function saveMascotPosition(): Promise<void> {

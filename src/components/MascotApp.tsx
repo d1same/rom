@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { MascotState, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  getActiveAlertCount,
   getSettings,
   hideQuickMenu,
   isTauriRuntime,
@@ -23,6 +24,7 @@ export const MascotApp: React.FC = () => {
 
   useEffect(() => {
     void getSettings().then(setSettings);
+    void getActiveAlertCount().then(setAlertCount);
 
     const unlisteners: Array<() => void> = [];
     void onRomEvent<RomSettings>("rom://settings-updated", setSettings).then((u) =>

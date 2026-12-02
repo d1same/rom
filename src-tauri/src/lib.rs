@@ -13,7 +13,8 @@ mod voice;
 mod win32;
 
 use state::{
-    save_settings_to_disk, ActiveWindowContext, AppState, ContextAnchor, PinnedOcrZone, RomSettings,
+    save_settings_to_disk, ActiveWindowContext, AppState, ContextAnchor, PinnedOcrZone,
+    RecentActivityItem, RomSettings,
 };
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
@@ -283,6 +284,7 @@ fn accept_thought_cloud(
     let tab = match mode.as_str() {
         "reply" => "reply",
         "fix" => "fix",
+        "ask" => "chat",
         _ => "shrink",
     };
     win32::show_hud_anchored(&app, Some(tab))?;
@@ -290,10 +292,24 @@ fn accept_thought_cloud(
         "rom://double-copy",
         win32::DoubleCopyEvent {
             text,
-            mode: Some(tab.to_string()),
+            mode: Some(if mode == "ask" { "ask".to_string() } else { tab.to_string() }),
         },
     );
     Ok(())
+}
+
+#[tauri::command]
+fn get_recent_activity(state: tauri::State<'_, AppState>) -> Vec<RecentActivityItem> {
+    state
+        .recent_activity
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_active_alert_count() -> u32 {
+    db::count_active_radar()
 }
 
 #[tauri::command]
@@ -615,21 +631,56 @@ fn add_radar_item(
     Ok(item)
 }
 
+fn sync_alert_count_and_state(app: &AppHandle) -> u32 {
+    let cnt = db::count_active_radar();
+    if let Ok(mut c) = app.state::<AppState>().alert_count.lock() {
+        *c = cnt;
+    }
+    if cnt == 0 {
+        let restore = if app
+            .state::<AppState>()
+            .focus_sprint_active
+            .load(Ordering::Relaxed)
+        {
+            "focus_sprint"
+        } else {
+            "idle"
+        };
+        let mut changed = false;
+        if let Ok(mut ms) = app.state::<AppState>().mascot_state.lock() {
+            if *ms == "alert" {
+                *ms = restore.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = app.emit("rom://mascot-state", restore);
+        }
+    }
+    let _ = app.emit("rom://alert-count", cnt);
+    let _ = app.emit("rom://radar-updated", cnt);
+    tray::update_tray_visuals(app);
+    cnt
+}
+
 #[tauri::command]
 fn complete_radar_item(app: AppHandle, id: i64, completed: bool) -> Result<(), String> {
     db::complete_radar_item(id, completed)?;
-    let cnt = db::count_active_radar();
-    let _ = app.emit("rom://alert-count", cnt);
-    let _ = app.emit("rom://radar-updated", cnt);
+    sync_alert_count_and_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn complete_all_radar_items(app: AppHandle) -> Result<(), String> {
+    db::complete_all_radar_items()?;
+    sync_alert_count_and_state(&app);
     Ok(())
 }
 
 #[tauri::command]
 fn delete_radar_item(app: AppHandle, id: i64) -> Result<(), String> {
     db::delete_radar_item(id)?;
-    let cnt = db::count_active_radar();
-    let _ = app.emit("rom://alert-count", cnt);
-    let _ = app.emit("rom://radar-updated", cnt);
+    sync_alert_count_and_state(&app);
     Ok(())
 }
 
@@ -904,6 +955,16 @@ async fn web_search(query: String, max_results: Option<usize>) -> Result<actions
 }
 
 #[tauri::command]
+async fn fetch_web_snippet(url: String) -> Result<String, String> {
+    actions::fetch_web_snippet(&url).await
+}
+
+#[tauri::command]
+fn open_notification_app(app_hint: String, title: Option<String>) -> Result<String, String> {
+    actions::open_notification_app(&app_hint, title.as_deref())
+}
+
+#[tauri::command]
 fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
     actions::launch_app_or_tool(&query)
 }
@@ -1101,6 +1162,8 @@ pub fn run() {
             hide_all_to_tray,
             hide_thought_cloud,
             accept_thought_cloud,
+            get_recent_activity,
+            get_active_alert_count,
             save_mascot_position,
             focus_window_beacon,
             get_active_context,
@@ -1120,6 +1183,7 @@ pub fn run() {
             list_radar_items,
             add_radar_item,
             complete_radar_item,
+            complete_all_radar_items,
             delete_radar_item,
             save_fix_vault_entry,
             search_fix_vault,
@@ -1151,6 +1215,8 @@ pub fn run() {
             install_update,
             get_app_version,
             web_search,
+            fetch_web_snippet,
+            open_notification_app,
             launch_app_or_tool,
             control_teams_call,
             run_safe_net_diag,

@@ -261,6 +261,12 @@ pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
     // Emit live multi-monitor awareness update whenever Rom is dragged across monitors!
     let monitors = list_monitors_with_context(app);
     let _ = app.emit("rom://monitors-updated", monitors.clone());
+    // Keep HUD snug beside Rom if the user drags Rom while HUD is open
+    if let Some(hud) = app.get_webview_window("hud") {
+        if hud.is_visible().unwrap_or(false) {
+            anchor_hud_near_mascot(app, &mascot, &hud);
+        }
+    }
     if prev_monitor.as_deref() != Some(m_name.as_str()) {
         if let Some(curr) = monitors.into_iter().find(|m| m.has_rom) {
             let preview = curr
@@ -274,6 +280,9 @@ pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
                     title: format!("Now watching {}", curr.label),
                     preview,
                     full_text: String::new(),
+                    radar_id: None,
+                    app_hint: None,
+                    source: None,
                 },
             );
         }
@@ -319,12 +328,95 @@ pub fn restore_mascot_anchor(app: &AppHandle) {
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static HUD_LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static HUD_LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
 static MENU_LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static MENU_LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn hud_target_logical_size() -> &'static Mutex<(f64, f64)> {
+    static SZ: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+    SZ.get_or_init(|| Mutex::new((368.0, 102.0)))
+}
+
+/// Per-Monitor-V2 DPI-safe snug window anchoring:
+/// Computes exact physical size using Rom's CURRENT monitor scale factor, trims Rom's transparent
+/// frame padding so popups hug Rom's visible silhouette tightly (never floating far away across
+/// mixed-DPI 100%/125%/150%/175% monitors), and applies position -> size -> position.
+fn place_window_snug_near_mascot(
+    mascot: &WebviewWindow,
+    target: &WebviewWindow,
+    logical_w: f64,
+    logical_h: f64,
+    place_above: bool,
+) {
+    let Ok(m_pos) = mascot.outer_position() else {
+        return;
+    };
+    let Ok(m_size) = mascot.outer_size() else {
+        return;
+    };
+    let Ok(Some(mon)) = mascot.current_monitor() else {
+        return;
+    };
+
+    let scale = mon.scale_factor().max(1.0);
+    let mon_pos = mon.position();
+    let mon_size = mon.size();
+
+    let phys_w = (logical_w * scale).round() as i32;
+    let phys_h = (logical_h * scale).round() as i32;
+
+    // Mascot window has ~24 logical px transparent padding on each side; trim 18 logical px
+    // so popups sit snugly right beside or right above Rom's visible body.
+    let pad_inset = (18.0 * scale).round() as i32;
+    let vis_left = m_pos.x + pad_inset;
+    let vis_right = m_pos.x + (m_size.width as i32) - pad_inset;
+    let vis_top = m_pos.y + pad_inset;
+    let vis_bottom = m_pos.y + (m_size.height as i32) - pad_inset;
+    let vis_cx = (vis_left + vis_right) / 2;
+
+    let margin = (8.0 * scale).round() as i32;
+    let taskbar_pad = (44.0 * scale).round() as i32;
+    let min_x = mon_pos.x + margin;
+    let max_x = (mon_pos.x + (mon_size.width as i32) - phys_w - margin).max(min_x);
+    let min_y = mon_pos.y + margin;
+    let max_y = (mon_pos.y + (mon_size.height as i32) - phys_h - taskbar_pad).max(min_y);
+
+    let gap = (6.0 * scale).round() as i32;
+
+    let (target_x, target_y) = if place_above {
+        let cx = vis_cx - phys_w / 2;
+        let above_y = vis_top - phys_h - (2.0 * scale).round() as i32;
+        let y = if above_y >= min_y {
+            above_y
+        } else {
+            vis_bottom + gap
+        };
+        (cx.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    } else {
+        // Place on whichever side of Rom has room; prefer left when Rom is on right half
+        let space_left = vis_left - min_x;
+        let space_right = (mon_pos.x + (mon_size.width as i32) - margin) - vis_right;
+        let on_right_half = (vis_cx - mon_pos.x) > (mon_size.width as i32) / 2;
+
+        let x = if (on_right_half && space_left >= phys_w + gap) || space_right < phys_w + gap {
+            vis_left - phys_w - gap
+        } else {
+            vis_right + gap
+        };
+        // Bottom-align cleanly with Rom's visible bottom so upward expansion stays anchored to Rom
+        let y = vis_bottom - phys_h;
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    };
+
+    // Move onto Rom's monitor first -> apply exact physical size -> re-lock final position
+    let _ = target.set_position(PhysicalPosition::new(target_x, target_y));
+    let _ = target.set_size(PhysicalSize::new(phys_w.max(100) as u32, phys_h.max(60) as u32));
+    let _ = target.set_position(PhysicalPosition::new(target_x, target_y));
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -357,22 +449,9 @@ pub fn mark_menu_hidden() {
     MENU_LAST_HIDDEN_MS.store(now_epoch_ms(), Ordering::Relaxed);
 }
 
-/// Positions the compact translucent interaction popup neatly anchored to Rom on Rom's current monitor.
-/// In "whisper" style, floats centered directly above Rom; in "spotlight"/"card" style, floats beside Rom.
+/// Positions the compact translucent interaction popup snugly anchored to Rom on Rom's current monitor.
+/// In "whisper" style, floats centered directly above Rom; in "spotlight"/"card" style, hugs beside Rom.
 pub fn anchor_hud_near_mascot(app: &AppHandle, mascot: &WebviewWindow, hud: &WebviewWindow) {
-    let Ok(m_pos) = mascot.outer_position() else {
-        return;
-    };
-    let Ok(m_size) = mascot.outer_size() else {
-        return;
-    };
-    let Ok(hud_size) = hud.outer_size() else {
-        return;
-    };
-    let Ok(Some(mon)) = mascot.current_monitor() else {
-        return;
-    };
-
     let popup_style = app
         .state::<AppState>()
         .settings
@@ -380,48 +459,28 @@ pub fn anchor_hud_near_mascot(app: &AppHandle, mascot: &WebviewWindow, hud: &Web
         .map(|s| s.popup_style.clone())
         .unwrap_or_else(|_| "spotlight".to_string());
 
-    let mon_pos = mon.position();
-    let mon_size = mon.size();
+    let (lw, lh) = hud_target_logical_size()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or((368.0, 102.0));
 
-    let min_x = mon_pos.x + 12;
-    let max_x = (mon_pos.x + (mon_size.width as i32) - (hud_size.width as i32) - 12).max(min_x);
-    let min_y = mon_pos.y + 12;
-    let max_y = (mon_pos.y + (mon_size.height as i32) - (hud_size.height as i32) - 48).max(min_y);
-
-    let (target_x, target_y) = if popup_style == "whisper" {
-        let cx = m_pos.x + (m_size.width as i32) / 2 - (hud_size.width as i32) / 2;
-        let above_y = m_pos.y - (hud_size.height as i32) - 4;
-        let y = if above_y >= min_y {
-            above_y
-        } else {
-            m_pos.y + (m_size.height as i32) + 8
-        };
-        (cx.clamp(min_x, max_x), y.clamp(min_y, max_y))
-    } else {
-        let gap = 10i32;
-        let x = if m_pos.x - mon_pos.x > (mon_size.width as i32) / 2 {
-            m_pos.x - (hud_size.width as i32) - gap
-        } else {
-            m_pos.x + (m_size.width as i32) + gap
-        };
-        // Bottom-align with Rom so expanding vertically grows cleanly upward
-        let y = m_pos.y + (m_size.height as i32) - (hud_size.height as i32) - 8;
-        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
-    };
-
-    let _ = hud.set_position(PhysicalPosition::new(target_x, target_y));
+    place_window_snug_near_mascot(mascot, hud, lw, lh, popup_style == "whisper");
 }
 
-/// Resizes the compact interaction popup cleanly in logical pixels and keeps it anchored near Rom.
+/// Resizes the compact interaction popup cleanly in logical pixels and keeps it hugged snugly to Rom.
 pub fn resize_hud_window(app: &AppHandle, width: f64, height: f64) -> Result<(), String> {
     let hud = app
         .get_webview_window("hud")
         .ok_or_else(|| "HUD window missing".to_string())?;
     let w = width.clamp(300.0, 440.0);
     let h = height.clamp(84.0, 480.0);
-    let _ = hud.set_size(LogicalSize::new(w, h));
+    if let Ok(mut guard) = hud_target_logical_size().lock() {
+        *guard = (w, h);
+    }
     if let Some(mascot) = app.get_webview_window("mascot") {
         anchor_hud_near_mascot(app, &mascot, &hud);
+    } else {
+        let _ = hud.set_size(LogicalSize::new(w, h));
     }
     Ok(())
 }
@@ -524,7 +583,7 @@ pub fn show_hud_anchored(app: &AppHandle, tab: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
-/// Anchors the compact right-click Quick Command Menu neatly beside Rom on whichever monitor Rom sits on.
+/// Anchors the compact right-click Quick Command Menu snugly beside Rom on whichever monitor Rom sits on.
 pub fn show_quick_menu_anchored(app: &AppHandle) -> Result<(), String> {
     let mascot = app
         .get_webview_window("mascot")
@@ -533,32 +592,7 @@ pub fn show_quick_menu_anchored(app: &AppHandle) -> Result<(), String> {
         .get_webview_window("quickmenu")
         .ok_or_else(|| "Quick menu window missing".to_string())?;
 
-    let m_pos = mascot.outer_position().map_err(|e| e.to_string())?;
-    let m_size = mascot.outer_size().map_err(|e| e.to_string())?;
-    let menu_size = menu.outer_size().map_err(|e| e.to_string())?;
-
-    if let Ok(Some(mon)) = mascot.current_monitor() {
-        let mon_pos = mon.position();
-        let mon_size = mon.size();
-        let gap = 10i32;
-
-        let mut target_x = if m_pos.x - mon_pos.x > (mon_size.width as i32) / 2 {
-            m_pos.x - (menu_size.width as i32) - gap
-        } else {
-            m_pos.x + (m_size.width as i32) + gap
-        };
-
-        let min_x = mon_pos.x + 10;
-        let max_x = mon_pos.x + (mon_size.width as i32) - (menu_size.width as i32) - 10;
-        target_x = target_x.clamp(min_x, max_x.max(min_x));
-
-        let mut target_y = m_pos.y + (m_size.height as i32) - (menu_size.height as i32);
-        let min_y = mon_pos.y + 10;
-        let max_y = mon_pos.y + (mon_size.height as i32) - (menu_size.height as i32) - 48;
-        target_y = target_y.clamp(min_y, max_y.max(min_y));
-
-        let _ = menu.set_position(PhysicalPosition::new(target_x, target_y));
-    }
+    place_window_snug_near_mascot(&mascot, &menu, 236.0, 292.0, false);
 
     let stealth = app
         .state::<AppState>()
@@ -1205,16 +1239,19 @@ pub fn capture_last_work_window(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThoughtCloudPayload {
-    pub kind: String,     // "clipboard" | "hint" | "update"
+    pub kind: String,     // "clipboard" | "notification" | "monitor" | "hint" | "update"
     pub title: String,
     pub preview: String,
     pub full_text: String,
+    pub radar_id: Option<i64>,
+    pub app_hint: Option<String>,
+    pub source: Option<String>,
 }
 
-/// Shows the small translucent Thought-Cloud bubble right above Rom WITHOUT stealing keyboard focus.
+/// Shows the small translucent Thought-Cloud bubble snugly right above Rom WITHOUT stealing keyboard focus.
 /// If the user ignores it, it fades away quietly — never popping open the big HUD window!
 pub fn show_thought_cloud_anchored(app: &AppHandle, payload: ThoughtCloudPayload) -> Result<(), String> {
-    // Never interrupt if the full HUD is already visible
+    // Never interrupt if the HUD is already visible
     if let Some(hud) = app.get_webview_window("hud") {
         if hud.is_visible().unwrap_or(false) {
             return Ok(());
@@ -1232,31 +1269,8 @@ pub fn show_thought_cloud_anchored(app: &AppHandle, payload: ThoughtCloudPayload
         return Ok(());
     }
 
-    let m_pos = mascot.outer_position().map_err(|e| e.to_string())?;
-    let m_size = mascot.outer_size().map_err(|e| e.to_string())?;
-    let c_size = cloud.outer_size().map_err(|e| e.to_string())?;
-
-    if let Ok(Some(mon)) = mascot.current_monitor() {
-        let mon_pos = mon.position();
-        let mon_size = mon.size();
-
-        // Center horizontally over Rom, clamped neatly inside monitor bounds
-        let raw_x = m_pos.x + (m_size.width as i32) / 2 - (c_size.width as i32) / 2;
-        let min_x = mon_pos.x + 10;
-        let max_x = mon_pos.x + (mon_size.width as i32) - (c_size.width as i32) - 10;
-        let target_x = raw_x.clamp(min_x, max_x.max(min_x));
-
-        // Prefer floating right ABOVE Rom; if near top edge, float just below
-        let above_y = m_pos.y - (c_size.height as i32) + 4;
-        let below_y = m_pos.y + (m_size.height as i32) - 4;
-        let target_y = if above_y >= mon_pos.y + 8 {
-            above_y
-        } else {
-            below_y.min(mon_pos.y + (mon_size.height as i32) - (c_size.height as i32) - 48)
-        };
-
-        let _ = cloud.set_position(PhysicalPosition::new(target_x, target_y));
-    }
+    let cloud_h = if payload.kind == "notification" { 132.0 } else { 114.0 };
+    place_window_snug_near_mascot(&mascot, &cloud, 324.0, cloud_h, true);
 
     let stealth = app
         .state::<AppState>()
@@ -1375,6 +1389,9 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                                         title: title.to_string(),
                                         preview,
                                         full_text: trimmed.clone(),
+                                        radar_id: None,
+                                        app_hint: None,
+                                        source: None,
                                     },
                                 );
                             }

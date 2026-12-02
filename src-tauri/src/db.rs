@@ -366,6 +366,17 @@ pub fn complete_radar_item(id: i64, completed: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn complete_all_radar_items() -> Result<(), String> {
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    conn.execute(
+        "UPDATE focus_radar SET completed = 1, completed_at = ?1 WHERE completed = 0",
+        params![now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn delete_radar_item(id: i64) -> Result<(), String> {
     let conn = open_conn()?;
     conn.execute("DELETE FROM focus_radar WHERE id = ?1", params![id])

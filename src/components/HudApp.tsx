@@ -1,18 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Bell,
+  Check,
+  CheckCheck,
   Download,
+  ExternalLink,
+  MessageSquare,
   Pin,
   PinOff,
   RotateCcw,
   Settings,
+  Volume2,
   X,
 } from "lucide-react";
 import type {
   ActiveWindowContext,
+  FocusRadarItem,
   ModelProgressEvent,
   MonitorInfo,
   OllamaStatus,
   PopupStyle,
+  RecentActivityItem,
   RomSettings,
   UpdateInfo,
 } from "../types/rom";
@@ -20,16 +28,22 @@ import {
   DEFAULT_SETTINGS,
   autoSetupLocalAi,
   checkOllamaStatus,
+  completeAllRadarItems,
+  completeRadarItem,
   getActiveContext,
   getModelProgress,
+  getRecentActivity,
   getSettings,
   hideHud,
   listMonitors,
+  listRadarItems,
   moveRomToMonitor,
   onRomEvent,
+  openNotificationApp,
   openSettingsWindow,
   resizeHudWindow,
   setHudPinned,
+  speakText,
 } from "../lib/tauriApi";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
 import { ChatTab, type ChatMode } from "./tabs/ChatTab";
@@ -41,10 +55,15 @@ export const HudApp: React.FC = () => {
 
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
   const [activeContext, setActiveContext] = useState<ActiveWindowContext | null>(null);
+  const [recentActivity, setRecentActivity] = useState<RecentActivityItem[]>([]);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [selectedMonitorIdx, setSelectedMonitorIdx] = useState<number | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [modelProgress, setModelProgress] = useState<ModelProgressEvent | null>(null);
+
+  // Live Interactive Notifications Inbox
+  const [notifications, setNotifications] = useState<FocusRadarItem[]>([]);
+  const [showNotifs, setShowNotifs] = useState(false);
 
   const [incomingText, setIncomingText] = useState<string | undefined>();
   const [incomingMode, setIncomingMode] = useState<ChatMode>("shrink");
@@ -61,39 +80,49 @@ export const HudApp: React.FC = () => {
   const popupStyle: PopupStyle = (settings.popupStyle as PopupStyle) || "spotlight";
   const theme = getThemeMeta(settings.theme);
 
+  const refreshNotifications = useCallback(async () => {
+    const items = await listRadarItems(false);
+    setNotifications(items);
+  }, []);
+
   const refreshDiagnostics = useCallback(async () => {
-    const [ol, ctx, mons] = await Promise.all([
+    const [ol, ctx, mons, recent, items] = await Promise.all([
       checkOllamaStatus(),
       getActiveContext(),
       listMonitors(),
+      getRecentActivity(),
+      listRadarItems(false),
     ]);
     setOllama(ol);
     if (ctx) setActiveContext(ctx);
     setMonitors(mons);
+    setRecentActivity(recent);
+    setNotifications(items);
   }, []);
 
-  // Dynamically size the compact translucent window based on style + whether chatting
+  // Dynamically size the compact translucent window based on style + whether chatting/viewing notifications
   useEffect(() => {
     const hasBanner = showSecretBanner || Boolean(modelProgress);
+    const expanded = chatExpanded || showNotifs;
     let w = 368;
     let h = 102;
 
     if (popupStyle === "spotlight") {
       w = 368;
-      if (chatExpanded) {
-        h = 368;
+      if (expanded) {
+        h = 376;
       } else if (hasBanner) {
         h = 158;
       } else {
         h = 102;
       }
     } else if (popupStyle === "whisper") {
-      w = 340;
-      h = chatExpanded ? 372 : 244;
+      w = 344;
+      h = expanded ? 380 : 244;
     } else {
       // "card" — Slim Companion Card
-      w = 348;
-      h = 348;
+      w = 352;
+      h = 356;
     }
 
     const key = `${w}x${h}`;
@@ -101,7 +130,7 @@ export const HudApp: React.FC = () => {
       lastSizeRef.current = key;
       void resizeHudWindow(w, h);
     }
-  }, [popupStyle, chatExpanded, showSecretBanner, modelProgress]);
+  }, [popupStyle, chatExpanded, showNotifs, showSecretBanner, modelProgress]);
 
   useEffect(() => {
     void getSettings().then(setSettings);
@@ -118,6 +147,12 @@ export const HudApp: React.FC = () => {
     void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
       unlisteners.push(u)
     );
+    void onRomEvent<RecentActivityItem[]>("rom://recent-activity", setRecentActivity).then((u) =>
+      unlisteners.push(u)
+    );
+    void onRomEvent<number>("rom://radar-updated", () => {
+      void refreshNotifications();
+    }).then((u) => unlisteners.push(u));
     void onRomEvent<MonitorInfo[]>("rom://monitors-updated", (list) => {
       setMonitors(list);
       setSelectedMonitorIdx(null);
@@ -134,7 +169,15 @@ export const HudApp: React.FC = () => {
     }).then((u) => unlisteners.push(u));
 
     void onRomEvent<{ text: string; mode?: string }>("rom://double-copy", ({ text, mode }) => {
-      const m: ChatMode = mode === "reply" ? "reply" : mode === "fix" ? "fix" : "shrink";
+      const m: ChatMode =
+        mode === "reply"
+          ? "reply"
+          : mode === "fix"
+            ? "fix"
+            : mode === "ask"
+              ? "ask"
+              : "shrink";
+      setShowNotifs(false);
       setIncomingMode(m);
       setIncomingText(text);
       setBlackFrameWarn(false);
@@ -144,12 +187,19 @@ export const HudApp: React.FC = () => {
       imageBase64: string;
       blackFrameDetected: boolean;
     }>("rom://snip-captured", (cap) => {
+      setShowNotifs(false);
       setBlackFrameWarn(cap.blackFrameDetected);
       setIncomingImage(cap.blackFrameDetected ? undefined : cap.imageBase64);
     }).then((u) => unlisteners.push(u));
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") void hideHud();
+      if (e.key === "Escape") {
+        if (showNotifs) {
+          setShowNotifs(false);
+        } else {
+          void hideHud();
+        }
+      }
     };
     window.addEventListener("keydown", onKeyDown);
 
@@ -157,7 +207,7 @@ export const HudApp: React.FC = () => {
       window.removeEventListener("keydown", onKeyDown);
       for (const fn of unlisteners) fn();
     };
-  }, [refreshDiagnostics]);
+  }, [refreshDiagnostics, refreshNotifications, showNotifs]);
 
   const handleSecretDetected = useCallback((kind: string | null) => {
     setSecretAlertKind(kind);
@@ -174,10 +224,33 @@ export const HudApp: React.FC = () => {
     setMessageCount(count);
   }, []);
 
+  const handleAskAboutNotif = (item: FocusRadarItem) => {
+    setShowNotifs(false);
+    const full = item.detail ? `${item.title}: ${item.detail}` : item.title;
+    setIncomingMode("ask");
+    setIncomingText(`Help me with this ${item.source} notification: ${full}`);
+  };
+
+  const handleOpenNotifApp = async (item: FocusRadarItem) => {
+    const hint = item.windowHint || item.source || "";
+    await openNotificationApp(hint, item.title).catch(() => {});
+  };
+
+  const handleMarkDone = async (id: number) => {
+    await completeRadarItem(id, true);
+    await refreshNotifications();
+  };
+
+  const handleMarkAllDone = async () => {
+    await completeAllRadarItems();
+    await refreshNotifications();
+    setShowNotifs(false);
+  };
+
   const vars = themeCssVars(theme) as React.CSSProperties;
   const frostedBg = theme.isLight
-    ? "rgba(247, 248, 250, 0.90)"
-    : "rgba(15, 19, 24, 0.86)";
+    ? "rgba(247, 248, 250, 0.91)"
+    : "rgba(15, 19, 24, 0.88)";
 
   const watchedMonitor =
     (selectedMonitorIdx
@@ -197,7 +270,7 @@ export const HudApp: React.FC = () => {
           popupStyle === "whisper" ? "rounded-[14px]" : "rounded-[10px]"
         }`}
       >
-        {/* === ULTRA-SLIM TOP WHISPER BAR (ZERO TABS, ZERO CLUTTER) === */}
+        {/* === ULTRA-SLIM TOP WHISPER BAR === */}
         <header
           data-tauri-drag-region
           className="flex items-center justify-between gap-2 px-2.5 pt-2 pb-1 shrink-0 cursor-move"
@@ -281,7 +354,43 @@ export const HudApp: React.FC = () => {
                 v{updateInfo.latestVersion}
               </button>
             )}
-            {messageCount > 0 && (
+
+            {/* Live Notifications Bell with unread count */}
+            <button
+              type="button"
+              onClick={() => {
+                void refreshNotifications();
+                setShowNotifs((v) => !v);
+              }}
+              title={
+                notifications.length > 0
+                  ? `${notifications.length} active notification${notifications.length === 1 ? "" : "s"} — click to view, open app, or mark done`
+                  : "Notifications Inbox (0 unread)"
+              }
+              style={{
+                color:
+                  showNotifs || notifications.length > 0
+                    ? "var(--rom-accent)"
+                    : "var(--rom-text-muted)",
+                backgroundColor: showNotifs ? "var(--rom-accent-soft)" : "transparent",
+              }}
+              className="relative inline-flex items-center gap-0.5 rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
+            >
+              <Bell className="w-3 h-3" strokeWidth={1.75} />
+              {notifications.length > 0 && (
+                <span
+                  style={{
+                    backgroundColor: "var(--rom-accent)",
+                    color: "var(--rom-accent-fg)",
+                  }}
+                  className="rounded-full px-1 text-[8px] font-bold leading-tight"
+                >
+                  {notifications.length > 9 ? "9+" : notifications.length}
+                </span>
+              )}
+            </button>
+
+            {messageCount > 0 && !showNotifs && (
               <button
                 type="button"
                 onClick={() => setClearSignal((n) => n + 1)}
@@ -332,7 +441,7 @@ export const HudApp: React.FC = () => {
           </div>
         </header>
 
-        {/* === COMPACT INTERACTION WORKSPACE === */}
+        {/* === COMPACT INTERACTION WORKSPACE OR INLINE NOTIFICATIONS INBOX === */}
         <main className="flex-1 min-h-0 flex flex-col px-2.5 pb-2.5 pt-1 gap-2 overflow-hidden">
           {showSecretBanner && (
             <SecretBanner
@@ -378,23 +487,146 @@ export const HudApp: React.FC = () => {
             </div>
           )}
 
-          <ChatTab
-            settings={settings}
-            popupStyle={popupStyle}
-            activeContext={activeContext}
-            monitors={monitors}
-            selectedMonitorIdx={selectedMonitorIdx}
-            onMonitorsChange={setMonitors}
-            onSelectMonitor={setSelectedMonitorIdx}
-            incomingText={incomingText}
-            incomingMode={incomingMode}
-            incomingImage={incomingImage}
-            blackFrameWarning={blackFrameWarn}
-            clearSignal={clearSignal}
-            onSecretDetected={handleSecretDetected}
-            onClearIncoming={clearIncoming}
-            onExpandedChange={handleExpandedChange}
-          />
+          {showNotifs ? (
+            <div className="flex-1 min-h-0 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 px-0.5 shrink-0">
+                <span className="text-[11px] font-semibold flex items-center gap-1.5">
+                  <Bell className="w-3.5 h-3.5" style={{ color: "var(--rom-accent)" }} />
+                  Notifications ({notifications.length})
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {notifications.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleMarkAllDone()}
+                      className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+                    >
+                      <CheckCheck className="w-3 h-3" style={{ color: "var(--rom-accent)" }} />
+                      All Done
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowNotifs(false)}
+                    className="rom-btn px-2 py-0.5 text-[10px] cursor-pointer"
+                  >
+                    Back
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto rom-scroll space-y-1.5 pr-0.5">
+                {notifications.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center py-8 gap-1">
+                    <div className="text-xs font-medium">All caught up!</div>
+                    <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                      New Teams, Outlook, Halo, RMM &amp; Windows alerts appear right here.
+                    </p>
+                  </div>
+                ) : (
+                  notifications.map((n) => (
+                    <div
+                      key={n.id}
+                      style={{
+                        backgroundColor: "rgba(255,255,255,0.03)",
+                        borderColor:
+                          n.urgency === "urgent" ? "rgba(245, 158, 11, 0.55)" : "var(--rom-border)",
+                      }}
+                      className="rounded-[7px] border p-2.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          style={{
+                            backgroundColor: "var(--rom-accent-soft)",
+                            color: "var(--rom-accent)",
+                          }}
+                          className="rounded-[3px] px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                        >
+                          {n.source}
+                        </span>
+                        <span style={{ color: "var(--rom-text-muted)" }} className="text-[9px] font-mono">
+                          {n.createdAt.slice(11, 16) || n.createdAt}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] font-semibold leading-snug select-text">
+                        {n.title}
+                      </div>
+
+                      {n.detail && (
+                        <p
+                          style={{ color: "var(--rom-text-sec)" }}
+                          className="text-[10px] leading-relaxed select-text whitespace-pre-wrap"
+                        >
+                          {n.detail}
+                        </p>
+                      )}
+
+                      <div className="flex items-center gap-1 pt-0.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenNotifApp(n)}
+                          className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+                        >
+                          <ExternalLink className="w-2.5 h-2.5" strokeWidth={2} />
+                          Open App
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAskAboutNotif(n)}
+                          className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+                        >
+                          <MessageSquare className="w-2.5 h-2.5" strokeWidth={1.75} />
+                          Ask Rom
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void speakText(n.detail ? `${n.title}. ${n.detail}` : n.title)
+                          }
+                          title="Read aloud"
+                          className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] cursor-pointer"
+                        >
+                          <Volume2 className="w-2.5 h-2.5" strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkDone(n.id)}
+                          className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer ml-auto"
+                        >
+                          <Check className="w-2.5 h-2.5" strokeWidth={2} />
+                          Done
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : (
+            <ChatTab
+              settings={settings}
+              popupStyle={popupStyle}
+              activeContext={activeContext}
+              recentActivity={recentActivity}
+              monitors={monitors}
+              selectedMonitorIdx={selectedMonitorIdx}
+              onMonitorsChange={setMonitors}
+              onSelectMonitor={setSelectedMonitorIdx}
+              incomingText={incomingText}
+              incomingMode={incomingMode}
+              incomingImage={incomingImage}
+              blackFrameWarning={blackFrameWarn}
+              clearSignal={clearSignal}
+              onSecretDetected={handleSecretDetected}
+              onClearIncoming={clearIncoming}
+              onExpandedChange={handleExpandedChange}
+              onOpenNotifications={() => {
+                void refreshNotifications();
+                setShowNotifs(true);
+              }}
+            />
+          )}
         </main>
       </div>
 

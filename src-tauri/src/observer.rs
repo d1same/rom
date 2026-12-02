@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::state::{ActiveWindowContext, AppState, ContextAnchor};
+use crate::state::{ActiveWindowContext, AppState, ContextAnchor, RecentActivityItem};
 use crate::{db, security, tray, win32};
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,9 +273,65 @@ fn detect_teams_live_state() -> TeamsLiveState {
     }
 }
 
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .trim()
+        .to_string()
+}
+
+fn classify_notification_source(primary_id: &str, joined_lower: &str) -> (String, String) {
+    let pid = primary_id.to_lowercase();
+    if pid.contains("teams") || joined_lower.contains("teams") || joined_lower.contains("mentioned you") {
+        ("teams".to_string(), "teams".to_string())
+    } else if pid.contains("outlook") || pid.contains("mail") || joined_lower.contains("outlook") {
+        ("outlook".to_string(), "outlook".to_string())
+    } else if joined_lower.contains("halo") || joined_lower.contains("ticket") || joined_lower.contains("sla") {
+        ("halo".to_string(), "halo".to_string())
+    } else if pid.contains("cordon") || joined_lower.contains("cordon") {
+        ("cordon".to_string(), "cordon".to_string())
+    } else if pid.contains("slack") || joined_lower.contains("slack") {
+        ("slack".to_string(), "slack".to_string())
+    } else if pid.contains("discord") {
+        ("discord".to_string(), "discord".to_string())
+    } else if joined_lower.contains("n-able") || joined_lower.contains("rmm") || joined_lower.contains("take control") {
+        ("rmm".to_string(), "n-able".to_string())
+    } else if pid.contains("msedge") || pid.contains("edge") {
+        ("browser".to_string(), "edge".to_string())
+    } else if pid.contains("chrome") {
+        ("browser".to_string(), "chrome".to_string())
+    } else if !pid.is_empty() {
+        // Extract friendly token from AUMID like "Microsoft.Windows.SecHealthUI_..." or "Zoom.Zoom"
+        let clean = primary_id
+            .split(['!', '\\', '/'])
+            .last()
+            .unwrap_or(primary_id)
+            .split('_')
+            .next()
+            .unwrap_or(primary_id)
+            .split('.')
+            .last()
+            .unwrap_or(primary_id)
+            .trim()
+            .to_string();
+        if clean.is_empty() {
+            ("windows".to_string(), "settings".to_string())
+        } else {
+            (clean.to_lowercase(), clean)
+        }
+    } else {
+        ("windows".to_string(), "settings".to_string())
+    }
+}
+
 /// Zero-MSIX Windows 11 notification catch-up: safely shadow-copies `wpndatabase.db` + `-wal`
-/// to %TEMP% (never locking WpnUserService) and parses new MSP notifications.
-fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, String, String)> {
+/// to %TEMP% (never locking WpnUserService) and parses new desktop notifications across ALL apps
+/// along with the originating Windows app identity so the user can view, read, open, or mark done.
+fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, String, String, String)> {
     let mut results = Vec::new();
     let Some(local_app) = dirs::data_local_dir() else {
         return results;
@@ -304,23 +360,43 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
 
     {
         if let Ok(conn) = Connection::open(&dst_db) {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT Id, Payload FROM Notification WHERE Payload IS NOT NULL ORDER BY Id DESC LIMIT 20",
-            ) {
+            let query_with_handler =
+                "SELECT n.Id, n.Payload, COALESCE(h.PrimaryId, '') \
+                 FROM Notification n \
+                 LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+                 WHERE n.Payload IS NOT NULL \
+                 ORDER BY n.Id DESC LIMIT 25";
+            let query_fallback =
+                "SELECT Id, Payload, '' FROM Notification WHERE Payload IS NOT NULL ORDER BY Id DESC LIMIT 25";
+
+            let stmt_res = conn
+                .prepare(query_with_handler)
+                .or_else(|_| conn.prepare(query_fallback));
+
+            if let Ok(mut stmt) = stmt_res {
                 let tag_re = Regex::new(r"<text[^>]*>([^<]+)</text>").ok();
                 let initial_seed = seen_ids.is_empty();
 
                 if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2).unwrap_or_default(),
+                    ))
                 }) {
                     for row in rows.flatten() {
-                        let (id, bytes) = row;
+                        let (id, bytes, primary_id) = row;
                         if seen_ids.contains(&id) {
                             continue;
                         }
                         seen_ids.insert(id);
                         if initial_seed {
-                            continue; // Don't flood Radar with old notifications on first boot
+                            continue; // Don't flood Inbox with old notifications on first boot
+                        }
+
+                        // Never echo Rom's own notifications
+                        if primary_id.to_lowercase().contains("d1same.rom") {
+                            continue;
                         }
 
                         let xml = String::from_utf8_lossy(&bytes);
@@ -328,9 +404,9 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
                         if let Some(ref re) = tag_re {
                             for cap in re.captures_iter(&xml) {
                                 if let Some(m) = cap.get(1) {
-                                    let t = m.as_str().trim();
+                                    let t = decode_xml_entities(m.as_str());
                                     if !t.is_empty() {
-                                        texts.push(t.to_string());
+                                        texts.push(t);
                                     }
                                 }
                             }
@@ -340,21 +416,15 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
                         }
 
                         let title = texts[0].clone();
-                        let body = texts.get(1).cloned().unwrap_or_default();
-                        let joined = format!("{} {}", title, body).to_lowercase();
-
-                        // Route MSP-relevant alerts (Teams, Outlook, Halo, N-able, urgent/SLA/call)
-                        let source = if joined.contains("halo") || joined.contains("ticket") || joined.contains("sla") {
-                            "halo"
-                        } else if joined.contains("teams") || joined.contains("call") || joined.contains("mentioned") {
-                            "teams"
-                        } else if joined.contains("outlook") || joined.contains("re:") || joined.contains("urgent") {
-                            "outlook"
+                        let body = if texts.len() > 1 {
+                            texts[1..].join(" — ")
                         } else {
-                            continue;
+                            String::new()
                         };
+                        let joined = format!("{} {}", title, body).to_lowercase();
+                        let (source, app_hint) = classify_notification_source(&primary_id, &joined);
 
-                        results.push((title, body, source.to_string()));
+                        results.push((title, body, source, app_hint));
                     }
                 }
             }
@@ -480,6 +550,21 @@ pub fn spawn_background_observer(app: AppHandle) {
                         current_ticket = ticket.clone();
                         dwell_start = Instant::now();
                         last_timeline_flush = Instant::now();
+
+                        // Record into Rom's rolling recent-activity ring buffer (last 8 windows)
+                        let activity_item = RecentActivityItem {
+                            app_name: app_name.clone(),
+                            window_title: title.chars().take(120).collect(),
+                            client: client.clone(),
+                            ticket_id: ticket.clone(),
+                            seen_at: Local::now().format("%H:%M").to_string(),
+                        };
+                        if let Ok(mut hist) = app.state::<AppState>().recent_activity.lock() {
+                            hist.retain(|x| !(x.app_name == activity_item.app_name && x.window_title == activity_item.window_title));
+                            hist.insert(0, activity_item);
+                            hist.truncate(8);
+                            let _ = app.emit("rom://recent-activity", hist.clone());
+                        }
                     } else if last_timeline_flush.elapsed().as_secs() >= 60 {
                         let _ = db::record_timeline_chunk(
                             &current_app,
@@ -535,29 +620,55 @@ pub fn spawn_background_observer(app: AppHandle) {
                 }
             }
 
-            // 2. Zero-MSIX Toast Notification Catch-Up (every 12s)
-            if toast_enabled && last_toast_poll.elapsed().as_secs() >= 12 {
+            // 2. Zero-MSIX Toast Notification Catch-Up (every 5s — fast, interactive & actionable!)
+            if toast_enabled && last_toast_poll.elapsed().as_secs() >= 5 {
                 last_toast_poll = Instant::now();
                 let new_toasts = poll_windows_notifications(&mut seen_toast_ids);
                 if !new_toasts.is_empty() {
-                    for (title, body, src) in new_toasts {
-                        let urgency = if title.to_lowercase().contains("urgent")
-                            || body.to_lowercase().contains("down")
-                            || body.to_lowercase().contains("sla")
+                    let mut latest_cloud: Option<win32::ThoughtCloudPayload> = None;
+                    for (title, body, src, app_hint) in new_toasts {
+                        let joined_low = format!("{} {}", title, body).to_lowercase();
+                        let urgency = if joined_low.contains("urgent")
+                            || joined_low.contains("down")
+                            || joined_low.contains("sla")
+                            || joined_low.contains("critical")
+                            || joined_low.contains("missed call")
                         {
                             "urgent"
                         } else {
                             "normal"
                         };
-                        let _ = db::add_radar_item(
+                        let detected_client = extract_client_name(&format!("{} {}", title, body), &known_clients);
+                        let detected_ticket = extract_ticket_id(&format!("{} {}", title, body));
+                        let saved = db::add_radar_item(
                             &title,
                             &body,
                             urgency,
                             &src,
-                            None,
-                            extract_ticket_id(&format!("{} {}", title, body)).as_deref(),
-                            Some(&src),
+                            detected_client.as_deref(),
+                            detected_ticket.as_deref(),
+                            Some(&app_hint),
                         );
+                        let radar_id = saved.ok().map(|item| item.id);
+                        let full_text = if body.is_empty() {
+                            title.clone()
+                        } else {
+                            format!("{}: {}", title, body)
+                        };
+                        let preview: String = if body.is_empty() {
+                            title.chars().take(72).collect()
+                        } else {
+                            body.chars().take(72).collect()
+                        };
+                        latest_cloud = Some(win32::ThoughtCloudPayload {
+                            kind: "notification".to_string(),
+                            title: format!("{} · {}", src.to_uppercase(), title.chars().take(48).collect::<String>()),
+                            preview,
+                            full_text,
+                            radar_id,
+                            app_hint: Some(app_hint),
+                            source: Some(src),
+                        });
                     }
                     let count = db::count_active_radar();
                     let in_sprint = app
@@ -570,6 +681,10 @@ pub fn spawn_background_observer(app: AppHandle) {
                                 *ms = "alert".to_string();
                                 let _ = app.emit("rom://mascot-state", "alert");
                             }
+                        }
+                        // Float interactive Notification Thought-Cloud right above Rom (never steals focus!)
+                        if let Some(cloud_payload) = latest_cloud {
+                            let _ = win32::show_thought_cloud_anchored(&app, cloud_payload);
                         }
                     }
                     let _ = app.emit("rom://alert-count", count);

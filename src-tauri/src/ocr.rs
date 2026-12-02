@@ -168,7 +168,7 @@ pub fn spawn_pinned_ocr_watcher(app: AppHandle) {
                                     if seen_signals.len() > 64 {
                                         seen_signals.clear();
                                     }
-                                    let _ = db::add_radar_item(
+                                    let saved_item = db::add_radar_item(
                                         &title,
                                         &preview,
                                         &urgency,
@@ -176,6 +176,18 @@ pub fn spawn_pinned_ocr_watcher(app: AppHandle) {
                                         None,
                                         None,
                                         Some(&zone.label),
+                                    );
+                                    let _ = win32::show_thought_cloud_anchored(
+                                        &app,
+                                        win32::ThoughtCloudPayload {
+                                            kind: "notification".to_string(),
+                                            title: format!("HALO · {}", title),
+                                            preview: preview.chars().take(72).collect(),
+                                            full_text: format!("{}: {}", title, preview),
+                                            radar_id: saved_item.ok().map(|i| i.id),
+                                            app_hint: Some("halo".to_string()),
+                                            source: Some("halo".to_string()),
+                                        },
                                     );
                                     alert_msg = Some(title);
                                     let count = db::count_active_radar();

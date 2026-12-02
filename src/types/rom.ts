@@ -86,6 +86,14 @@ export interface ContextAnchor {
   savedAt: string;
 }
 
+export interface RecentActivityItem {
+  appName: string;
+  windowTitle: string;
+  client: string | null;
+  ticketId: string | null;
+  seenAt: string;
+}
+
 export interface RomSettings {
   skin: SkinId;
   theme: ThemeId;
@@ -115,6 +123,7 @@ export interface RomSettings {
   sttWindowsLocale: string;
   memoryEnabled: boolean;
   memoryAutoLearn: boolean;
+  autoWebSearch: boolean;
   userStyleSamples: string[];
   knownClients: string[];
   rabbitHoleMinutes: number;

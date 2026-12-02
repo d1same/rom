@@ -112,12 +112,14 @@ fn extract_real_url(raw_href: &str) -> String {
     }
 }
 
-/// Performs a fast, zero-API-key web search via DuckDuckGo HTML and returns clean top results.
+/// Performs a fast, reliable zero-API-key live web search using DuckDuckGo HTML,
+/// automatically falling back to DuckDuckGo Lite and Wikipedia OpenSearch if throttled.
 pub async fn web_search(query: &str, max_results: usize) -> Result<WebSearchResponse, String> {
     let q = query.trim();
     if q.is_empty() {
         return Err("Enter a search query first.".to_string());
     }
+    let limit = max_results.clamp(1, 8);
 
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -125,61 +127,237 @@ pub async fn web_search(query: &str, max_results: usize) -> Result<WebSearchResp
         .build()
         .map_err(|e| e.to_string())?;
 
-    let url = format!("https://html.duckduckgo.com/html/?q={}", percent_encode(q));
-    let resp = client
-        .get(&url)
+    // 1. Primary: DuckDuckGo HTML
+    let mut results = Vec::new();
+    let html_url = format!("https://html.duckduckgo.com/html/?q={}", percent_encode(q));
+    if let Ok(resp) = client
+        .get(&html_url)
+        .header("Accept-Language", "en-US,en;q=0.9")
         .send()
         .await
-        .map_err(|e| format!("Web search request failed: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("Web search returned HTTP {}", resp.status()));
+    {
+        if resp.status().is_success() {
+            if let Ok(raw_bytes) = resp.bytes().await {
+                let capped = if raw_bytes.len() > 2 * 1024 * 1024 {
+                    &raw_bytes[..2 * 1024 * 1024]
+                } else {
+                    &raw_bytes[..]
+                };
+                let html = String::from_utf8_lossy(capped).to_string();
+                if let (Ok(link_re), Ok(snip_re)) = (
+                    Regex::new(r#"(?s)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#),
+                    Regex::new(r#"(?s)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#),
+                ) {
+                    let snippets: Vec<String> = snip_re
+                        .captures_iter(&html)
+                        .filter_map(|c| c.get(1).map(|m| strip_html_tags(m.as_str())))
+                        .collect();
+
+                    for (idx, cap) in link_re.captures_iter(&html).enumerate() {
+                        if results.len() >= limit {
+                            break;
+                        }
+                        let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                        let title = strip_html_tags(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
+                        let clean_url = extract_real_url(href);
+                        if title.is_empty() || !security::is_safe_http_url(&clean_url) {
+                            continue;
+                        }
+                        let snippet = snippets.get(idx).cloned().unwrap_or_default();
+                        results.push(WebSearchResult {
+                            title,
+                            url: clean_url,
+                            snippet,
+                        });
+                    }
+                }
+            }
+        }
     }
-    let raw_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let capped = if raw_bytes.len() > 2 * 1024 * 1024 {
-        &raw_bytes[..2 * 1024 * 1024]
-    } else {
-        &raw_bytes[..]
-    };
-    let html = String::from_utf8_lossy(capped).to_string();
 
-    let link_re = Regex::new(
-        r#"(?s)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#,
-    )
-    .map_err(|e| e.to_string())?;
-    let snip_re = Regex::new(
-        r#"(?s)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let snippets: Vec<String> = snip_re
-        .captures_iter(&html)
-        .filter_map(|c| c.get(1).map(|m| strip_html_tags(m.as_str())))
-        .collect();
-
-    let mut results = Vec::new();
-    for (idx, cap) in link_re.captures_iter(&html).enumerate() {
-        if results.len() >= max_results.clamp(1, 8) {
-            break;
+    // 2. Fallback: DuckDuckGo Lite (lightweight HTML endpoint, rarely throttled)
+    if results.is_empty() {
+        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={}", percent_encode(q));
+        if let Ok(resp) = client.get(&lite_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(raw_bytes) = resp.bytes().await {
+                    let capped = &raw_bytes[..raw_bytes.len().min(1024 * 1024)];
+                    let html = String::from_utf8_lossy(capped).to_string();
+                    if let (Ok(link_re), Ok(snip_re)) = (
+                        Regex::new(r#"(?s)<a[^>]*class=['"]result-link['"][^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>"#),
+                        Regex::new(r#"(?s)<td[^>]*class=['"]result-snippet['"][^>]*>(.*?)</td>"#),
+                    ) {
+                        let snippets: Vec<String> = snip_re
+                            .captures_iter(&html)
+                            .filter_map(|c| c.get(1).map(|m| strip_html_tags(m.as_str())))
+                            .collect();
+                        for (idx, cap) in link_re.captures_iter(&html).enumerate() {
+                            if results.len() >= limit {
+                                break;
+                            }
+                            let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                            let title = strip_html_tags(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
+                            let clean_url = extract_real_url(href);
+                            if title.is_empty() || !security::is_safe_http_url(&clean_url) {
+                                continue;
+                            }
+                            results.push(WebSearchResult {
+                                title,
+                                url: clean_url,
+                                snippet: snippets.get(idx).cloned().unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+            }
         }
-        let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let title_raw = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let title = strip_html_tags(title_raw);
-        let clean_url = extract_real_url(href);
-        if title.is_empty() || !security::is_safe_http_url(&clean_url) {
-            continue;
+    }
+
+    // 3. Fallback: Wikipedia OpenSearch API (fast, reliable factual reference)
+    if results.is_empty() {
+        let wiki_url = format!(
+            "https://en.wikipedia.org/w/api.php?action=opensearch&search={}&limit={}&namespace=0&format=json",
+            percent_encode(q),
+            limit
+        );
+        if let Ok(resp) = client.get(&wiki_url).send().await {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let (Some(titles), Some(descs), Some(urls)) = (
+                    val.get(1).and_then(|v| v.as_array()),
+                    val.get(2).and_then(|v| v.as_array()),
+                    val.get(3).and_then(|v| v.as_array()),
+                ) {
+                    for i in 0..titles.len().min(limit) {
+                        let title = titles[i].as_str().unwrap_or("").trim().to_string();
+                        let snippet = descs.get(i).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        let u = urls.get(i).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        if !title.is_empty() && security::is_safe_http_url(&u) {
+                            results.push(WebSearchResult {
+                                title,
+                                url: u,
+                                snippet,
+                            });
+                        }
+                    }
+                }
+            }
         }
-        let snippet = snippets.get(idx).cloned().unwrap_or_default();
-        results.push(WebSearchResult {
-            title,
-            url: clean_url,
-            snippet,
-        });
     }
 
     Ok(WebSearchResponse {
         query: q.to_string(),
         results,
     })
+}
+
+fn is_public_internet_url(raw: &str) -> bool {
+    if !security::is_safe_http_url(raw) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_lowercase();
+    if h == "localhost"
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "::1"
+        || h == "[::1]"
+    {
+        return false;
+    }
+    if let Ok(ip) = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_private()
+                    && !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+        };
+    }
+    true
+}
+
+/// Safely fetches a concise plain-text excerpt from a public web URL (SSRF-hardened, 256 KB cap).
+pub async fn fetch_web_snippet(url: &str) -> Result<String, String> {
+    if !is_public_internet_url(url) {
+        return Err("Refused non-public or malformed URL.".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 4 || !is_public_internet_url(attempt.url().as_str()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let capped = &bytes[..bytes.len().min(256 * 1024)];
+    let html = String::from_utf8_lossy(capped).to_string();
+
+    // Strip script & style blocks before stripping HTML tags
+    let no_scripts = Regex::new(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>")
+        .map(|re| re.replace_all(&html, " ").to_string())
+        .unwrap_or(html);
+    let plain = strip_html_tags(&no_scripts);
+    Ok(plain.chars().take(2200).collect())
+}
+
+/// Focuses the exact app that sent a notification (or launches it if minimized/closed).
+pub fn open_notification_app(app_hint: &str, title: Option<&str>) -> Result<String, String> {
+    let hint = app_hint.trim();
+    let low = hint.to_lowercase();
+
+    // 1. Try focusing an already-open window matching the app hint first
+    let focus_candidates: Vec<&str> = match low.as_str() {
+        "teams" => vec!["microsoft teams", "teams"],
+        "outlook" => vec!["outlook", "mail"],
+        "halo" => vec!["halopsa", "halo"],
+        "cordon" => vec!["cordon"],
+        "rmm" | "n-able" => vec!["n-able", "take control", "rmm"],
+        "slack" => vec!["slack"],
+        "discord" => vec!["discord"],
+        "edge" | "browser" => vec!["edge", "chrome", "brave"],
+        "chrome" => vec!["chrome"],
+        _ => vec![hint],
+    };
+
+    for cand in &focus_candidates {
+        if !cand.is_empty() && win32::focus_window_beacon(cand) {
+            return Ok(format!("Switched to {}", cand));
+        }
+    }
+
+    // 2. Also try focusing by the notification title (e.g. caller name or ticket ID!)
+    if let Some(t) = title {
+        let trimmed = t.trim();
+        if trimmed.len() >= 3 && win32::focus_window_beacon(trimmed) {
+            return Ok(format!("Switched to \"{}\"", trimmed));
+        }
+    }
+
+    // 3. Not currently open — try launching the app cleanly
+    if !hint.is_empty() {
+        if let Ok(res) = launch_app_or_tool(hint) {
+            return Ok(res.message);
+        }
+    }
+
+    Err(format!("Couldn't find or open app \"{}\".", hint))
 }
 
 // =========================================================================

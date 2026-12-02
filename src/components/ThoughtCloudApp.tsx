@@ -1,20 +1,35 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Cloud, MessageSquare, Sparkles, X } from "lucide-react";
+import {
+  Bell,
+  Check,
+  Cloud,
+  ExternalLink,
+  MessageSquare,
+  Sparkles,
+  Volume2,
+  X,
+} from "lucide-react";
 import type { RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
   acceptThoughtCloud,
+  completeRadarItem,
   getSettings,
   hideThoughtCloud,
   onRomEvent,
+  openNotificationApp,
+  speakText,
 } from "../lib/tauriApi";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
 
 interface ThoughtCloudPayload {
-  kind: string;
+  kind: string; // "clipboard" | "notification" | "monitor" | "hint" | "update"
   title: string;
   preview: string;
   fullText: string;
+  radarId?: number | null;
+  appHint?: string | null;
+  source?: string | null;
 }
 
 export const ThoughtCloudApp: React.FC = () => {
@@ -35,7 +50,7 @@ export const ThoughtCloudApp: React.FC = () => {
     };
   }, []);
 
-  // Quietly auto-dismiss after 7s (or 3.5s for monitor-move notice) unless hovered
+  // Quietly auto-dismiss unless hovered (notification stays 10s, clipboard 7s, monitor 3.5s)
   useEffect(() => {
     if (!cloud || hovering) {
       if (timerRef.current) {
@@ -44,7 +59,12 @@ export const ThoughtCloudApp: React.FC = () => {
       }
       return;
     }
-    const ms = cloud.kind === "monitor" ? 3500 : 7000;
+    const ms =
+      cloud.kind === "monitor"
+        ? 3500
+        : cloud.kind === "notification"
+          ? 10000
+          : 7000;
     timerRef.current = window.setTimeout(() => {
       setCloud(null);
       void hideThoughtCloud();
@@ -75,21 +95,29 @@ export const ThoughtCloudApp: React.FC = () => {
       <div
         style={{
           backgroundColor: theme.isLight
-            ? "rgba(247, 248, 250, 0.86)"
-            : "rgba(18, 22, 27, 0.82)",
+            ? "rgba(247, 248, 250, 0.90)"
+            : "rgba(16, 20, 26, 0.88)",
           borderColor: "var(--rom-border-strong)",
           color: "var(--rom-text)",
-          backdropFilter: "blur(12px)",
+          backdropFilter: "blur(14px)",
         }}
-        className="w-full rounded-[12px] border px-3 py-2 shadow-[0_10px_28px_rgba(0,0,0,0.34)] space-y-1.5"
+        className="w-full rounded-[12px] border px-3 py-2 shadow-[0_10px_28px_rgba(0,0,0,0.38)] space-y-1.5"
       >
         <div className="flex items-start justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <Cloud
-              className="w-3.5 h-3.5 shrink-0"
-              style={{ color: "var(--rom-accent)" }}
-              strokeWidth={1.75}
-            />
+            {cloud.kind === "notification" ? (
+              <Bell
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: "var(--rom-accent)" }}
+                strokeWidth={1.75}
+              />
+            ) : (
+              <Cloud
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: "var(--rom-accent)" }}
+                strokeWidth={1.75}
+              />
+            )}
             <span className="text-[11px] font-semibold truncate">{cloud.title}</span>
           </div>
           <button
@@ -108,10 +136,66 @@ export const ThoughtCloudApp: React.FC = () => {
 
         {cloud.preview && (
           <div
-            style={{ color: "var(--rom-text-muted)" }}
-            className="text-[10px] truncate"
+            style={{ color: "var(--rom-text-sec)" }}
+            className="text-[10px] line-clamp-2 leading-snug"
           >
-            “{cloud.preview}”
+            {cloud.kind === "notification" ? cloud.preview : `“${cloud.preview}”`}
+          </div>
+        )}
+
+        {cloud.kind === "notification" && (
+          <div className="flex items-center gap-1 pt-0.5 flex-wrap">
+            {cloud.appHint && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const hint = cloud.appHint ?? "";
+                  const t = cloud.title;
+                  setCloud(null);
+                  await hideThoughtCloud();
+                  await openNotificationApp(hint, t).catch(() => {});
+                }}
+                className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+              >
+                <ExternalLink className="w-2.5 h-2.5" strokeWidth={2} />
+                Open
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const txt = `Help me with this notification: ${cloud.fullText}`;
+                setCloud(null);
+                void acceptThoughtCloud("ask", txt);
+              }}
+              className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
+            >
+              <MessageSquare className="w-2.5 h-2.5" strokeWidth={1.75} />
+              Ask Rom
+            </button>
+            <button
+              type="button"
+              onClick={() => void speakText(cloud.fullText)}
+              title="Read aloud"
+              className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] cursor-pointer"
+            >
+              <Volume2 className="w-2.5 h-2.5" strokeWidth={1.75} />
+            </button>
+            {cloud.radarId != null && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = cloud.radarId!;
+                  setCloud(null);
+                  await completeRadarItem(id, true);
+                  await hideThoughtCloud();
+                }}
+                className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer ml-auto"
+              >
+                <Check className="w-2.5 h-2.5" strokeWidth={2} />
+                Done
+              </button>
+            )}
           </div>
         )}
 
@@ -157,7 +241,7 @@ export const ThoughtCloudApp: React.FC = () => {
           style={{
             backgroundColor: theme.isLight
               ? "rgba(247, 248, 250, 0.85)"
-              : "rgba(18, 22, 27, 0.80)",
+              : "rgba(16, 20, 26, 0.85)",
             borderColor: "var(--rom-border-strong)",
           }}
           className="w-2.5 h-2.5 rounded-full border"
@@ -166,7 +250,7 @@ export const ThoughtCloudApp: React.FC = () => {
           style={{
             backgroundColor: theme.isLight
               ? "rgba(247, 248, 250, 0.78)"
-              : "rgba(18, 22, 27, 0.72)",
+              : "rgba(16, 20, 26, 0.76)",
             borderColor: "var(--rom-border-strong)",
           }}
           className="w-1.5 h-1.5 rounded-full border"
