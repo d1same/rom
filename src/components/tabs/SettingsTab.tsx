@@ -525,12 +525,12 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* === 7. 100% LOCAL AI (OLLAMA) & RAM GUARDRAIL === */}
+      {/* === 7. 100% BUILT-IN LOCAL AI (HUGGING FACE GGUF — ZERO OLLAMA!) === */}
       <section className="rounded-xl border border-slate-800 bg-[#12181f] p-3 space-y-2.5">
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
             <Cpu className="w-4 h-4 text-cyan-300" />
-            100% Local AI (Ollama)
+            100% Built-in AI (Hugging Face · Zero Ollama)
           </span>
           <button
             onClick={() => void onRefreshDiagnostics()}
@@ -538,6 +538,30 @@ export const SettingsTab: React.FC<Props> = ({
           >
             <RefreshCw className="w-3 h-3" />
             Refresh
+          </button>
+        </div>
+
+        {/* Engine Mode Toggle */}
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            onClick={() => patch({ aiBackend: "builtin_llama" })}
+            className={`rounded-lg py-1.5 px-2 text-[11px] font-semibold border cursor-pointer ${
+              settings.aiBackend === "builtin_llama"
+                ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
+                : "bg-slate-900 border-slate-800 text-slate-400"
+            }`}
+          >
+            Built-in Engine (No Ollama)
+          </button>
+          <button
+            onClick={() => patch({ aiBackend: "external_ollama" })}
+            className={`rounded-lg py-1.5 px-2 text-[11px] font-semibold border cursor-pointer ${
+              settings.aiBackend === "external_ollama"
+                ? "bg-[var(--rom-accent-soft)] border-[var(--rom-border)] text-[var(--rom-accent)]"
+                : "bg-slate-900 border-slate-800 text-slate-400"
+            }`}
+          >
+            External Ollama (Optional)
           </button>
         </div>
 
@@ -555,14 +579,14 @@ export const SettingsTab: React.FC<Props> = ({
 
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-[10px] text-slate-400">Active Local Model</span>
+            <span className="text-[10px] text-slate-400">Active Hugging Face Model</span>
             <select
               value={settings.ollamaModel}
               onChange={(e) => {
                 const chosen = e.target.value;
                 patch({ ollamaModel: chosen });
-                // Automatically download the newly selected model if not pulled locally yet!
-                if (ollama?.reachable && !ollama.installedModels.some((m) => m.startsWith(chosen))) {
+                // Automatically download the newly selected GGUF model directly from Hugging Face!
+                if (!ollama?.installedModels.some((m) => m.startsWith(chosen))) {
                   void pullLocalModel(chosen);
                 }
               }}
@@ -597,26 +621,24 @@ export const SettingsTab: React.FC<Props> = ({
         <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
           <span className="text-[11px] text-slate-400">
             Status:{" "}
-            {ollama?.reachable && ollama.activeModelInstalled ? (
+            {ollama?.activeModelInstalled ? (
               <span className="text-emerald-300 font-medium">
-                Ready ({settings.ollamaModel})
-              </span>
-            ) : ollama?.reachable ? (
-              <span className="text-cyan-300 font-medium">
-                Downloading {settings.ollamaModel}...
+                Ready ({settings.ollamaModel} · Zero Ollama)
               </span>
             ) : (
-              <span className="text-amber-300">Auto-setting up Ollama...</span>
+              <span className="text-cyan-300 font-medium">
+                Downloading {settings.ollamaModel} from Hugging Face...
+              </span>
             )}
           </span>
           <div className="flex items-center gap-1.5">
-            {(!ollama?.reachable || !ollama?.activeModelInstalled) && (
+            {!ollama?.activeModelInstalled && (
               <button
                 onClick={() => void autoSetupLocalAi(settings.ollamaModel)}
                 className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer"
               >
                 <Download className="w-3 h-3" />
-                Auto-Download AI
+                Download from HF
               </button>
             )}
             <button

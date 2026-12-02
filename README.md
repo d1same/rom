@@ -40,15 +40,13 @@
 
 ---
 
-## Install on Windows 11 (One-Time Download — Auto-Updates Forever After!)
+## Install on Windows 11 (Zero Ollama! Zero Terminal! Auto-Updates Forever!)
 1. Go to **GitHub -> [`d1same/rom` Releases](https://github.com/d1same/rom/releases/latest)** and download **`Rom_*_x64-setup.exe`**.
-2. Install [Ollama](https://ollama.com) and pull your local model:
-   ```powershell
-   ollama pull qwen3.5:4b
-   # Optional alternative for warmer conversational writing:
-   ollama pull gemma4:e2b
-   ```
-3. Launch **Rom**! Every future push to `main` updates automatically inside the app.
+2. Run the installer and open **Rom** — that's it!
+   - Rom automatically fetches its private embedded `llama.cpp` runtime (~25 MB) and downloads **`Qwen 3.5 4B` GGUF (+ Vision encoder)** directly from **Hugging Face** into `%APPDATA%\Rom\` with a live progress bar.
+   - No Ollama installation, no background services, no admin rights, no terminal commands!
+   - When idle for 3 minutes, Rom terminates the local AI worker so RAM drops back under `<100 MB`.
+   - Every future push to `main` publishes a new Release and updates automatically inside the app.
 
 ---
 

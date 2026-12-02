@@ -1,0 +1,824 @@
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::ollama::{AiChunkEvent, AiErrorEvent, ModelProgressEvent};
+use crate::state::{app_data_dir, AppState};
+
+const LLAMA_PORT: u16 = 11439;
+const LLAMA_CPP_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinModelSpec {
+    pub id: String,
+    pub display_name: String,
+    pub hf_repo: String,
+    pub quant_hint: String,
+    pub supports_vision: bool,
+    pub approx_gb: f32,
+    pub tagline: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatus {
+    pub backend: String, // "builtin_llama" | "external_ollama"
+    pub engine_installed: bool,
+    pub server_running: bool,
+    pub active_model: String,
+    pub active_model_installed: bool,
+    pub installed_models: Vec<String>,
+    pub models_dir: String,
+    pub error: Option<String>,
+}
+
+struct RunningServer {
+    child: Child,
+    model_id: String,
+    last_used: Instant,
+}
+
+static SERVER_SLOT: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
+static DOWNLOAD_LOCK: OnceLock<AtomicBool> = OnceLock::new();
+
+fn server_slot() -> &'static Mutex<Option<RunningServer>> {
+    SERVER_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn download_lock() -> &'static AtomicBool {
+    DOWNLOAD_LOCK.get_or_init(|| AtomicBool::new(false))
+}
+
+/// Curated 2026 Hugging Face GGUF catalog — zero Ollama install required!
+pub fn builtin_catalog() -> Vec<BuiltinModelSpec> {
+    vec![
+        BuiltinModelSpec {
+            id: "qwen3.5:4b".to_string(),
+            display_name: "Qwen 3.5 4B (Best 16GB CPU + Vision)".to_string(),
+            hf_repo: "unsloth/Qwen3.5-4B-GGUF".to_string(),
+            quant_hint: "Q4_K_M".to_string(),
+            supports_vision: true,
+            approx_gb: 2.7,
+            tagline: "Fastest 16 GB RAM CPU fit + native screenshot/OCR vision".to_string(),
+        },
+        BuiltinModelSpec {
+            id: "gemma4:e2b".to_string(),
+            display_name: "Gemma 4 E2B (Warm Human Tone + Vision)".to_string(),
+            hf_repo: "unsloth/gemma-4-E2B-it-GGUF".to_string(),
+            quant_hint: "Q4_K_M".to_string(),
+            supports_vision: true,
+            approx_gb: 3.4,
+            tagline: "Google Gemma 4 — warmest human writing tone + native vision".to_string(),
+        },
+        BuiltinModelSpec {
+            id: "phi4-mini".to_string(),
+            display_name: "Phi-4 Mini (Ultra-Light CPU Text)".to_string(),
+            hf_repo: "unsloth/Phi-4-mini-instruct-GGUF".to_string(),
+            quant_hint: "Q4_K_M".to_string(),
+            supports_vision: false,
+            approx_gb: 2.5,
+            tagline: "Blazing fast text-only fallback when RAM is super tight".to_string(),
+        },
+        BuiltinModelSpec {
+            id: "gemma4:e4b".to_string(),
+            display_name: "Gemma 4 E4B (24–32GB Sweet Spot)".to_string(),
+            hf_repo: "unsloth/gemma-4-E4B-it-GGUF".to_string(),
+            quant_hint: "Q4_K_M".to_string(),
+            supports_vision: true,
+            approx_gb: 5.5,
+            tagline: "Stronger Tier 3 reasoning & vision for 24–32 GB RAM rigs".to_string(),
+        },
+    ]
+}
+
+pub fn find_spec(model_id: &str) -> BuiltinModelSpec {
+    builtin_catalog()
+        .into_iter()
+        .find(|m| m.id.eq_ignore_ascii_case(model_id))
+        .unwrap_or_else(|| builtin_catalog().remove(0))
+}
+
+pub fn engine_dir() -> PathBuf {
+    let d = app_data_dir().join("engine");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+pub fn models_root_dir() -> PathBuf {
+    let d = app_data_dir().join("models");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn safe_dir_name(model_id: &str) -> String {
+    model_id
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+pub fn model_dir_for(model_id: &str) -> PathBuf {
+    models_root_dir().join(safe_dir_name(model_id))
+}
+
+pub fn find_llama_server_exe() -> Option<PathBuf> {
+    let root = engine_dir();
+    let direct = root.join("llama-server.exe");
+    if direct.exists() {
+        return Some(direct);
+    }
+    // Check 1 level deep in case archive extracted into a subfolder
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path().join("llama-server.exe");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_model_files(model_id: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let dir = model_dir_for(model_id);
+    if !dir.exists() {
+        return (None, None);
+    }
+    let mut main_gguf: Option<PathBuf> = None;
+    let mut mmproj_gguf: Option<PathBuf> = None;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false) {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+                // Skip partial downloads
+                if name.ends_with(".part") {
+                    continue;
+                }
+                if name.contains("mmproj") {
+                    mmproj_gguf = Some(p);
+                } else {
+                    main_gguf = Some(p);
+                }
+            }
+        }
+    }
+    (main_gguf, mmproj_gguf)
+}
+
+pub fn list_installed_builtin_models() -> Vec<String> {
+    builtin_catalog()
+        .into_iter()
+        .filter(|spec| find_model_files(&spec.id).0.is_some())
+        .map(|spec| spec.id)
+        .collect()
+}
+
+pub fn get_engine_status(active_model: &str, backend: &str) -> EngineStatus {
+    let installed = list_installed_builtin_models();
+    let active_installed = find_model_files(active_model).0.is_some();
+    let running = server_slot()
+        .lock()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+
+    EngineStatus {
+        backend: backend.to_string(),
+        engine_installed: find_llama_server_exe().is_some(),
+        server_running: running,
+        active_model: active_model.to_string(),
+        active_model_installed: active_installed,
+        installed_models: installed,
+        models_dir: models_root_dir().to_string_lossy().to_string(),
+        error: None,
+    }
+}
+
+/// Immediately stops the private `llama-server.exe` child process so Windows reclaims 100% of RAM (<100 MB idle!).
+pub fn stop_llama_server() {
+    if let Ok(mut guard) = server_slot().lock() {
+        if let Some(mut srv) = guard.take() {
+            let _ = srv.child.kill();
+            let _ = srv.child.wait();
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfTreeItem {
+    path: String,
+    size: Option<u64>,
+}
+
+async fn download_file_with_progress(
+    app: &AppHandle,
+    url: &str,
+    dest: &Path,
+    model_label: &str,
+    stage_label: &str,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Rom-Desktop/1.0")
+        .timeout(Duration::from_secs(3600))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed ({}): {}", stage_label, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download failed ({}) HTTP {}", stage_label, resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let tmp_path = dest.with_extension("part");
+    let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u32 = 0;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| e.to_string())?;
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        downloaded += chunk.len() as u64;
+
+        if total > 0 {
+            let pct = ((downloaded * 100) / total).min(99) as u32;
+            if pct >= last_pct + 2 || pct == 99 {
+                last_pct = pct;
+                let _ = app.emit(
+                    "rom://model-progress",
+                    ModelProgressEvent {
+                        model: model_label.to_string(),
+                        status: stage_label.to_string(),
+                        percent: pct,
+                        completed_mb: downloaded / (1024 * 1024),
+                        total_mb: total / (1024 * 1024),
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&tmp_path, dest).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Downloads the official `ggml-org/llama.cpp` Windows x64 CPU engine ZIP (~25 MB) into `%APPDATA%\Rom\engine\`.
+pub async fn ensure_llama_engine_installed(app: &AppHandle, model_label: &str) -> Result<PathBuf, String> {
+    if let Some(exe) = find_llama_server_exe() {
+        return Ok(exe);
+    }
+
+    let _ = app.emit(
+        "rom://model-progress",
+        ModelProgressEvent {
+            model: model_label.to_string(),
+            status: "Downloading built-in AI runtime (llama.cpp ~25 MB)...".to_string(),
+            percent: 2,
+            completed_mb: 0,
+            total_mb: 0,
+            done: false,
+            error: None,
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("Rom-Desktop/1.0")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let rel: GithubRelease = client
+        .get(LLAMA_CPP_RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not fetch llama.cpp release: {}", e))?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Pick universal Windows x64 CPU build (runs on every stock Dell workstation without GPU driver issues)
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_lowercase();
+            n.contains("bin-win-cpu-x64") && n.ends_with(".zip")
+        })
+        .or_else(|| {
+            rel.assets.iter().find(|a| {
+                let n = a.name.to_lowercase();
+                n.contains("bin-win-avx2-x64") && n.ends_with(".zip")
+            })
+        })
+        .ok_or_else(|| "Could not find Windows x64 CPU binary in latest llama.cpp release.".to_string())?;
+
+    let zip_path = std::env::temp_dir().join("rom-llama-win-x64.zip");
+    download_file_with_progress(
+        app,
+        &asset.browser_download_url,
+        &zip_path,
+        model_label,
+        "Downloading built-in AI runtime...",
+    )
+    .await?;
+
+    let _ = app.emit(
+        "rom://model-progress",
+        ModelProgressEvent {
+            model: model_label.to_string(),
+            status: "Extracting built-in AI runtime...".to_string(),
+            percent: 98,
+            completed_mb: 0,
+            total_mb: 0,
+            done: false,
+            error: None,
+        },
+    );
+
+    let dst = engine_dir();
+    #[cfg(target_os = "windows")]
+    {
+        let zip_clone = zip_path.clone();
+        let dst_clone = dst.clone();
+        tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -Path $env:ROM_ZIP -DestinationPath $env:ROM_DST -Force",
+                ])
+                .env("ROM_ZIP", zip_clone.to_string_lossy().to_string())
+                .env("ROM_DST", dst_clone.to_string_lossy().to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Failed to extract llama.cpp: {}", e))?;
+    }
+    let _ = fs::remove_file(&zip_path);
+
+    find_llama_server_exe().ok_or_else(|| "llama-server.exe not found after extraction.".to_string())
+}
+
+/// Downloads the exact `Q4_K_M.gguf` (+ `mmproj` for vision models) straight from Hugging Face!
+pub async fn ensure_model_downloaded(app: &AppHandle, model_id: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let existing = find_model_files(model_id);
+    if let Some(main_path) = existing.0 {
+        return Ok((main_path, existing.1));
+    }
+
+    if download_lock().swap(true, Ordering::SeqCst) {
+        return Err("A model download is already in progress.".to_string());
+    }
+
+    let result = download_model_inner(app, model_id).await;
+    download_lock().store(false, Ordering::SeqCst);
+
+    match result {
+        Ok(paths) => {
+            let _ = app.emit(
+                "rom://model-progress",
+                ModelProgressEvent {
+                    model: model_id.to_string(),
+                    status: format!("{} downloaded & ready (100% local, zero Ollama)!", model_id),
+                    percent: 100,
+                    completed_mb: 0,
+                    total_mb: 0,
+                    done: true,
+                    error: None,
+                },
+            );
+            Ok(paths)
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "rom://model-progress",
+                ModelProgressEvent {
+                    model: model_id.to_string(),
+                    status: "Download failed".to_string(),
+                    percent: 0,
+                    completed_mb: 0,
+                    total_mb: 0,
+                    done: true,
+                    error: Some(e.clone()),
+                },
+            );
+            Err(e)
+        }
+    }
+}
+
+async fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    // 1. Make sure private llama-server.exe exists first
+    ensure_llama_engine_installed(app, model_id).await?;
+
+    let spec = find_spec(model_id);
+    let _ = app.emit(
+        "rom://model-progress",
+        ModelProgressEvent {
+            model: spec.id.clone(),
+            status: format!("Querying Hugging Face ({})...", spec.hf_repo),
+            percent: 2,
+            completed_mb: 0,
+            total_mb: 0,
+            done: false,
+            error: None,
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("Rom-Desktop/1.0")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let tree_url = format!("https://huggingface.co/api/models/{}/tree/main", spec.hf_repo);
+    let files: Vec<HfTreeItem> = client
+        .get(&tree_url)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Hugging Face ({}): {}", spec.hf_repo, e))?
+        .json()
+        .await
+        .map_err(|e| format!("Unexpected Hugging Face response: {}", e))?;
+
+    let quant_low = spec.quant_hint.to_lowercase();
+    let main_file = files
+        .iter()
+        .find(|f| {
+            let p = f.path.to_lowercase();
+            p.ends_with(".gguf") && !p.contains("mmproj") && p.contains(&quant_low)
+        })
+        .or_else(|| {
+            files.iter().find(|f| {
+                let p = f.path.to_lowercase();
+                p.ends_with(".gguf") && !p.contains("mmproj") && (p.contains("q4_k") || p.contains("q4_0"))
+            })
+        })
+        .ok_or_else(|| format!("No Q4 GGUF file found in Hugging Face repo {}", spec.hf_repo))?;
+
+    let mmproj_file = if spec.supports_vision {
+        files
+            .iter()
+            .find(|f| {
+                let p = f.path.to_lowercase();
+                p.ends_with(".gguf") && p.contains("mmproj") && (p.contains("f16") || p.contains("bf16"))
+            })
+            .or_else(|| {
+                files.iter().find(|f| {
+                    let p = f.path.to_lowercase();
+                    p.ends_with(".gguf") && p.contains("mmproj")
+                })
+            })
+    } else {
+        None
+    };
+
+    let target_dir = model_dir_for(&spec.id);
+    fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+    let main_filename = Path::new(&main_file.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.gguf");
+    let main_dest = target_dir.join(main_filename);
+    let main_url = format!(
+        "https://huggingface.co/{}/resolve/main/{}?download=true",
+        spec.hf_repo, main_file.path
+    );
+
+    download_file_with_progress(
+        app,
+        &main_url,
+        &main_dest,
+        &spec.id,
+        &format!("Downloading {} from Hugging Face...", main_filename),
+    )
+    .await?;
+
+    let mut mmproj_dest_opt = None;
+    if let Some(mm) = mmproj_file {
+        let mm_name = Path::new(&mm.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mmproj.gguf");
+        let mm_dest = target_dir.join(mm_name);
+        let mm_url = format!(
+            "https://huggingface.co/{}/resolve/main/{}?download=true",
+            spec.hf_repo, mm.path
+        );
+        if download_file_with_progress(
+            app,
+            &mm_url,
+            &mm_dest,
+            &spec.id,
+            "Downloading Vision encoder (mmproj)...",
+        )
+        .await
+        .is_ok()
+        {
+            mmproj_dest_opt = Some(mm_dest);
+        }
+    }
+
+    let _ = main_file.size;
+    Ok((main_dest, mmproj_dest_opt))
+}
+
+/// Ensures our private `llama-server.exe` is running on 127.0.0.1:11439 with the requested model loaded.
+async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) -> Result<(), String> {
+    // Check if already running with the same model
+    {
+        if let Ok(mut guard) = server_slot().lock() {
+            if let Some(srv) = guard.as_mut() {
+                if srv.model_id == model_id && srv.child.try_wait().ok().flatten().is_none() {
+                    srv.last_used = Instant::now();
+                    return Ok(());
+                } else {
+                    let _ = srv.child.kill();
+                    let _ = srv.child.wait();
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    let exe = ensure_llama_engine_installed(app, model_id).await?;
+    let (model_path, mmproj_path) = ensure_model_downloaded(app, model_id).await?;
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4);
+
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &LLAMA_PORT.to_string(),
+        "-m",
+        &model_path.to_string_lossy(),
+        "-c",
+        &num_ctx.clamp(2048, 8192).to_string(),
+        "-t",
+        &threads.to_string(),
+        "--jinja",
+    ]);
+
+    if let Some(mm) = mmproj_path {
+        cmd.args(["--mmproj", &mm.to_string_lossy()]);
+    }
+
+    // Keep Qwen3 / Qwen3.5 fast on CPU (disable long hidden thinking chains)
+    if model_id.to_lowercase().starts_with("qwen3") {
+        cmd.args(["--reasoning-budget", "0"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch built-in llama-server.exe: {}", e))?;
+
+    if let Ok(mut guard) = server_slot().lock() {
+        *guard = Some(RunningServer {
+            child,
+            model_id: model_id.to_string(),
+            last_used: Instant::now(),
+        });
+    }
+
+    // Wait for /health to report ready (up to 45s on slower CPUs)
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_default();
+    let health_url = format!("http://127.0.0.1:{}/health", LLAMA_PORT);
+
+    for _ in 0..90 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                return Ok(());
+            }
+        }
+    }
+
+    Err("Built-in AI engine took too long to load the model into RAM. Try phi4-mini or close a few browser tabs.".to_string())
+}
+
+/// Streams a chat (text + optional PNG screenshots) through the private built-in `llama-server.exe`!
+pub async fn stream_chat_builtin(
+    app: &AppHandle,
+    model_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    images_base64: Option<Vec<String>>,
+    num_ctx: u32,
+    request_id: &str,
+) -> Result<String, String> {
+    ensure_server_running(app, model_id, num_ctx).await?;
+
+    let user_content = if let Some(imgs) = images_base64.filter(|v| !v.is_empty()) {
+        let mut parts = vec![serde_json::json!({ "type": "text", "text": user_prompt })];
+        for b64 in imgs {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/png;base64,{}", b64) }
+            }));
+        }
+        serde_json::Value::Array(parts)
+    } else {
+        serde_json::Value::String(user_prompt.to_string())
+    };
+
+    let body = serde_json::json!({
+        "model": model_id,
+        "stream": true,
+        "temperature": 0.35,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_content }
+        ]
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", LLAMA_PORT);
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Built-in AI server request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("Built-in AI error ({}): {}", st, txt));
+    }
+
+    let mut full_text = String::new();
+    let mut buffer = String::new();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| e.to_string())?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buffer.find('\n') {
+            let line = buffer[..nl].trim().to_string();
+            buffer.drain(..=nl);
+            if line.is_empty() || !line.starts_with("data:") {
+                continue;
+            }
+            let payload = line.trim_start_matches("data:").trim();
+            if payload == "[DONE]" {
+                let _ = app.emit(
+                    "rom://ai-chunk",
+                    AiChunkEvent {
+                        request_id: request_id.to_string(),
+                        delta: String::new(),
+                        done: true,
+                    },
+                );
+                break;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+                    let _ = app.emit(
+                        "rom://ai-error",
+                        AiErrorEvent {
+                            request_id: request_id.to_string(),
+                            message: err.to_string(),
+                        },
+                    );
+                    return Err(err.to_string());
+                }
+                if let Some(delta) = val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|s| s.as_str())
+                {
+                    if !delta.is_empty() {
+                        full_text.push_str(delta);
+                        let _ = app.emit(
+                            "rom://ai-chunk",
+                            AiChunkEvent {
+                                request_id: request_id.to_string(),
+                                delta: delta.to_string(),
+                                done: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Refresh idle timer
+    if let Ok(mut guard) = server_slot().lock() {
+        if let Some(srv) = guard.as_mut() {
+            srv.last_used = Instant::now();
+        }
+    }
+
+    Ok(full_text)
+}
+
+/// Automatically downloads the built-in `llama.cpp` runtime (~25 MB) + default Hugging Face GGUF model
+/// on first launch / reinstall (ZERO Ollama needed!) AND runs the idle RAM-reclaim watchdog!
+pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
+    // 1. Auto-download runtime + model on first run/reinstall
+    let app_boot = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (backend, model_id) = {
+            let st = app_boot.state::<AppState>();
+            let res = st
+                .settings
+                .lock()
+                .map(|s| (s.ai_backend.clone(), s.ollama_model.clone()))
+                .unwrap_or_else(|_| ("builtin_llama".to_string(), "qwen3.5:4b".to_string()));
+            res
+        };
+        if backend == "builtin_llama" {
+            let _ = ensure_model_downloaded(&app_boot, &model_id).await;
+        }
+    });
+
+    // 2. Idle RAM Watchdog: cleanly terminates llama-server.exe after keep_alive (default 3m) -> <100 MB idle!
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let keep_alive_str = {
+                let st = app.state::<AppState>();
+                let res = st
+                    .settings
+                    .lock()
+                    .map(|s| s.ollama_keep_alive.clone())
+                    .unwrap_or_else(|_| "3m".to_string());
+                res
+            };
+            let max_idle_secs: u64 = match keep_alive_str.as_str() {
+                "0" => 10,
+                "1m" => 60,
+                "5m" => 300,
+                _ => 180,
+            };
+            if let Ok(mut guard) = server_slot().lock() {
+                if let Some(srv) = guard.as_ref() {
+                    if srv.last_used.elapsed().as_secs() >= max_idle_secs {
+                        if let Some(mut old) = guard.take() {
+                            let _ = old.child.kill();
+                            let _ = old.child.wait();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}

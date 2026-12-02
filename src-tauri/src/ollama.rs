@@ -505,6 +505,7 @@ pub async fn auto_install_ollama_and_model(
 /// 1. Starts Ollama automatically if installed locally.
 /// 2. Automatically downloads the configured model (`qwen3.5:4b`) if missing!
 /// 3. If Ollama isn't installed on this PC yet, triggers auto-setup automatically!
+#[allow(dead_code)]
 pub fn spawn_auto_model_bootstrap(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;

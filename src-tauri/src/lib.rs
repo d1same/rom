@@ -1,5 +1,6 @@
 mod audio;
 mod db;
+mod engine;
 mod observer;
 mod ocr;
 mod ollama;
@@ -219,10 +220,25 @@ fn get_hardware_profile(state: tauri::State<'_, AppState>) -> win32::HardwarePro
 async fn check_ollama_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<ollama::OllamaStatus, String> {
-    let (url, model) = {
+    let (backend, url, model) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.ollama_url.clone(), s.ollama_model.clone())
+        (s.ai_backend.clone(), s.ollama_url.clone(), s.ollama_model.clone())
     };
+    if backend == "builtin_llama" {
+        let es = engine::get_engine_status(&model, &backend);
+        return Ok(ollama::OllamaStatus {
+            reachable: es.engine_installed && es.active_model_installed,
+            installed_locally: es.engine_installed,
+            installed_models: es.installed_models,
+            active_model: es.active_model,
+            active_model_installed: es.active_model_installed,
+            error: if es.active_model_installed {
+                None
+            } else {
+                Some("Built-in AI is downloading the model directly from Hugging Face (no Ollama required).".to_string())
+            },
+        });
+    }
     Ok(ollama::check_status(&url, &model).await)
 }
 
@@ -236,9 +252,10 @@ async fn ask_ollama_stream(
     images_base64: Option<Vec<String>>,
     force_bypass_ram_guard: Option<bool>,
 ) -> Result<String, String> {
-    let (url, model, keep_alive, num_ctx, min_free) = {
+    let (backend, url, model, keep_alive, num_ctx, min_free) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
+            s.ai_backend.clone(),
             s.ollama_url.clone(),
             s.ollama_model.clone(),
             s.ollama_keep_alive.clone(),
@@ -261,18 +278,31 @@ async fn ask_ollama_stream(
     };
     let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
 
-    let result = ollama::stream_chat(
-        &app,
-        &url,
-        &model,
-        &system_prompt,
-        &user_prompt,
-        images_base64,
-        &keep_alive,
-        num_ctx,
-        &request_id,
-    )
-    .await;
+    let result = if backend == "builtin_llama" {
+        engine::stream_chat_builtin(
+            &app,
+            &model,
+            &system_prompt,
+            &user_prompt,
+            images_base64,
+            num_ctx,
+            &request_id,
+        )
+        .await
+    } else {
+        ollama::stream_chat(
+            &app,
+            &url,
+            &model,
+            &system_prompt,
+            &user_prompt,
+            images_base64,
+            &keep_alive,
+            num_ctx,
+            &request_id,
+        )
+        .await
+    };
 
     let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
         "focus_sprint"
@@ -285,10 +315,14 @@ async fn ask_ollama_stream(
 
 #[tauri::command]
 async fn unload_ollama_model(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let (url, model) = {
+    let (backend, url, model) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.ollama_url.clone(), s.ollama_model.clone())
+        (s.ai_backend.clone(), s.ollama_url.clone(), s.ollama_model.clone())
     };
+    if backend == "builtin_llama" {
+        engine::stop_llama_server();
+        return Ok(());
+    }
     ollama::unload_model(&url, &model).await
 }
 
@@ -298,11 +332,15 @@ async fn pull_local_model(
     state: tauri::State<'_, AppState>,
     model: Option<String>,
 ) -> Result<(), String> {
-    let (url, active_model) = {
+    let (backend, url, active_model) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.ollama_url.clone(), s.ollama_model.clone())
+        (s.ai_backend.clone(), s.ollama_url.clone(), s.ollama_model.clone())
     };
     let target = model.unwrap_or(active_model);
+    if backend == "builtin_llama" {
+        engine::ensure_model_downloaded(&app, &target).await?;
+        return Ok(());
+    }
     ollama::pull_model_stream(&app, &url, &target).await
 }
 
@@ -312,11 +350,15 @@ async fn auto_setup_local_ai(
     state: tauri::State<'_, AppState>,
     model: Option<String>,
 ) -> Result<(), String> {
-    let (url, active_model) = {
+    let (backend, url, active_model) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.ollama_url.clone(), s.ollama_model.clone())
+        (s.ai_backend.clone(), s.ollama_url.clone(), s.ollama_model.clone())
     };
     let target = model.unwrap_or(active_model);
+    if backend == "builtin_llama" {
+        engine::ensure_model_downloaded(&app, &target).await?;
+        return Ok(());
+    }
     ollama::auto_install_ollama_and_model(&app, &url, &target).await
 }
 
@@ -685,7 +727,7 @@ pub fn run() {
             win32::spawn_double_copy_watcher(handle.clone());
             observer::spawn_background_observer(handle.clone());
             ocr::spawn_pinned_ocr_watcher(handle.clone());
-            ollama::spawn_auto_model_bootstrap(handle.clone());
+            engine::spawn_builtin_bootstrap_and_idle_watchdog(handle.clone());
 
             if auto_updates {
                 updater::spawn_background_update_checker(handle);

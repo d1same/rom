@@ -268,6 +268,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     }
                 }
             } else if id == "quit" {
+                crate::engine::stop_llama_server();
                 app.exit(0);
             }
         })

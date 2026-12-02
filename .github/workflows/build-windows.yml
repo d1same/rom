@@ -89,8 +89,8 @@ jobs:
           body: |
             ## Rom ${{ steps.version.outputs.tag }} — Local-First, ADHD-Friendly MSP AI Companion (Windows 11)
 
-            - **First-time install:** Download and run **`Rom_${{ steps.version.outputs.version }}_x64-setup.exe`** below (no admin UAC required).
-            - **Zero-terminal AI setup:** On first launch or reinstall, Rom automatically installs/starts local Ollama and downloads `qwen3.5:4b` right inside the app with a live progress bar!
+            - **First-time install:** Download and run **`Rom_${{ steps.version.outputs.version }}_x64-setup.exe`** below (no admin UAC required, **no Ollama install required!**).
+            - **Zero-dependency Built-in AI:** On first launch or reinstall, Rom automatically downloads its private `llama.cpp` runtime (~25 MB) + `Qwen 3.5 4B` GGUF directly from **Hugging Face** with a live progress bar, and unloads to `<100 MB` RAM when idle!
             - **Auto-Updates:** Installed copies of Rom detect new GitHub releases automatically and upgrade themselves in-app.
           files: |
             src-tauri/target/release/bundle/nsis/*.exe

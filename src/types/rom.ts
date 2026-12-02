@@ -82,6 +82,7 @@ export interface RomSettings {
   brainDumpHotkey: string;
   doubleCopyEnabled: boolean;
   clipboardSecretAutoClearSec: number;
+  aiBackend: "builtin_llama" | "external_ollama";
   ollamaUrl: string;
   ollamaModel: string;
   ollamaKeepAlive: string;

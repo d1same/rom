@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   brainDumpHotkey: "Ctrl+Alt+V",
   doubleCopyEnabled: true,
   clipboardSecretAutoClearSec: 30,
+  aiBackend: "builtin_llama",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "qwen3.5:4b",
   ollamaKeepAlive: "3m",

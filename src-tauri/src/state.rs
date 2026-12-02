@@ -59,6 +59,7 @@ pub struct RomSettings {
     pub brain_dump_hotkey: String,
     pub double_copy_enabled: bool,
     pub clipboard_secret_auto_clear_sec: u32,
+    pub ai_backend: String, // "builtin_llama" (default, zero Ollama!) | "external_ollama"
     pub ollama_url: String,
     pub ollama_model: String,
     pub ollama_keep_alive: String,
@@ -94,6 +95,7 @@ impl Default for RomSettings {
             brain_dump_hotkey: "Ctrl+Alt+V".to_string(),
             double_copy_enabled: true,
             clipboard_secret_auto_clear_sec: 30,
+            ai_backend: "builtin_llama".to_string(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             ollama_model: "qwen3.5:4b".to_string(),
             ollama_keep_alive: "3m".to_string(),
