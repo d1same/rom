@@ -159,6 +159,16 @@ fn set_focus_sprint_active(
 }
 
 #[tauri::command]
+fn trigger_mascot_trick(app: AppHandle, trick: String) -> Result<(), String> {
+    let valid = match trick.as_str() {
+        "spin360" | "flip360" | "stretch" | "peek" | "dance" => trick,
+        _ => "spin360".to_string(),
+    };
+    let _ = app.emit("rom://mascot-trick", valid);
+    Ok(())
+}
+
+#[tauri::command]
 fn toggle_hud(app: AppHandle, tab: Option<String>) -> Result<bool, String> {
     let Some(hud) = app.get_webview_window("hud") else {
         return Err("HUD window missing".to_string());
@@ -1341,6 +1351,7 @@ pub fn run() {
             update_settings,
             set_mascot_state,
             set_focus_sprint_active,
+            trigger_mascot_trick,
             toggle_hud,
             set_hud_pinned,
             hide_hud,

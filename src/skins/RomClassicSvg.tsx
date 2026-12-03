@@ -80,8 +80,8 @@ export const RomClassicSvg: React.FC<Props> = ({
         </g>
       )}
 
-      {/* Left stubby hand */}
-      <g className={isCelebrate ? "anim-hand-wave" : "rom-spring"}>
+      {/* Left stubby hand (gentle idle swing + wave on celebrate) */}
+      <g className={isCelebrate ? "anim-hand-wave" : isSleep ? "rom-spring" : "anim-arm-idle-l"}>
         <path
           d={
             isCelebrate
@@ -95,8 +95,8 @@ export const RomClassicSvg: React.FC<Props> = ({
         />
       </g>
 
-      {/* Right stubby hand (waves enthusiastically on ALERT & CELEBRATE) */}
-      <g className={isAlert || isCelebrate ? "anim-hand-wave" : "rom-spring"}>
+      {/* Right stubby hand (gentle idle swing + waves enthusiastically on ALERT & CELEBRATE) */}
+      <g className={isAlert || isCelebrate ? "anim-hand-wave" : isSleep ? "rom-spring" : "anim-arm-idle-r"}>
         <path
           d={
             isAlert || isCelebrate

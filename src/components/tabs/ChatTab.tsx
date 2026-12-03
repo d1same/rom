@@ -69,6 +69,7 @@ import {
   setFocusSprintActive,
   setMascotState,
   speakText,
+  triggerMascotTrick,
   webSearch,
 } from "../../lib/tauriApi";
 import {
@@ -1023,6 +1024,28 @@ export const ChatTab: React.FC<Props> = ({
         if (!opts?.followUp && useMode === "ask" && !useForceWeb) {
           if (/^(?:show\s+)?(?:my\s+)?notifications?$|^inbox$|^alerts?$/i.test(low)) {
             onOpenNotifications();
+            return;
+          }
+
+          // Fun instant full-body mascot animations ("do a 360", "do a flip", "dance", "stretch")
+          if (/^(?:do\s+a\s+)?(?:360|spin|twirl)$/i.test(low)) {
+            await triggerMascotTrick("spin360");
+            pushRom({ text: "360° spin!" });
+            return;
+          }
+          if (/^(?:do\s+a\s+)?(?:flip|backflip|barrel\s*roll)$/i.test(low)) {
+            await triggerMascotTrick("flip360");
+            pushRom({ text: "360° flip!" });
+            return;
+          }
+          if (/^(?:dance|wiggle|boogie)$/i.test(low)) {
+            await triggerMascotTrick("dance");
+            pushRom({ text: "Happy dance activated!" });
+            return;
+          }
+          if (/^(?:stretch|yawn)$/i.test(low)) {
+            await triggerMascotTrick("stretch");
+            pushRom({ text: "Big stretch!" });
             return;
           }
 

@@ -79,12 +79,13 @@ import {
   setMascotState,
   snoozeReminder,
   startRegionSnip,
+  triggerMascotTrick,
   unloadOllamaModel,
   updateSettings,
 } from "../lib/tauriApi";
 import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
 import { SKIN_REGISTRY } from "../skins/registry";
-import { MascotRenderer } from "../skins/MascotRenderer";
+import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 import { ShortcutRecorder } from "./ui/ShortcutRecorder";
 import { MemoryPanel } from "./tabs/MemoryPanel";
 import { RadarTab } from "./tabs/RadarTab";
@@ -175,6 +176,7 @@ export const SettingsHubApp: React.FC = () => {
 
   // Interactive controls state
   const [previewState, setPreviewState] = useState<MascotState>("idle");
+  const [previewTrick, setPreviewTrick] = useState<{ trick: MascotTrick; nonce: number } | null>(null);
   const [demoCycling, setDemoCycling] = useState(false);
   const [unloading, setUnloading] = useState(false);
   const [newSample, setNewSample] = useState("");
@@ -637,6 +639,34 @@ export const SettingsHubApp: React.FC = () => {
                     ))}
                   </div>
 
+                  {/* Full-Body Trick Preview Buttons (360° Spin, 360° Flip, Dance, Stretch, Peek) */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px] font-medium mr-0.5">
+                      Body Moves:
+                    </span>
+                    {(
+                      [
+                        { id: "spin360", label: "360° Spin" },
+                        { id: "flip360", label: "360° Flip" },
+                        { id: "dance", label: "Dance" },
+                        { id: "stretch", label: "Stretch" },
+                        { id: "peek", label: "Peek" },
+                      ] as const
+                    ).map((tr) => (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        onClick={() => {
+                          setPreviewTrick({ trick: tr.id, nonce: Date.now() });
+                          void triggerMascotTrick(tr.id);
+                        }}
+                        className="rom-btn px-2 py-0.5 text-[10px] font-medium hover:text-[var(--rom-accent)] cursor-pointer"
+                      >
+                        {tr.label}
+                      </button>
+                    ))}
+                  </div>
+
                   <div className="grid grid-cols-3 gap-2">
                     {[...coreSkins, ...bonusSkins].map((skin) => {
                       const active = settings.skin === skin.id;
@@ -656,6 +686,7 @@ export const SettingsHubApp: React.FC = () => {
                             state={previewState}
                             alertCount={3}
                             size={46}
+                            trickSignal={previewTrick}
                             interactive
                           />
                           <div className="min-w-0">

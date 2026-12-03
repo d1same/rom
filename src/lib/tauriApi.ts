@@ -106,6 +106,13 @@ export async function setFocusSprintActive(active: boolean): Promise<void> {
   await invoke("set_focus_sprint_active", { active });
 }
 
+export async function triggerMascotTrick(
+  trick: "spin360" | "flip360" | "stretch" | "peek" | "dance"
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("trigger_mascot_trick", { trick });
+}
+
 export async function toggleHud(tab?: string): Promise<boolean> {
   if (!isTauriRuntime()) return true;
   return invoke<boolean>("toggle_hud", { tab: tab ?? null });
