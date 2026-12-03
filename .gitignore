@@ -16,7 +16,8 @@ Thumbs.db
 .idea/
 
 # Local AI Models & User Data (never commit client data or weights!)
-models/
+/models/
+!public/models/
 *.onnx
 *.gguf
 *.bin

@@ -567,6 +567,41 @@ export function buildHeroMascotRig(skin: SkinId): HeroRigRefs {
     rig.rightEyelid = right.eyelid;
     rig.leftBrow = left.brow;
     rig.rightBrow = right.brow;
+
+    // Articulated expressive chrome arms + gloved hands for standing Pixar Neo-Clip!
+    const buildClipArm = (side: -1 | 1) => {
+      const arm = new THREE.Group();
+      arm.position.set(side * 0.44, -0.14, 0.02);
+      const joint = new THREE.Mesh(new THREE.SphereGeometry(0.08, 14, 14), matTitanium);
+      const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.055, 0.28, 8, 12), matChrome);
+      upper.position.set(side * 0.12, -0.14, 0.05);
+      upper.rotation.z = side * 0.48;
+      const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.022, 10, 18), matTitanium);
+      cuff.rotation.x = Math.PI / 2;
+      cuff.position.set(side * 0.22, -0.26, 0.09);
+      const glove = new THREE.Mesh(new THREE.SphereGeometry(0.115, 16, 16), matCeramicCream);
+      glove.scale.set(1.05, 0.9, 1.15);
+      glove.position.set(side * 0.25, -0.34, 0.12);
+      const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.032, 0.06, 6, 10), matCeramicCream);
+      thumb.position.set(side * 0.18, -0.30, 0.18);
+      thumb.rotation.z = side * -0.5;
+      arm.add(joint, upper, cuff, glove, thumb);
+      return arm;
+    };
+    const clipLeftArm = buildClipArm(-1);
+    const clipRightArm = buildClipArm(1);
+    body.add(clipLeftArm, clipRightArm);
+    rig.leftArm = clipLeftArm;
+    rig.rightArm = clipRightArm;
+
+    // Sleek standing cyber-sneakers / hover shoes underneath the bottom loop
+    for (const sx of [-0.18, 0.24]) {
+      const shoe = new THREE.Mesh(makeRoundedBox(0.24, 0.15, 0.36, 0.07, 0.03), matTitanium);
+      shoe.position.set(sx, -1.16, 0.05);
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.03, 0.34), matGlow);
+      trim.position.set(sx, -1.23, 0.05);
+      body.add(shoe, trim);
+    }
   } else if (skin === "cyber_rover") {
     // =========================================================================
     // 3. CYBER ROVER: Sculpted Ceramic-White & Titanium Cyber Pup!

@@ -1,8 +1,19 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import type { MascotState, SkinId } from "../types/rom";
-import { buildHeroMascotRig } from "./mascot3d/rigs";
-import { createStudioEnvironment } from "./mascot3d/textures";
+import { buildHeroMascotRig, type HeroRigRefs } from "./mascot3d/rigs";
+import { createSoftShadowTexture, createStudioEnvironment } from "./mascot3d/textures";
+import {
+  BUILTIN_GLB_URLS,
+  loadGlbFromArrayBuffer,
+  loadGlbFromUrl,
+  type LoadedGlbCharacter,
+} from "./mascot3d/glbController";
+import {
+  getCustomGlbMeta,
+  loadCustomGlbBuffer,
+  subscribeCustomGlbChanges,
+} from "./mascot3d/customModelStore";
 
 export type MascotTrick = "spin360" | "flip360" | "stretch" | "peek" | "dance";
 
@@ -34,14 +45,26 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   const propsRef = useRef({ state, lookX, lookY });
   propsRef.current = { state, lookX, lookY };
 
+  const [customGlbRevision, setCustomGlbRevision] = useState<number>(
+    () => getCustomGlbMeta()?.updatedAt ?? 0
+  );
+
   const trickRef = useRef<{ trick: MascotTrick; start: number } | null>(null);
+  const glbControllerRef = useRef<LoadedGlbCharacter | null>(null);
   const squishStartRef = useRef<number>(0);
   const userOrbitYawRef = useRef<number>(0);
   const dragRef = useRef<{ active: boolean; lastX: number }>({ active: false, lastX: 0 });
 
   useEffect(() => {
+    return subscribeCustomGlbChanges(() => {
+      setCustomGlbRevision(getCustomGlbMeta()?.updatedAt ?? 0);
+    });
+  }, []);
+
+  useEffect(() => {
     if (trickSignal) {
       trickRef.current = { trick: trickSignal.trick, start: performance.now() };
+      glbControllerRef.current?.playTrickAnimation(trickSignal.trick);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trickSignal?.nonce]);
@@ -73,52 +96,138 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
     renderer.setSize(size, size);
     renderer.setClearColor(0x000000, 0);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    renderer.toneMappingExposure = 1.14;
     container.replaceChildren(renderer.domElement);
 
     const scene = new THREE.Scene();
-    // Real PMREM Studio Softbox reflections for chrome, brushed titanium, gold & curved glass!
     const studioEnv = createStudioEnvironment(renderer);
     scene.environment = studioEnv.envMap;
-    scene.environmentIntensity = 0.88;
+    scene.environmentIntensity = 0.92;
 
     const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 50);
-    camera.position.set(0, 0.14, 5.25);
-    camera.lookAt(0, -0.04, 0);
+    camera.position.set(0, 0.20, 4.95);
+    camera.lookAt(0, -0.02, 0);
 
     // Sculpted 3-Point + Rim Studio Lighting
-    const hemi = new THREE.HemisphereLight(0xf6fffc, 0x1a2230, 0.85);
+    const hemi = new THREE.HemisphereLight(0xf6fffc, 0x1a2230, 0.9);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
-    keyLight.position.set(2.8, 4.4, 4.6);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.65);
+    keyLight.position.set(2.8, 4.5, 4.6);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x6bf5c5, 1.15);
+    const rimLight = new THREE.DirectionalLight(0x6bf5c5, 1.05);
     rimLight.position.set(-3.4, 2.4, -2.8);
     scene.add(rimLight);
 
-    const warmFill = new THREE.DirectionalLight(0xffdcb8, 0.45);
-    warmFill.position.set(2.6, -1.8, 2.2);
+    const warmFill = new THREE.DirectionalLight(0xffdcb8, 0.50);
+    warmFill.position.set(2.6, -1.6, 2.4);
     scene.add(warmFill);
 
-    const rig = buildHeroMascotRig(skin);
-    scene.add(rig.root);
+    // Master stage root + dynamic body transform group
+    const stageRoot = new THREE.Group();
+    const bodyPivot = new THREE.Group();
+    stageRoot.add(bodyPivot);
+    scene.add(stageRoot);
+
+    const shadowTex = createSoftShadowTexture();
+    const shadowMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.35, 2.35),
+      new THREE.MeshBasicMaterial({
+        map: shadowTex,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.88,
+      })
+    );
+    shadowMesh.rotation.x = -Math.PI / 2;
+    shadowMesh.position.y = -1.24;
+    stageRoot.add(shadowMesh);
+
+    const alertRingMat = new THREE.MeshStandardMaterial({
+      color: 0x5ef2c0,
+      emissive: new THREE.Color(0x5ef2c0),
+      emissiveIntensity: 1.5,
+      roughness: 0.2,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0,
+    });
+    const alertRing = new THREE.Mesh(new THREE.TorusGeometry(1.14, 0.026, 12, 56), alertRingMat);
+    alertRing.rotation.x = Math.PI / 2;
+    alertRing.position.y = -1.12;
+    stageRoot.add(alertRing);
+
+    let proceduralRig: HeroRigRefs | null = null;
+    let glbChar: LoadedGlbCharacter | null = null;
+    let disposed = false;
+
+    const mountProceduralFallback = () => {
+      if (disposed || proceduralRig || glbChar) return;
+      const rig = buildHeroMascotRig(skin);
+      // Hide duplicate shadow & alertRing from procedural rig since stageRoot already renders them
+      rig.shadowMesh.visible = false;
+      rig.alertRing.visible = false;
+      bodyPivot.add(rig.root);
+      proceduralRig = rig;
+    };
+
+    // Load Priority: 1) User Custom `.glb` -> 2) Bundled Artist-Sculpted CC0 `.glb` -> 3) Standing Chrome Neo-Clip
+    const loadActiveModel = async () => {
+      try {
+        if (customGlbRevision > 0) {
+          const customBuf = await loadCustomGlbBuffer();
+          if (customBuf && !disposed) {
+            const loaded = await loadGlbFromArrayBuffer(customBuf);
+            if (disposed) {
+              loaded.dispose();
+              return;
+            }
+            glbChar = loaded;
+            glbControllerRef.current = loaded;
+            bodyPivot.add(loaded.group);
+            loaded.setTargetState(propsRef.current.state);
+            return;
+          }
+        }
+
+        const builtinUrl = BUILTIN_GLB_URLS[skin];
+        if (builtinUrl && !disposed) {
+          const loaded = await loadGlbFromUrl(builtinUrl);
+          if (disposed) {
+            loaded.dispose();
+            return;
+          }
+          glbChar = loaded;
+          glbControllerRef.current = loaded;
+          bodyPivot.add(loaded.group);
+          loaded.setTargetState(propsRef.current.state);
+          return;
+        }
+      } catch (err) {
+        console.warn("GLB model load failed; falling back to sculpted 3D rig:", err);
+      }
+      mountProceduralFallback();
+    };
+
+    void loadActiveModel();
 
     let smoothYaw = 0;
     let smoothPitch = 0;
     let smoothEyeX = 0;
     let smoothEyeY = 0;
+    let lastFrameMs = performance.now();
     let lastFaceDrawMs = 0;
     let rafId = 0;
     const t0 = performance.now();
 
     const animate = (now: number) => {
       rafId = window.requestAnimationFrame(animate);
+      const dt = Math.min((now - lastFrameMs) * 0.001, 0.08);
+      lastFrameMs = now;
       const t = (now - t0) * 0.001;
       const { state: st, lookX: lx, lookY: ly } = propsRef.current;
 
-      // Dynamic emissive accent per mascot state
       const glowHex =
         st === "alert" || st === "on_hold"
           ? 0xffb84d
@@ -127,30 +236,23 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
             : st === "sleeping"
               ? 0x45605a
               : 0x5ef2c0;
-      const glowIntensity = st === "sleeping" ? 0.4 : st === "celebrate" ? 2.3 : 1.75;
-      for (const m of rig.emissiveMats) {
-        m.color.setHex(glowHex);
-        m.emissive.setHex(glowHex);
-        m.emissiveIntensity = glowIntensity;
-      }
 
-      // Holographic status ring
-      const ringMat = rig.alertRing.material as THREE.MeshStandardMaterial;
+      // Status halo ring
       const showRing =
         st === "alert" ||
         st === "scanning" ||
         st === "focus_sprint" ||
         st === "on_call" ||
         st === "celebrate";
-      ringMat.opacity += ((showRing ? 0.72 : 0) - ringMat.opacity) * 0.12;
-      ringMat.color.setHex(glowHex);
-      ringMat.emissive.setHex(glowHex);
-      rig.alertRing.rotation.z = t * 1.4;
+      alertRingMat.opacity += ((showRing ? 0.72 : 0) - alertRingMat.opacity) * 0.12;
+      alertRingMat.color.setHex(glowHex);
+      alertRingMat.emissive.setHex(glowHex);
+      alertRing.rotation.z = t * 1.4;
 
       // Full-body 3D cursor yaw & pitch across ALL monitors!
-      // Mouse left -> whole 3D body turns LEFT (~58°); Mouse right -> whole 3D body turns RIGHT!
-      const targetYaw = (st === "sleeping" ? 0 : lx * 1.02) + userOrbitYawRef.current;
-      const targetPitch = st === "sleeping" ? 0.22 : ly * 0.36;
+      // Mouse left -> whole 3D character turns LEFT (~60°); Mouse right -> turns RIGHT!
+      const targetYaw = (st === "sleeping" ? 0 : lx * 1.05) + userOrbitYawRef.current;
+      const targetPitch = st === "sleeping" ? 0.18 : ly * 0.34;
       smoothYaw += (targetYaw - smoothYaw) * 0.12;
       smoothPitch += (targetPitch - smoothPitch) * 0.12;
       smoothEyeX += (lx - smoothEyeX) * 0.18;
@@ -165,60 +267,49 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       let sy = 1;
       let sz = 1;
 
-      // Continuous full-body state choreography
+      const hasSkeletalClips = (glbChar?.clips.length ?? 0) > 0;
+
+      // Expressive full-body motion (layered gently on top of real skeletal animations!)
       if (st === "alert") {
         const hop = Math.abs(Math.sin(t * 5.2));
-        posY = hop * 0.34;
-        extraYaw = Math.sin(t * 2.6) * 0.42;
-        extraRoll = Math.sin(t * 5.2) * 0.12;
-        sy = 0.94 + hop * 0.12;
-        sx = 1.04 - hop * 0.06;
-        sz = sx;
+        posY = hop * (hasSkeletalClips ? 0.16 : 0.34);
+        extraYaw = Math.sin(t * 2.6) * 0.35;
+        extraRoll = Math.sin(t * 5.2) * 0.08;
       } else if (st === "celebrate") {
         const jump = Math.abs(Math.sin(t * 4.4));
-        posY = jump * 0.44;
-        extraYaw = (t * 4.2) % (Math.PI * 2);
-        sy = 0.92 + jump * 0.14;
-        sx = 1.05 - jump * 0.07;
-        sz = sx;
+        posY = jump * (hasSkeletalClips ? 0.18 : 0.44);
+        extraYaw = (t * 3.8) % (Math.PI * 2);
       } else if (st === "thinking") {
-        posY = Math.sin(t * 2.4) * 0.10;
-        extraYaw = Math.sin(t * 1.4) * 0.38;
-        extraRoll = Math.sin(t * 1.4) * 0.10;
+        posY = Math.sin(t * 2.4) * 0.06;
+        extraYaw = Math.sin(t * 1.4) * 0.34;
+        extraRoll = Math.sin(t * 1.4) * 0.07;
       } else if (st === "scanning") {
-        posY = Math.sin(t * 3.0) * 0.08;
+        posY = Math.sin(t * 3.0) * 0.05;
         extraYaw = Math.sin(t * 2.1) * 0.72;
-        extraPitch = 0.10;
+        extraPitch = 0.08;
       } else if (st === "speaking") {
-        const bounce = Math.abs(Math.sin(t * 7.5));
-        posY = bounce * 0.14;
-        extraRoll = Math.sin(t * 3.8) * 0.07;
+        const bounce = Math.abs(Math.sin(t * 7.2));
+        posY = bounce * (hasSkeletalClips ? 0.06 : 0.14);
+        extraRoll = Math.sin(t * 3.6) * 0.05;
       } else if (st === "focus_sprint") {
-        posY = 0.08 + Math.sin(t * 3.2) * 0.08;
-        extraPitch = 0.14;
+        posY = 0.05 + Math.sin(t * 3.2) * 0.05;
+        extraPitch = 0.10;
       } else if (st === "on_call") {
-        posY = Math.sin(t * 2.6) * 0.07;
-        extraPitch = Math.sin(t * 3.2) * 0.12;
+        posY = Math.sin(t * 2.6) * 0.05;
+        extraPitch = Math.sin(t * 3.2) * 0.08;
       } else if (st === "on_hold") {
-        posX = Math.sin(t * 1.8) * 0.12;
-        extraRoll = Math.sin(t * 1.8) * 0.12;
-        extraYaw = Math.sin(t * 1.8) * 0.20;
+        posX = Math.sin(t * 1.8) * 0.10;
+        extraRoll = Math.sin(t * 1.8) * 0.09;
+        extraYaw = Math.sin(t * 1.8) * 0.18;
       } else if (st === "sleeping") {
-        posY = -0.14 + Math.sin(t * 1.4) * 0.04;
-        sy = 0.93 + Math.sin(t * 1.4) * 0.035;
-        sx = 1.05 - Math.sin(t * 1.4) * 0.025;
-        sz = sx;
+        posY = -0.10 + Math.sin(t * 1.4) * 0.03;
       } else {
-        // Organic lively idle hover + gentle breathing sway
-        posY = Math.sin(t * 2.1) * 0.10;
-        posX = Math.sin(t * 1.05) * 0.05;
-        extraRoll = Math.sin(t * 1.05) * 0.045;
-        sy = 1 + Math.sin(t * 2.1) * 0.022;
-        sx = 1 - Math.sin(t * 2.1) * 0.012;
-        sz = sx;
+        posY = Math.sin(t * 2.0) * (hasSkeletalClips ? 0.045 : 0.10);
+        posX = Math.sin(t * 1.0) * 0.03;
+        extraRoll = Math.sin(t * 1.0) * 0.03;
       }
 
-      // Full-body 3D Tricks (real 360° spin, 360° flip, dance, stretch, peek!)
+      // Full-body 3D Tricks (real 360° turntable spin, 360° flip, dance, stretch, peek!)
       if (trickRef.current) {
         const elapsed = (now - trickRef.current.start) * 0.001;
         const tr = trickRef.current.trick;
@@ -231,26 +322,26 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
           const ease = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
           if (tr === "spin360") {
             extraYaw += ease * Math.PI * 2;
-            posY += Math.sin(p * Math.PI) * 0.32;
+            posY += Math.sin(p * Math.PI) * 0.28;
           } else if (tr === "flip360") {
             extraPitch -= ease * Math.PI * 2;
-            posY += Math.sin(p * Math.PI) * 0.40;
+            posY += Math.sin(p * Math.PI) * 0.36;
           } else if (tr === "stretch") {
             const wave = Math.sin(p * Math.PI);
-            sy *= 1 + wave * 0.22;
-            sx *= 1 - wave * 0.11;
-            sz *= 1 - wave * 0.11;
-            posY += wave * 0.16;
+            sy *= 1 + wave * 0.18;
+            sx *= 1 - wave * 0.09;
+            sz *= 1 - wave * 0.09;
+            posY += wave * 0.14;
           } else if (tr === "peek") {
             const sweep = Math.sin(p * Math.PI * 2);
             extraYaw += sweep * 0.96;
-            posX += sweep * 0.16;
-            extraRoll += -sweep * 0.11;
+            posX += sweep * 0.14;
+            extraRoll += -sweep * 0.09;
           } else if (tr === "dance") {
             const groove = Math.sin(p * Math.PI * 4);
-            extraYaw += groove * 0.52;
-            extraRoll += groove * 0.18;
-            posY += Math.abs(groove) * 0.22;
+            extraYaw += groove * 0.45;
+            extraRoll += groove * 0.14;
+            posY += Math.abs(groove) * 0.16;
           }
         }
       }
@@ -260,167 +351,87 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
         const se = (now - squishStartRef.current) * 0.001;
         if (se < 0.42) {
           const damp = Math.exp(-se * 9) * Math.sin(se * 28);
-          sx *= 1 + damp * 0.16;
-          sy *= 1 - damp * 0.16;
-          sz *= 1 + damp * 0.11;
+          sx *= 1 + damp * 0.14;
+          sy *= 1 - damp * 0.14;
+          sz *= 1 + damp * 0.10;
         } else {
           squishStartRef.current = 0;
         }
       }
 
-      rig.body.position.set(posX, posY, 0);
-      rig.body.rotation.set(smoothPitch + extraPitch, smoothYaw + extraYaw, extraRoll);
-      rig.body.scale.set(sx, sy, sz);
+      bodyPivot.position.set(posX, posY, 0);
+      bodyPivot.rotation.set(smoothPitch + extraPitch, smoothYaw + extraYaw, extraRoll);
+      bodyPivot.scale.set(sx, sy, sz);
 
-      // Head secondary lead (Cyber Rover & SysWizard)
-      if (rig.head) {
-        rig.head.rotation.y = smoothEyeX * 0.24;
-        rig.head.rotation.x = smoothEyeY * 0.14;
-      }
-
-      // Smooth natural blinking curve (0 = open, 1 = closed)
-      const blinkCycle = t % 4.3;
-      const blinkAmt =
-        st === "sleeping"
-          ? 0.92
-          : blinkCycle > 4.12
-            ? Math.sin(((blinkCycle - 4.12) / 0.18) * Math.PI)
-            : 0;
-
-      // Update live animated OLED/CRT face screen (~24 FPS for whisper-quiet CPU)
-      if (rig.faceScreen && now - lastFaceDrawMs > 40) {
-        lastFaceDrawMs = now;
-        rig.faceScreen.update(st, smoothEyeX, smoothEyeY, blinkAmt, t);
+      // Update real skeletal AnimationMixer if a `.glb` character is mounted!
+      if (glbChar) {
+        glbChar.setTargetState(st);
+        glbChar.update(dt);
       }
 
-      // Neo-Clip articulated 3D eyelids & expressive eyebrows
-      if (rig.leftEyelid && rig.rightEyelid) {
-        const lidAngle = -0.68 + blinkAmt * 0.92;
-        rig.leftEyelid.rotation.x = lidAngle;
-        rig.rightEyelid.rotation.x = lidAngle;
-      }
-      if (rig.leftBrow && rig.rightBrow) {
-        const browRaise =
-          st === "celebrate" ? 0.06 : st === "alert" ? 0.05 : st === "sleeping" ? -0.05 : 0;
-        const browAngle =
-          st === "focus_sprint" ? 0.34 : st === "thinking" ? -0.22 : st === "alert" ? -0.26 : -0.14;
-        rig.leftBrow.position.y = 0.32 + browRaise;
-        rig.rightBrow.position.y = 0.32 + browRaise + (st === "thinking" ? 0.04 : 0);
-        rig.leftBrow.rotation.z = browAngle;
-        rig.rightBrow.rotation.z = st === "thinking" ? 0.26 : -browAngle;
-      }
+      // Update standing Pixar Neo-Clip (or procedural fallback) if active!
+      if (proceduralRig) {
+        const glowIntensity = st === "sleeping" ? 0.4 : st === "celebrate" ? 2.3 : 1.75;
+        for (const m of proceduralRig.emissiveMats) {
+          m.color.setHex(glowHex);
+          m.emissive.setHex(glowHex);
+          m.emissiveIntensity = glowIntensity;
+        }
 
-      // 3D eye tracking for Neo-Clip & SysWizard
-      if (rig.eyesGroup) {
-        const baseX = rig.eyesBaseX ?? 0;
-        rig.eyesGroup.position.x = baseX + smoothEyeX * 0.06;
-      }
-      if (!rig.leftEyelid && rig.leftEye && rig.rightEye) {
-        const eyeScaleY = Math.max(0.14, 1 - blinkAmt * 0.86);
-        rig.leftEye.scale.y = eyeScaleY;
-        rig.rightEye.scale.y = eyeScaleY;
-      }
+        const blinkCycle = t % 4.3;
+        const blinkAmt =
+          st === "sleeping"
+            ? 0.92
+            : blinkCycle > 4.12
+              ? Math.sin(((blinkCycle - 4.12) / 0.18) * Math.PI)
+              : 0;
 
-      // Articulated arms
-      if (rig.leftArm) {
-        rig.leftArm.rotation.z =
-          st === "celebrate"
-            ? -2.0 + Math.sin(t * 11) * 0.36
-            : Math.sin(t * 2.5) * 0.14;
-        rig.leftArm.rotation.x = Math.sin(t * 2.0) * 0.10;
-      }
-      if (rig.rightArm) {
-        rig.rightArm.rotation.z =
-          st === "alert" || st === "celebrate"
-            ? 2.0 + Math.sin(t * 12) * 0.40
-            : -Math.sin(t * 2.5) * 0.14;
-        rig.rightArm.rotation.x = -Math.sin(t * 2.0) * 0.10;
-      }
+        if (proceduralRig.faceScreen && now - lastFaceDrawMs > 40) {
+          lastFaceDrawMs = now;
+          proceduralRig.faceScreen.update(st, smoothEyeX, smoothEyeY, blinkAmt, t);
+        }
 
-      // Springy antenna sway
-      if (rig.antenna) {
-        rig.antenna.rotation.z = Math.sin(t * 3.1) * 0.12 - smoothEyeX * 0.16;
-        rig.antenna.rotation.x = Math.cos(t * 2.3) * 0.08;
-      }
-
-      // Cyber Rover multi-segment wagging energy tail!
-      if (rig.tailSegments && rig.tailSegments.length > 0) {
-        const wagSpeed =
-          st === "alert" || st === "celebrate" ? 16 : st === "sleeping" ? 0 : 7.5;
-        rig.tailSegments.forEach((seg, idx) => {
-          seg.rotation.z =
-            wagSpeed > 0 ? Math.sin(t * wagSpeed - idx * 0.7) * (0.38 + idx * 0.16) : 0;
-        });
-      }
-
-      // Cyber Rover articulated ears
-      if (rig.leftEar && rig.rightEar) {
-        const perk =
-          st === "alert" || st === "celebrate"
-            ? 0.34
-            : st === "sleeping"
-              ? -0.45
+        if (proceduralRig.leftEyelid && proceduralRig.rightEyelid) {
+          const lidAngle = -0.68 + blinkAmt * 0.92;
+          proceduralRig.leftEyelid.rotation.x = lidAngle;
+          proceduralRig.rightEyelid.rotation.x = lidAngle;
+        }
+        if (proceduralRig.leftBrow && proceduralRig.rightBrow) {
+          const browRaise =
+            st === "celebrate" ? 0.06 : st === "alert" ? 0.05 : st === "sleeping" ? -0.05 : 0;
+          const browAngle =
+            st === "focus_sprint"
+              ? 0.34
               : st === "thinking"
-                ? 0.18
-                : 0;
-        rig.leftEar.rotation.z = perk + Math.sin(t * 2.2) * 0.05;
-        rig.rightEar.rotation.z = -perk - Math.sin(t * 2.2) * 0.05;
-      }
-
-      // Stealth Orb breathing armor petals, rotating HUD optic, and 3 counter-rotating gyro rings!
-      if (rig.armorPetals) {
-        const spread =
-          st === "scanning" || st === "alert" || st === "speaking"
-            ? 0.065 + Math.sin(t * 6) * 0.02
-            : 0.018 + Math.sin(t * 2.2) * 0.01;
-        for (const p of rig.armorPetals) {
-          p.mesh.position.copy(p.base).addScaledVector(p.dir, spread);
+                ? -0.22
+                : st === "alert"
+                  ? -0.26
+                  : -0.14;
+          proceduralRig.leftBrow.position.y = 0.32 + browRaise;
+          proceduralRig.rightBrow.position.y = 0.32 + browRaise + (st === "thinking" ? 0.04 : 0);
+          proceduralRig.leftBrow.rotation.z = browAngle;
+          proceduralRig.rightBrow.rotation.z = st === "thinking" ? 0.26 : -browAngle;
         }
-      }
-      if (rig.opticDisc) {
-        rig.opticDisc.rotation.z =
-          t * (st === "scanning" ? 1.8 : st === "thinking" ? 1.1 : 0.32);
-      }
-      if (rig.ringA && rig.ringB) {
-        rig.ringA.rotation.z = t * 1.1;
-        rig.ringA.rotation.x = 0.55 + Math.sin(t * 0.9) * 0.24;
-        rig.ringB.rotation.y = -t * 1.45;
-        rig.ringB.rotation.z = 0.40 + Math.cos(t * 0.8) * 0.24;
-      }
-      if (rig.ringC) {
-        rig.ringC.rotation.x = 1.15 + t * 0.9;
-        rig.ringC.rotation.y = -t * 0.8;
-      }
-
-      // SysWizard orbiting arcane stars + spinning levitating crystal
-      if (rig.orbiters) {
-        rig.orbiters.rotation.y = t * 1.35;
-        rig.orbiters.position.y = 0.72 + Math.sin(t * 2.4) * 0.05;
-      }
-      if (rig.crystal) {
-        rig.crystal.rotation.y = t * 2.2;
-        rig.crystal.position.y = 0.84 + Math.sin(t * 3.4) * 0.04;
-      }
-
-      // Rom Classic, Stealth Orb & RackMate spinning rear cooling fans!
-      if (rig.spinFans) {
-        const fanSpeed = st === "sleeping" ? 1.2 : st === "thinking" || st === "scanning" ? 14 : 6.5;
-        for (const fan of rig.spinFans) {
-          fan.rotation.z = t * fanSpeed;
+        if (proceduralRig.eyesGroup) {
+          const baseX = proceduralRig.eyesBaseX ?? 0;
+          proceduralRig.eyesGroup.position.x = baseX + smoothEyeX * 0.06;
+        }
+        if (proceduralRig.leftArm) {
+          proceduralRig.leftArm.rotation.z =
+            st === "celebrate"
+              ? -1.6 + Math.sin(t * 11) * 0.36
+              : Math.sin(t * 2.5) * 0.16;
+        }
+        if (proceduralRig.rightArm) {
+          proceduralRig.rightArm.rotation.z =
+            st === "alert" || st === "celebrate"
+              ? 1.6 + Math.sin(t * 12) * 0.40
+              : -Math.sin(t * 2.5) * 0.16;
         }
       }
 
-      // RackMate independently flickering NVMe drive-bay activity LEDs!
-      if (rig.blinkLeds) {
-        rig.blinkLeds.forEach((ledMat, idx) => {
-          const pulse = Math.sin(t * (5.5 + idx * 2.7) + idx * 1.9);
-          ledMat.emissiveIntensity = st === "sleeping" ? 0.2 : pulse > -0.15 ? 2.1 : 0.35;
-        });
-      }
-
-      // Soft contact shadow shrinks gracefully as mascot hops higher
       const shadowScale = Math.max(0.62, 1 - posY * 0.42);
-      rig.shadowMesh.scale.set(shadowScale, shadowScale, 1);
+      shadowMesh.scale.set(shadowScale, shadowScale, 1);
 
       renderer.render(scene, camera);
     };
@@ -428,28 +439,38 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
     rafId = window.requestAnimationFrame(animate);
 
     return () => {
+      disposed = true;
       window.cancelAnimationFrame(rafId);
-      rig.faceScreen?.dispose();
-      for (const tex of rig.extraTextures) {
-        tex.dispose();
-      }
-      studioEnv.dispose();
-      scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else {
-            obj.material.dispose();
-          }
+      glbControllerRef.current = null;
+      glbChar?.dispose();
+      if (proceduralRig) {
+        proceduralRig.faceScreen?.dispose();
+        for (const tex of proceduralRig.extraTextures) {
+          tex.dispose();
         }
-      });
+        proceduralRig.root.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            obj.geometry.dispose();
+            if (Array.isArray(obj.material)) {
+              obj.material.forEach((m) => m.dispose());
+            } else {
+              obj.material.dispose();
+            }
+          }
+        });
+      }
+      shadowTex.dispose();
+      shadowMesh.geometry.dispose();
+      (shadowMesh.material as THREE.Material).dispose();
+      alertRing.geometry.dispose();
+      alertRingMat.dispose();
+      studioEnv.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [skin, size, onWebGlError]);
+  }, [skin, size, customGlbRevision, onWebGlError]);
 
   return (
     <div

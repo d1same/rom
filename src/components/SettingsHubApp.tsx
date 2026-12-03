@@ -25,6 +25,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   Volume2,
   X,
 } from "lucide-react";
@@ -86,6 +87,13 @@ import {
 import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
 import { SKIN_REGISTRY } from "../skins/registry";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
+import {
+  clearCustomGlb,
+  getCustomGlbMeta,
+  saveCustomGlbFile,
+  subscribeCustomGlbChanges,
+  type CustomGlbMeta,
+} from "../skins/mascot3d/customModelStore";
 import { ShortcutRecorder } from "./ui/ShortcutRecorder";
 import { MemoryPanel } from "./tabs/MemoryPanel";
 import { RadarTab } from "./tabs/RadarTab";
@@ -177,6 +185,8 @@ export const SettingsHubApp: React.FC = () => {
   // Interactive controls state
   const [previewState, setPreviewState] = useState<MascotState>("idle");
   const [previewTrick, setPreviewTrick] = useState<{ trick: MascotTrick; nonce: number } | null>(null);
+  const [customGlbMeta, setCustomGlbMeta] = useState<CustomGlbMeta | null>(() => getCustomGlbMeta());
+  const [customGlbErr, setCustomGlbErr] = useState<string | null>(null);
   const [demoCycling, setDemoCycling] = useState(false);
   const [unloading, setUnloading] = useState(false);
   const [newSample, setNewSample] = useState("");
@@ -280,9 +290,13 @@ export const SettingsHubApp: React.FC = () => {
       if (e.key === "Escape") void hideSettingsWindow();
     };
     window.addEventListener("keydown", onKeyDown);
+    const unsubCustomGlb = subscribeCustomGlbChanges(() => {
+      setCustomGlbMeta(getCustomGlbMeta());
+    });
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      unsubCustomGlb();
       for (const fn of unlisteners) fn();
     };
   }, [refreshDiagnostics, runUpdateCheck]);
@@ -670,11 +684,15 @@ export const SettingsHubApp: React.FC = () => {
                     </div>
                     <div className="min-w-0 flex-1 space-y-2">
                       <div>
-                        <div className="text-xs font-semibold">
-                          {SKIN_REGISTRY.find((s) => s.id === settings.skin)?.name ?? "Rom"} — Live 3D Model
+                        <div className="text-xs font-semibold flex items-center gap-2">
+                          <span>
+                            {customGlbMeta
+                              ? `Custom 3D Model: ${customGlbMeta.name}`
+                              : `${SKIN_REGISTRY.find((s) => s.id === settings.skin)?.name ?? "Rom"} — Rigged 3D Model`}
+                          </span>
                         </div>
                         <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                          Move your mouse left/right to watch the full 3D body turn, or drag horizontally to spin 360° (double-click to reset).
+                          Move your mouse left/right to turn the full 3D character, drag horizontally to spin 360° (double-click to reset), or load any custom `.glb` 3D character.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -699,18 +717,59 @@ export const SettingsHubApp: React.FC = () => {
                             {tr.label}
                           </button>
                         ))}
+                        <label className="rom-btn px-2 py-1 text-[10px] font-medium inline-flex items-center gap-1 hover:text-[var(--rom-accent)] cursor-pointer">
+                          <Upload className="w-3 h-3" />
+                          Import .glb
+                          <input
+                            type="file"
+                            accept=".glb,model/gltf-binary"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = "";
+                              if (!file) return;
+                              setCustomGlbErr(null);
+                              try {
+                                const saved = await saveCustomGlbFile(file);
+                                setCustomGlbMeta(saved);
+                              } catch (err) {
+                                setCustomGlbErr(err instanceof Error ? err.message : String(err));
+                              }
+                            }}
+                          />
+                        </label>
+                        {customGlbMeta && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomGlbErr(null);
+                              void clearCustomGlb().then(() => setCustomGlbMeta(null));
+                            }}
+                            className="rom-btn px-2 py-1 text-[10px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+                          >
+                            Reset Built-in
+                          </button>
+                        )}
                       </div>
+                      {customGlbErr && (
+                        <div className="text-[10px] text-rose-400">{customGlbErr}</div>
+                      )}
                     </div>
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
                     {[...coreSkins, ...bonusSkins].map((skin) => {
-                      const active = settings.skin === skin.id;
+                      const active = !customGlbMeta && settings.skin === skin.id;
                       return (
                         <button
                           key={skin.id}
                           type="button"
-                          onClick={() => void patch({ skin: skin.id as SkinId })}
+                          onClick={() => {
+                            if (customGlbMeta) {
+                              void clearCustomGlb().then(() => setCustomGlbMeta(null));
+                            }
+                            void patch({ skin: skin.id as SkinId });
+                          }}
                           style={{
                             backgroundColor: active ? "var(--rom-accent-soft)" : "var(--rom-bg-panel)",
                             borderColor: active ? "var(--rom-accent)" : "var(--rom-border)",
