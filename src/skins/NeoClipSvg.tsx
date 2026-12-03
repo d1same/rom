@@ -47,11 +47,11 @@ export const NeoClipSvg: React.FC<Props> = ({
         </linearGradient>
       </defs>
 
-      {/* Dynamic shadow (narrows smoothly when Neo-Clip springs upright on ALERT!) */}
+      {/* Dynamic shadow under standing Neo-Clip */}
       <ellipse
         cx="110"
-        cy="188"
-        rx={isAlert ? 30 : 58}
+        cy="192"
+        rx="32"
         ry="7"
         fill="#090d11"
         className="anim-shadow rom-spring"
@@ -71,16 +71,16 @@ export const NeoClipSvg: React.FC<Props> = ({
         </g>
       )}
 
-      {/* === CONTINUOUSLY MORPHING PAPERCLIP BODY (Springs from 0deg -> -80deg upright on ALERT!) === */}
+      {/* === STANDING UPRIGHT PAPERCLIP BODY === */}
       <g
         style={{
           transformOrigin: "110px 112px",
           transform: isAlert
-            ? "translate(-14px, 2px) rotate(-80deg)"
+            ? "translate(0px, -6px) rotate(-84deg) scale(1.04)"
             : isCelebrate
-              ? "rotate(-8deg) scale(1.04)"
-              : "rotate(0deg)",
-          transition: "transform 460ms cubic-bezier(0.34, 1.56, 0.64, 1)",
+              ? "translate(0px, -4px) rotate(-96deg) scale(1.04)"
+              : "rotate(-90deg)",
+          transition: "transform 420ms cubic-bezier(0.34, 1.56, 0.64, 1)",
         }}
       >
         {/* Ambient neon halo */}

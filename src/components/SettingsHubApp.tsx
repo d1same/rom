@@ -445,7 +445,13 @@ export const SettingsHubApp: React.FC = () => {
               }}
               className="rounded-[6px] border p-2.5 flex items-center gap-2.5"
             >
-              <MascotRenderer skin={settings.skin} state={mascotState} alertCount={3} size={38} />
+              <MascotRenderer
+                skin={settings.skin}
+                state={mascotState}
+                alertCount={3}
+                size={38}
+                render3d={false}
+              />
               <div className="min-w-0 leading-tight">
                 <div className="text-xs font-semibold truncate">
                   {SKIN_REGISTRY.find((s) => s.id === settings.skin)?.name ?? "Rom"}
@@ -639,32 +645,62 @@ export const SettingsHubApp: React.FC = () => {
                     ))}
                   </div>
 
-                  {/* Full-Body Trick Preview Buttons (360° Spin, 360° Flip, Dance, Stretch, Peek) */}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px] font-medium mr-0.5">
-                      Body Moves:
-                    </span>
-                    {(
-                      [
-                        { id: "spin360", label: "360° Spin" },
-                        { id: "flip360", label: "360° Flip" },
-                        { id: "dance", label: "Dance" },
-                        { id: "stretch", label: "Stretch" },
-                        { id: "peek", label: "Peek" },
-                      ] as const
-                    ).map((tr) => (
-                      <button
-                        key={tr.id}
-                        type="button"
-                        onClick={() => {
-                          setPreviewTrick({ trick: tr.id, nonce: Date.now() });
-                          void triggerMascotTrick(tr.id);
-                        }}
-                        className="rom-btn px-2 py-0.5 text-[10px] font-medium hover:text-[var(--rom-accent)] cursor-pointer"
-                      >
-                        {tr.label}
-                      </button>
-                    ))}
+                  {/* Live Interactive 3D Showcase Stage (Drag to Spin 360° · Move Mouse to Turn Body!) */}
+                  <div
+                    style={{
+                      backgroundColor: "var(--rom-bg-panel)",
+                      borderColor: "var(--rom-border)",
+                    }}
+                    className="rounded-[8px] border p-3 flex items-center gap-4"
+                  >
+                    <div
+                      style={{ backgroundColor: "var(--rom-bg-input)", borderColor: "var(--rom-border)" }}
+                      className="rounded-[8px] border p-1 shrink-0"
+                    >
+                      <MascotRenderer
+                        skin={settings.skin}
+                        state={previewState}
+                        alertCount={3}
+                        size={132}
+                        trickSignal={previewTrick}
+                        render3d
+                        orbitDrag
+                        interactive
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div>
+                        <div className="text-xs font-semibold">
+                          {SKIN_REGISTRY.find((s) => s.id === settings.skin)?.name ?? "Rom"} — Live 3D Model
+                        </div>
+                        <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                          Move your mouse left/right to watch the full 3D body turn, or drag horizontally to spin 360° (double-click to reset).
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { id: "spin360", label: "360° Spin" },
+                            { id: "flip360", label: "360° Flip" },
+                            { id: "dance", label: "Dance" },
+                            { id: "stretch", label: "Stretch" },
+                            { id: "peek", label: "Peek" },
+                          ] as const
+                        ).map((tr) => (
+                          <button
+                            key={tr.id}
+                            type="button"
+                            onClick={() => {
+                              setPreviewTrick({ trick: tr.id, nonce: Date.now() });
+                              void triggerMascotTrick(tr.id);
+                            }}
+                            className="rom-btn px-2 py-1 text-[10px] font-medium hover:text-[var(--rom-accent)] cursor-pointer"
+                          >
+                            {tr.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
@@ -685,9 +721,8 @@ export const SettingsHubApp: React.FC = () => {
                             skin={skin.id}
                             state={previewState}
                             alertCount={3}
-                            size={46}
-                            trickSignal={previewTrick}
-                            interactive
+                            size={44}
+                            render3d={false}
                           />
                           <div className="min-w-0">
                             <div className="font-semibold text-xs truncate">{skin.name}</div>
