@@ -1,6 +1,5 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::System;
@@ -702,12 +701,13 @@ pub fn get_virtual_screen_bounds() -> (i32, i32, i32, i32) {
 
 /// Captures a rectangular region across the multi-monitor Windows virtual desktop as a PNG base64 string,
 /// and detects all-black frames (e.g., when Cordon Screen-Capture Protection is enabled).
-pub fn capture_screen_region(
+/// Fast in-memory screen region capture returning raw `RgbaImage` directly (zero PNG/base64 round-trip!).
+pub fn capture_region_rgba(
     x: i32,
     y: i32,
     width: i32,
     height: i32,
-) -> Result<CaptureResult, String> {
+) -> Result<(image::RgbaImage, bool), String> {
     let w = width.clamp(16, 3840);
     let h = height.clamp(16, 2160);
 
@@ -765,7 +765,7 @@ pub fn capture_screen_region(
                 return Err("Screen capture failed".to_string());
             }
 
-            // Convert BGRA -> RGBA and check if the frame is solid black (Cordon capture protection!)
+            // Convert BGRA -> RGBA and sample for solid black (capture protection detection)
             let mut non_black_pixels = 0usize;
             for chunk in bgra.chunks_exact_mut(4) {
                 let b = chunk[0];
@@ -781,30 +781,9 @@ pub fn capture_screen_region(
             }
 
             let black_frame_detected = non_black_pixels < ((w as usize * h as usize) / 200);
-
             let img = image::RgbaImage::from_raw(w as u32, h as u32, bgra)
                 .ok_or_else(|| "Failed to construct RGBA image".to_string())?;
-            let final_img = if img.width() > 1600 {
-                let scale = 1600.0 / (img.width() as f64);
-                let new_h = ((img.height() as f64) * scale).round().max(16.0) as u32;
-                image::imageops::resize(&img, 1600, new_h, image::imageops::FilterType::Triangle)
-            } else {
-                img
-            };
-            let out_w = final_img.width();
-            let out_h = final_img.height();
-            let mut png_bytes = Vec::new();
-            final_img
-                .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-            Ok(CaptureResult {
-                image_base64: b64,
-                black_frame_detected,
-                width: out_w,
-                height: out_h,
-            })
+            Ok((img, black_frame_detected))
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -812,6 +791,128 @@ pub fn capture_screen_region(
         let _ = (x, y);
         Err(format!("Screen capture is Windows-only ({}x{})", w, h))
     }
+}
+
+/// Encodes an `RgbaImage` directly to compact JPEG (~50-90 KB, ~5ms) using Windows 11 native WIC,
+/// falling back to fast-compression PNG if WIC is unavailable.
+pub fn encode_rgba_fast_vision_base64(img: &image::RgbaImage, max_width: u32) -> Result<String, String> {
+    let resized = if img.width() > max_width {
+        let scale = (max_width as f64) / (img.width() as f64);
+        let new_h = ((img.height() as f64) * scale).round().max(16.0) as u32;
+        image::imageops::resize(img, max_width, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(jpeg_bytes) = encode_rgba_wic_jpeg(&resized) {
+            return Ok(base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes));
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png_bytes,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    );
+    image::ImageEncoder::write_image(
+        enc,
+        resized.as_raw(),
+        resized.width(),
+        resized.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+}
+
+#[cfg(target_os = "windows")]
+fn encode_rgba_wic_jpeg(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat,
+    };
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+
+    let stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
+    let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId().map_err(|e| e.to_string())?, &stream)
+        .map_err(|e| e.to_string())?
+        .get()
+        .map_err(|e| e.to_string())?;
+
+    encoder
+        .SetPixelData(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Ignore,
+            img.width(),
+            img.height(),
+            96.0,
+            96.0,
+            img.as_raw(),
+        )
+        .map_err(|e| e.to_string())?;
+
+    encoder
+        .FlushAsync()
+        .map_err(|e| e.to_string())?
+        .get()
+        .map_err(|e| e.to_string())?;
+
+    let size = stream.Size().map_err(|e| e.to_string())? as u32;
+    if size == 0 {
+        return Err("Empty JPEG stream".to_string());
+    }
+    stream.Seek(0).map_err(|e| e.to_string())?;
+    let reader = DataReader::CreateDataReader(&stream).map_err(|e| e.to_string())?;
+    reader
+        .LoadAsync(size)
+        .map_err(|e| e.to_string())?
+        .get()
+        .map_err(|e| e.to_string())?;
+    let mut bytes = vec![0u8; size as usize];
+    reader.ReadBytes(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+pub fn capture_screen_region(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<CaptureResult, String> {
+    let (img, black_frame_detected) = capture_region_rgba(x, y, width, height)?;
+    let final_img = if img.width() > 1600 {
+        let scale = 1600.0 / (img.width() as f64);
+        let new_h = ((img.height() as f64) * scale).round().max(16.0) as u32;
+        image::imageops::resize(&img, 1600, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let out_w = final_img.width();
+    let out_h = final_img.height();
+    let mut png_bytes = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png_bytes,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    );
+    image::ImageEncoder::write_image(
+        enc,
+        final_img.as_raw(),
+        out_w,
+        out_h,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    Ok(CaptureResult {
+        image_base64: b64,
+        black_frame_detected,
+        width: out_w,
+        height: out_h,
+    })
 }
 
 /// Checks if a Windows communications / microphone capture audio session is currently active (e.g., Teams call),
@@ -2098,7 +2199,7 @@ pub fn show_screen_overlay(app: &AppHandle, payload: OverlayPayload) -> Result<(
         }
     }
 
-    // Click-through so the user can interact directly with the highlighted app underneath!
+    // Click-through + NOACTIVATE so showing the highlight ring NEVER steals focus from the app underneath!
     let _ = overlay.set_ignore_cursor_events(true);
 
     let stealth = app
@@ -2109,7 +2210,32 @@ pub fn show_screen_overlay(app: &AppHandle, payload: OverlayPayload) -> Result<(
         .unwrap_or(true);
     apply_stealth_affinity(&overlay, stealth);
 
-    let _ = overlay.show();
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_SHOWNOACTIVATE,
+            WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        };
+        if let Ok(raw_hwnd) = overlay.hwnd() {
+            let hwnd = HWND(raw_hwnd.0);
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    ex | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TRANSPARENT.0 as isize),
+                );
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        } else {
+            let _ = overlay.show();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = overlay.show();
+    }
     force_dwm_repaint(&overlay);
 
     let dur = payload.duration_ms.unwrap_or(7500).clamp(1800, 30000);

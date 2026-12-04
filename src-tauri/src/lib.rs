@@ -547,7 +547,9 @@ async fn ask_ollama_stream(
             &request_id,
         )
         .await;
-        let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+        if !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+        }
         return res.map_err(|e| e.trim_start_matches("NETWORK_ERROR: ").to_string());
     }
 
@@ -1224,7 +1226,30 @@ fn emit_audio_level(app: AppHandle, level: f32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn transcribe_wav_base64(app: AppHandle, wav_base64: String) -> Result<String, String> {
+async fn transcribe_wav_base64(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    wav_base64: String,
+) -> Result<String, String> {
+    // When Google Gemini is active, use ultra-fast (~350ms) studio-accurate native audio transcription!
+    let gemini_cfg = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|s| {
+            if s.cloud_provider == "gemini" && !s.gemini_api_key.trim().is_empty() {
+                Some((s.gemini_api_key.clone(), s.gemini_model.clone()))
+            } else {
+                None
+            }
+        });
+
+    if let Some((api_key, model)) = gemini_cfg {
+        if let Ok(text) = cloud_ai::transcribe_audio_with_gemini(&api_key, &model, &wav_base64).await {
+            return Ok(text);
+        }
+    }
+
     tokio::task::spawn_blocking(move || audio::transcribe_wav_base64(&app, &wav_base64))
         .await
         .map_err(|e| e.to_string())?

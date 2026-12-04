@@ -329,17 +329,26 @@ pub async fn install_neural_voice(app: AppHandle, voice_id: String) -> Result<Vo
 /// Quietly installs the default natural neural voice in the background on first launch.
 pub fn spawn_neural_voice_bootstrap(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         let (enabled, backend, preset) = app
             .state::<AppState>()
             .settings
             .lock()
             .map(|s| (s.voice_enabled, s.voice_backend.clone(), s.voice_preset.clone()))
-            .unwrap_or_else(|_| (true, "windows_native".to_string(), "auto".to_string()));
+            .unwrap_or_else(|_| (true, "neural_piper".to_string(), "ryan".to_string()));
         if enabled && backend == "neural_piper" && !is_neural_voice_ready(&preset) {
             let _ = install_neural_voice(app, preset).await;
         }
     });
+}
+
+#[cfg(target_os = "windows")]
+fn stop_win32_playsound() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_PURGE};
+    unsafe {
+        let _ = PlaySoundW(PCWSTR::null(), None, SND_PURGE);
+    }
 }
 
 pub fn stop_speaking(app: &AppHandle) {
@@ -348,6 +357,8 @@ pub fn stop_speaking(app: &AppHandle) {
         q.clear();
     }
     let _ = app.emit("rom://windows-speak-stop", true);
+    #[cfg(target_os = "windows")]
+    stop_win32_playsound();
     if let Ok(mut guard) = speech_slot().lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -366,11 +377,11 @@ pub fn stop_speaking(app: &AppHandle) {
     tray::update_tray_visuals(app);
 }
 
-/// Reads 16-bit mono/stereo PCM WAV bytes and returns a 25 FPS normalized RMS envelope (0..1)
-/// so the JARVIS 3D Energy Orb ripples in exact syllable-for-syllable sync with Rom's speech!
-fn compute_wav_rms_envelope(wav_bytes: &[u8]) -> Vec<f32> {
+/// Reads 16-bit mono/stereo PCM WAV bytes and returns `(envelope_25fps, duration_ms)`
+/// for exact syllable-for-syllable lip-sync and native Win32 PlaySoundW timing!
+fn compute_wav_rms_envelope(wav_bytes: &[u8]) -> (Vec<f32>, u64) {
     if wav_bytes.len() < 44 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let sample_rate = u32::from_le_bytes([
         wav_bytes[24],
@@ -401,6 +412,13 @@ fn compute_wav_rms_envelope(wav_bytes: &[u8]) -> Vec<f32> {
         pos = pos.saturating_add(8).saturating_add(chunk_sz);
     }
 
+    let bytes_per_sec = (sample_rate as usize) * channels * 2;
+    let duration_ms = if bytes_per_sec > 0 {
+        ((data_len as u64) * 1000 / (bytes_per_sec as u64)).max(80)
+    } else {
+        400
+    };
+
     let pcm = &wav_bytes[data_start..data_start + data_len];
     let bytes_per_frame = (sample_rate as usize / 25).max(1) * channels * 2;
     let mut env = Vec::new();
@@ -424,25 +442,34 @@ fn compute_wav_rms_envelope(wav_bytes: &[u8]) -> Vec<f32> {
         env.push((rms * 4.2).clamp(0.0, 1.0));
         off = end;
     }
-    env
+    (env, duration_ms)
 }
 
 #[cfg(target_os = "windows")]
-fn speak_with_piper_synced(
-    app: &AppHandle,
+struct ReadyPiperWav {
+    wav_path: PathBuf,
+    envelope: Vec<f32>,
+    duration_ms: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn synthesize_piper_wav(
     piper_exe: &Path,
     onnx_model: &Path,
     cfg_path: &Path,
     text: &str,
     speed: f32,
-) -> Result<(), String> {
+) -> Result<ReadyPiperWav, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+    static WAV_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = WAV_SEQ.fetch_add(1, Ordering::Relaxed);
     let wav_path = security::private_cache_dir().join(format!(
-        "rom_tts_{}_{}.wav",
+        "rom_tts_{}_{}_{}.wav",
         std::process::id(),
-        chrono::Utc::now().timestamp_millis()
+        chrono::Utc::now().timestamp_millis(),
+        seq
     ));
 
     let exe_dir = piper_exe
@@ -457,7 +484,7 @@ fn speak_with_piper_synced(
     .into_iter()
     .find(|p| p.is_dir());
 
-    // Piper length_scale is inverse speed (1.0 = natural studio cadence)
+    // Piper length_scale is inverse speed; warm noise_scale/noise_w yields softer human prosody
     let length_scale = (1.0 / speed.clamp(0.8, 1.35)).clamp(0.74, 1.25);
     let mut cmd = Command::new(piper_exe);
     cmd.current_dir(&exe_dir)
@@ -470,6 +497,12 @@ fn speak_with_piper_synced(
             &wav_path.to_string_lossy(),
             "--length_scale",
             &format!("{:.2}", length_scale),
+            "--noise_scale",
+            "0.667",
+            "--noise_w",
+            "0.85",
+            "--sentence_silence",
+            "0.12",
         ]);
     if let Some(ref ed) = espeak_dir {
         cmd.args(["--espeak_data", &ed.to_string_lossy()]);
@@ -495,69 +528,65 @@ fn speak_with_piper_synced(
         return Err(format!("Piper synthesis failed: {}", err_txt));
     }
 
-    // Compute exact 25 FPS RMS energy envelope for real-time JARVIS Orb ripples!
-    let envelope = fs::read(&wav_path)
+    let (envelope, duration_ms) = fs::read(&wav_path)
         .map(|b| compute_wav_rms_envelope(&b))
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (Vec::new(), 500));
 
-    // Play the synthesized WAV interruptibly via Media.SoundPlayer
-    let play_cmd = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$p = New-Object System.Media.SoundPlayer $env:ROM_TTS_WAV; $p.PlaySync();",
-        ])
-        .env("ROM_TTS_WAV", wav_path.to_string_lossy().to_string())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Audio playback failed: {}", e))?;
-
-    if let Ok(mut slot) = speech_slot().lock() {
-        *slot = Some(play_cmd);
-    }
-
-    let started = Instant::now();
-    loop {
-        let frame_idx = (started.elapsed().as_millis() / 40) as usize;
-        if let Some(&lvl) = envelope.get(frame_idx) {
-            let _ = app.emit("rom://audio-level", lvl);
-        }
-        std::thread::sleep(Duration::from_millis(40));
-
-        let finished = if let Ok(mut slot) = speech_slot().lock() {
-            match slot.as_mut() {
-                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                None => true,
-            }
-        } else {
-            true
-        };
-        if finished {
-            if let Ok(mut slot) = speech_slot().lock() {
-                *slot = None;
-            }
-            break;
-        }
-    }
-
-    let _ = fs::remove_file(&wav_path);
-    Ok(())
+    Ok(ReadyPiperWav {
+        wav_path,
+        envelope,
+        duration_ms,
+    })
 }
 
-/// Plays one cleaned sentence synchronously on the speech worker thread.
-fn play_single_sentence(app: &AppHandle, clean: &str, speed: f32, preset: &str) {
+/// Plays a synthesized WAV instantaneously (<2ms) via native Win32 `PlaySoundW` (ZERO PowerShell!)
+/// while streaming 25 FPS RMS lip-sync levels and polling for <1ms barge-in interruption.
+#[cfg(target_os = "windows")]
+fn play_wav_native_synced(app: &AppHandle, ready: ReadyPiperWav, gen_before: u64) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+
+    let wide: Vec<u16> = ready
+        .wav_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let started_ok = unsafe {
+        PlaySoundW(
+            PCWSTR(wide.as_ptr()),
+            None,
+            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+        )
+        .as_bool()
+    };
+
+    if started_ok {
+        let started = Instant::now();
+        let target_ms = ready.duration_ms.saturating_add(40) as u128;
+        while started.elapsed().as_millis() < target_ms {
+            if speech_generation().load(Ordering::SeqCst) != gen_before {
+                stop_win32_playsound();
+                break;
+            }
+            let frame_idx = (started.elapsed().as_millis() / 40) as usize;
+            if let Some(&lvl) = ready.envelope.get(frame_idx) {
+                let _ = app.emit("rom://audio-level", lvl);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    let _ = app.emit("rom://audio-level", 0.0_f32);
+    let _ = fs::remove_file(&ready.wav_path);
+}
+
+/// Fallback SAPI playback when Piper neural model is not installed yet.
+fn play_sapi_fallback(app: &AppHandle, clean: &str, speed: f32) {
     #[cfg(target_os = "windows")]
     {
-        if let Some(piper_exe) = find_piper_exe() {
-            let (onnx_path, cfg_path) = neural_voice_paths(preset);
-            if onnx_path.is_file() && cfg_path.is_file() {
-                if speak_with_piper_synced(app, &piper_exe, &onnx_path, &cfg_path, clean, speed).is_ok() {
-                    return;
-                }
-            }
-        }
-
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let rate = ((speed - 1.0) * 10.0).round().clamp(-3.0, 4.0) as i32;
@@ -605,7 +634,7 @@ fn play_single_sentence(app: &AppHandle, clean: &str, speed: f32, preset: &str) 
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (app, clean, speed, preset);
+    let _ = (app, clean, speed);
 }
 
 fn ensure_speech_worker(app: AppHandle) {
@@ -617,7 +646,52 @@ fn ensure_speech_worker(app: AppHandle) {
     }
 
     std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        let mut prefetched: Option<(u64, std::thread::JoinHandle<Result<ReadyPiperWav, String>>)> = None;
+
         loop {
+            let gen_now = speech_generation().load(Ordering::SeqCst);
+
+            // Check if we already prefetched the next sentence in parallel during the previous sentence!
+            #[cfg(target_os = "windows")]
+            if let Some((p_gen, handle)) = prefetched.take() {
+                if p_gen == gen_now {
+                    if let Ok(Ok(ready_wav)) = handle.join() {
+                        if speech_generation().load(Ordering::SeqCst) == p_gen {
+                            // Kick off prefetch of the NEXT queued sentence in parallel before playing!
+                            let next_queued = speech_queue().lock().ok().and_then(|mut q| q.pop_front());
+                            if let Some(next_txt) = next_queued {
+                                let (spd, pst) = app
+                                    .state::<AppState>()
+                                    .settings
+                                    .lock()
+                                    .map(|s| (s.voice_speed, s.voice_preset.clone()))
+                                    .unwrap_or_else(|_| (1.0, "ryan".to_string()));
+                                if let Some(pe) = find_piper_exe() {
+                                    let (op, cp) = neural_voice_paths(&pst);
+                                    if op.is_file() && cp.is_file() {
+                                        let h = std::thread::spawn(move || {
+                                            synthesize_piper_wav(&pe, &op, &cp, &next_txt, spd)
+                                        });
+                                        prefetched = Some((p_gen, h));
+                                    } else if let Ok(mut q) = speech_queue().lock() {
+                                        q.push_front(next_txt);
+                                    }
+                                } else if let Ok(mut q) = speech_queue().lock() {
+                                    q.push_front(next_txt);
+                                }
+                            }
+                            play_wav_native_synced(&app, ready_wav, p_gen);
+                            continue;
+                        } else {
+                            let _ = fs::remove_file(&ready_wav.wav_path);
+                        }
+                    }
+                } else if let Ok(Ok(stale)) = handle.join() {
+                    let _ = fs::remove_file(&stale.wav_path);
+                }
+            }
+
             let next_item = speech_queue().lock().ok().and_then(|mut q| q.pop_front());
             let Some(clean) = next_item else {
                 speech_worker_active().store(false, Ordering::SeqCst);
@@ -643,7 +717,7 @@ fn ensure_speech_worker(app: AppHandle) {
                     .settings
                     .lock()
                     .map(|s| (s.voice_speed, s.voice_preset.clone()))
-                    .unwrap_or_else(|_| (1.05, "alan".to_string()))
+                    .unwrap_or_else(|_| (1.0, "ryan".to_string()))
             };
 
             {
@@ -656,10 +730,47 @@ fn ensure_speech_worker(app: AppHandle) {
             let _ = app.emit("rom://mascot-state", "speaking");
             tray::update_tray_visuals(&app);
 
-            play_single_sentence(&app, &clean, speed, &preset);
+            #[cfg(target_os = "windows")]
+            {
+                let mut played_piper = false;
+                if let Some(piper_exe) = find_piper_exe() {
+                    let (onnx_path, cfg_path) = neural_voice_paths(&preset);
+                    if onnx_path.is_file() && cfg_path.is_file() {
+                        if let Ok(ready_wav) =
+                            synthesize_piper_wav(&piper_exe, &onnx_path, &cfg_path, &clean, speed)
+                        {
+                            if speech_generation().load(Ordering::SeqCst) == gen_before {
+                                // Pipeline: start synthesizing the NEXT sentence while this one plays!
+                                if let Some(next_txt) =
+                                    speech_queue().lock().ok().and_then(|mut q| q.pop_front())
+                                {
+                                    let pe = piper_exe.clone();
+                                    let op = onnx_path.clone();
+                                    let cp = cfg_path.clone();
+                                    let h = std::thread::spawn(move || {
+                                        synthesize_piper_wav(&pe, &op, &cp, &next_txt, speed)
+                                    });
+                                    prefetched = Some((gen_before, h));
+                                }
+                                play_wav_native_synced(&app, ready_wav, gen_before);
+                                played_piper = true;
+                            } else {
+                                let _ = fs::remove_file(&ready_wav.wav_path);
+                                played_piper = true;
+                            }
+                        }
+                    }
+                }
+                if !played_piper && speech_generation().load(Ordering::SeqCst) == gen_before {
+                    play_sapi_fallback(&app, &clean, speed);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                play_sapi_fallback(&app, &clean, speed);
+            }
 
             if speech_generation().load(Ordering::SeqCst) != gen_before {
-                // Interrupted via stop_speaking(); exit cleanly
                 let _ = app.emit("rom://audio-level", 0.0_f32);
             }
         }

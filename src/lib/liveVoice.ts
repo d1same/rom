@@ -155,13 +155,13 @@ export class LocalLiveVoiceSession {
     this.preRoll = [];
     this.cb.onStatusChange("listening");
 
-    const VOICE_THRESH = 0.032;
+    const VOICE_THRESH = 0.028;
     const BARGE_IN_THRESH = 0.115;
     const BARGE_IN_FRAMES = 5; // ~215ms sustained louder speech to intentionally interrupt Rom
-    const POST_SPEAK_COOLDOWN_MS = 450;
-    const SILENCE_END_MS = 760;
+    const POST_SPEAK_COOLDOWN_MS = 380;
+    const SILENCE_END_MS = 500;
     const MAX_UTTERANCE_MS = 10000;
-    const MIN_SPEECH_MS = 280;
+    const MIN_SPEECH_MS = 200;
 
     proc.onaudioprocess = (ev) => {
       if (!this.running) return;

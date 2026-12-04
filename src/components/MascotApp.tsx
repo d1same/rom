@@ -31,6 +31,7 @@ import {
   buildJarvisVoiceSystemPrompt,
   detectDesktopCommand,
   detectMultiStepTask,
+  extractRunTaskDirective,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   runDesktopAgentTask,
@@ -317,10 +318,12 @@ export const MascotApp: React.FC = () => {
       setMascotState(analysis.needsVision ? "scanning" : "thinking");
       void setBackendMascotState(analysis.needsVision ? "scanning" : "thinking", 0);
 
-      // Gather real-time desktop awareness (mouse pointer spotlight, open windows, OCR, vision)
-      // plus Second Brain and optional live web search in parallel!
+      // Only capture desktop screen when the user is actually asking about their screen/cursor/window!
+      // Skips ~1.5s capture/OCR overhead on normal conversational questions for instant ~350ms replies.
       const [awareness, brainSnippet, webRes] = await Promise.all([
-        inspectDesktopAwareness(analysis.targetHint, analysis.needsVision).catch(() => null),
+        analysis.needsVision
+          ? inspectDesktopAwareness(analysis.targetHint, true).catch(() => null)
+          : Promise.resolve(null),
         s.secondBrainEnabled
           ? getSecondBrainContext(safeInput).catch(() => "")
           : Promise.resolve(""),
@@ -359,7 +362,8 @@ export const MascotApp: React.FC = () => {
       const systemPrompt =
         buildJarvisVoiceSystemPrompt(
           Boolean(awareness?.pointerCropBase64 && images.includes(awareness.pointerCropBase64)),
-          Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64))
+          Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64)),
+          s.allowActions
         ) + (brainSnippet.trim() ? `\n\n<rom_second_brain>\n${brainSnippet.trim()}\n</rom_second_brain>` : "");
 
       const userPrompt = [desktopBlock, webBlock, historyBlock, `User said: ${safeInput}`]
@@ -369,12 +373,27 @@ export const MascotApp: React.FC = () => {
       const reqId = `orb-voice-${Date.now()}`;
       const speechBuf = new StreamingSpeechBuffer();
       activeSpeechBufRef.current = speechBuf;
+      let rawStream = "";
+      let holdingDirective = false;
+      let flushedHold = false;
 
       const unlistenChunk = await onRomEvent<{ requestId: string; delta: string }>(
         "rom://ai-chunk",
         (ev) => {
           if (ev.requestId === reqId && ev.delta) {
-            speechBuf.push(ev.delta);
+            rawStream += ev.delta;
+            // Hold speech briefly ONLY if stream begins with `[` in case AI emitted `[RUN_TASK: ...]`
+            if (!flushedHold && rawStream.trimStart().startsWith("[")) {
+              holdingDirective = true;
+              if (rawStream.length >= 14 && !rawStream.trimStart().toUpperCase().startsWith("[RUN_TASK:")) {
+                holdingDirective = false;
+                flushedHold = true;
+                speechBuf.push(rawStream);
+              }
+            } else if (!holdingDirective) {
+              flushedHold = true;
+              speechBuf.push(ev.delta);
+            }
             if (speechBuf.hasSpoken()) {
               setMascotState("speaking");
               setVoicePhase("speaking");
@@ -391,18 +410,51 @@ export const MascotApp: React.FC = () => {
           imagesBase64: images.length > 0 ? images : undefined,
         });
 
-        speechBuf.flush();
         const trimmedReply = reply.trim();
-        if (trimmedReply) {
-          voiceHistoryRef.current = [
-            ...voiceHistoryRef.current.slice(-6),
-            { role: "user", text: safeInput },
-            { role: "rom", text: trimmedReply },
-          ];
-          if (!speechBuf.hasSpoken()) {
+        const delegatedGoal = extractRunTaskDirective(trimmedReply);
+        if (delegatedGoal && s.allowActions) {
+          speechBuf.cancel();
+          cancelAgentRef.current = false;
+          setVoicePhase("looking");
+          setMascotState("scanning");
+          const result = await runDesktopAgentTask({
+            goal: delegatedGoal,
+            allowActions: s.allowActions,
+            spokenStyle: true,
+            onProgress: (stepText) => {
+              setVoiceNotice(stepText.slice(0, 38));
+              setVoicePhase("looking");
+              setMascotState("scanning");
+            },
+            isCancelled: () => cancelAgentRef.current,
+          });
+          setVoiceNotice(null);
+          if (!result.cancelled && result.answer.trim()) {
+            voiceHistoryRef.current = [
+              ...voiceHistoryRef.current.slice(-6),
+              { role: "user", text: safeInput },
+              { role: "rom", text: result.answer.trim() },
+            ];
             setMascotState("speaking");
             setVoicePhase("speaking");
-            void speakText(trimmedReply);
+            void speakText(result.answer.trim());
+          }
+        } else {
+          if (holdingDirective && !flushedHold && trimmedReply) {
+            speechBuf.push(trimmedReply);
+          }
+          speechBuf.flush();
+          if (trimmedReply) {
+            voiceHistoryRef.current = [
+              ...voiceHistoryRef.current.slice(-6),
+              { role: "user", text: safeInput },
+              { role: "rom", text: trimmedReply },
+            ];
+            if (!speechBuf.hasSpoken()) {
+              setMascotState("speaking");
+              setVoicePhase("speaking");
+              void speakText(trimmedReply);
+            }
           }
         }
       } catch (err) {

@@ -102,6 +102,7 @@ import {
   buildJarvisChatSystemPrompt,
   detectDesktopCommand,
   detectMultiStepTask,
+  extractRunTaskDirective,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   runDesktopAgentTask,
@@ -1766,12 +1767,9 @@ export const ChatTab: React.FC<Props> = ({
           contextParts.push(`Recent desktop activity:\n${recentLines}`);
         }
         const queryAnalysis = analyzeUserQuery(scan.redactedText);
-        const autoInspectDesktop = !opts?.followUp && useMode !== "reply";
+        const autoInspectDesktop = !opts?.followUp && useMode !== "reply" && !img && queryAnalysis.needsVision;
         const desktopAwareness = autoInspectDesktop
-          ? await inspectDesktopAwareness(
-              queryAnalysis.targetHint,
-              !img && queryAnalysis.needsVision
-            ).catch(() => null)
+          ? await inspectDesktopAwareness(queryAnalysis.targetHint, true).catch(() => null)
           : null;
 
         const awarenessImages =
@@ -1799,7 +1797,8 @@ export const ChatTab: React.FC<Props> = ({
             desktopAwareness?.pointerCropBase64 &&
               finalImages.includes(desktopAwareness.pointerCropBase64)
           ),
-          finalImages.length > 0
+          finalImages.length > 0,
+          settings.allowActions
         );
 
         if (useMode === "shrink") {
@@ -1898,6 +1897,45 @@ export const ChatTab: React.FC<Props> = ({
                 : `${contextHeader}${convoBlock}${scan.redactedText || "Explain what is on this screenshot and what I should do first."}${webContextBlock}`,
             imagesBase64: finalImages.length > 0 ? finalImages : undefined,
           });
+          const delegatedGoal = extractRunTaskDirective(full);
+          if (delegatedGoal && settings.allowActions) {
+            speechBuf?.cancel();
+            cancelAgentRef.current = false;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === romId ? { ...m, text: "", statusNote: "Running desktop task..." } : m
+              )
+            );
+            const result = await runDesktopAgentTask({
+              goal: delegatedGoal,
+              allowActions: settings.allowActions,
+              spokenStyle: liveAutoSpeakRef.current,
+              onProgress: (stepText) => {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
+                );
+              },
+              isCancelled: () => cancelAgentRef.current,
+            });
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === romId
+                  ? {
+                      ...m,
+                      statusNote:
+                        result.stepsTaken > 0
+                          ? `Completed ${result.stepsTaken} desktop step${result.stepsTaken === 1 ? "" : "s"}`
+                          : undefined,
+                      text: result.answer,
+                    }
+                  : m
+              )
+            );
+            if (liveAutoSpeakRef.current && !result.cancelled && result.answer.trim()) {
+              void speakText(result.answer.trim());
+            }
+            return;
+          }
           const finalText = useMode === "reply" ? sanitizeCliches(full) : full;
           const mismatch =
             useMode === "reply"

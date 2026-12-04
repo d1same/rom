@@ -56,6 +56,7 @@ const BLOCKED_TARGET_APPS: &[&str] = &[
 
 const SAFE_KEY_COMBOS: &[&str] = &[
     "enter",
+    "shift+enter",
     "tab",
     "escape",
     "esc",
@@ -86,11 +87,7 @@ pub fn is_blocked_target_window(app_name: &str, window_title: &str) -> bool {
     if app_low != "rom.exe" && policy::is_private_window(app_name, window_title) {
         return true;
     }
-    let combined = format!(
-        "{} {}",
-        app_low,
-        window_title.to_ascii_lowercase()
-    );
+    let combined = format!("{} {}", app_low, window_title.to_ascii_lowercase());
     BLOCKED_TARGET_APPS.iter().any(|b| combined.contains(b))
 }
 
@@ -158,6 +155,128 @@ pub fn validate_action_policy(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn read_root_window_identity(hwnd: windows::Win32::Foundation::HWND) -> Option<(String, String)> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        let title = if len > 0 {
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut app_name = String::new();
+        if pid != 0 {
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = vec![0u16; 512];
+                let mut sz = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut sz,
+                )
+                .is_ok()
+                {
+                    let full = String::from_utf16_lossy(&path_buf[..sz as usize]);
+                    app_name = std::path::Path::new(&full)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                }
+                let _ = CloseHandle(proc_h);
+            }
+        }
+        Some((app_name, title))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn live_target_window_at(
+    app: &AppHandle,
+    req: &DesktopActionRequest,
+) -> (Option<windows::Win32::Foundation::HWND>, String, String) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT,
+    };
+
+    let mut target_hwnd: Option<windows::Win32::Foundation::HWND> = None;
+
+    if let (Some(rx), Some(ry)) = (req.x, req.y) {
+        let (px, py) = resolve_screen_xy(app, rx, ry);
+        unsafe {
+            let raw = WindowFromPoint(POINT { x: px, y: py });
+            if !raw.0.is_null() {
+                let root = GetAncestor(raw, GA_ROOT);
+                let cand = if root.0.is_null() { raw } else { root };
+                if let Some((a, t)) = read_root_window_identity(cand) {
+                    if !a.eq_ignore_ascii_case("rom.exe") {
+                        return (Some(cand), a, t);
+                    }
+                }
+            }
+        }
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    if let Some((a, t)) = read_root_window_identity(fg) {
+        if !a.eq_ignore_ascii_case("rom.exe") {
+            target_hwnd = Some(fg);
+            return (target_hwnd, a, t);
+        }
+    }
+
+    // Fallback to last tracked work window from observer
+    let (active_app, active_title) = app
+        .state::<AppState>()
+        .active_context
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|c| (c.app_name, c.window_title))
+        .unwrap_or_default();
+    (target_hwnd, active_app, active_title)
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_window_focused(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow,
+        SW_RESTORE,
+    };
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(40));
+}
+
 pub fn execute_desktop_action(
     app: &AppHandle,
     req: DesktopActionRequest,
@@ -169,6 +288,10 @@ pub fn execute_desktop_action(
         .map(|s| s.allow_actions)
         .unwrap_or(false);
 
+    #[cfg(target_os = "windows")]
+    let (target_hwnd, active_app, active_title) = live_target_window_at(app, &req);
+
+    #[cfg(not(target_os = "windows"))]
     let (active_app, active_title) = app
         .state::<AppState>()
         .active_context
@@ -182,7 +305,7 @@ pub fn execute_desktop_action(
 
     #[cfg(target_os = "windows")]
     {
-        execute_windows_input(app, &req)
+        execute_windows_input(app, &req, target_hwnd)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -210,13 +333,14 @@ fn resolve_screen_xy(app: &AppHandle, raw_x: f64, raw_y: f64) -> (i32, i32) {
 fn execute_windows_input(
     app: &AppHandle,
     req: &DesktopActionRequest,
+    target_hwnd: Option<windows::Win32::Foundation::HWND>,
 ) -> Result<DesktopActionResult, String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
         VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-        VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
@@ -242,7 +366,7 @@ fn execute_windows_input(
                 0.5
             };
 
-            // Flash a brief glowing JARVIS target ring before clicking so the user always sees it!
+            // Flash a non-activating glowing target ring so the user always sees where Rom clicks
             let _ = win32::show_screen_overlay(
                 app,
                 win32::OverlayPayload {
@@ -254,18 +378,22 @@ fn execute_windows_input(
                         y2: None,
                         width: None,
                         height: None,
-                        radius: Some(34.0),
+                        radius: Some(32.0),
                         label: req.label.clone().or_else(|| Some("Rom Click".to_string())),
                         color: Some("#7ca396".to_string()),
                     }],
-                    duration_ms: Some(1600),
+                    duration_ms: Some(1500),
                 },
             );
+
+            if let Some(hwnd) = target_hwnd {
+                ensure_window_focused(hwnd);
+            }
 
             unsafe {
                 let _ = SetCursorPos(px, py);
             }
-            std::thread::sleep(std::time::Duration::from_millis(90));
+            std::thread::sleep(std::time::Duration::from_millis(55));
 
             let (down_flag, up_flag) = if req.kind == "right_click" {
                 (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
@@ -273,33 +401,34 @@ fn execute_windows_input(
                 (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
             };
 
+            // Separate down + 28ms hold + up so Electron/Chromium/HaloPSA/Teams never drop 0ms clicks!
             let click_once = || {
-                let pair = [
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dwFlags: down_flag,
-                                ..Default::default()
-                            },
+                let down = [INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: down_flag,
+                            ..Default::default()
                         },
                     },
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dwFlags: up_flag,
-                                ..Default::default()
-                            },
+                }];
+                let up = [INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: up_flag,
+                            ..Default::default()
                         },
                     },
-                ];
-                send_inputs(&pair);
+                }];
+                send_inputs(&down);
+                std::thread::sleep(std::time::Duration::from_millis(28));
+                send_inputs(&up);
             };
 
             click_once();
             if req.kind == "double_click" {
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(std::time::Duration::from_millis(55));
                 click_once();
             }
 
@@ -309,39 +438,110 @@ fn execute_windows_input(
             })
         }
         "type_text" => {
-            let text = req.text.as_deref().unwrap_or("");
-            let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
-            for unit in text.encode_utf16() {
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            ..Default::default()
-                        },
-                    },
-                });
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            ..Default::default()
-                        },
-                    },
-                });
+            if let Some(hwnd) = target_hwnd {
+                ensure_window_focused(hwnd);
             }
-            send_inputs(&inputs);
+            let raw_text = req.text.as_deref().unwrap_or("");
+            let normalized = raw_text.replace("\r\n", "\n");
+            let mut batch: Vec<INPUT> = Vec::with_capacity(32);
+
+            let flush_batch = |buf: &mut Vec<INPUT>| {
+                if !buf.is_empty() {
+                    send_inputs(buf);
+                    buf.clear();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+
+            for ch in normalized.chars() {
+                if ch == '\n' {
+                    flush_batch(&mut batch);
+                    // Use Shift+Enter for embedded newlines so chat apps don't prematurely send mid-message
+                    let nl_seq = [
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VK_SHIFT,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VK_RETURN,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VK_RETURN,
+                                    dwFlags: KEYEVENTF_KEYUP,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VK_SHIFT,
+                                    dwFlags: KEYEVENTF_KEYUP,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                    ];
+                    send_inputs(&nl_seq);
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    continue;
+                }
+
+                let mut utf16 = [0u16; 2];
+                for unit in ch.encode_utf16(&mut utf16).iter().copied() {
+                    batch.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                    batch.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                }
+                if batch.len() >= 24 {
+                    flush_batch(&mut batch);
+                }
+            }
+            flush_batch(&mut batch);
+
             Ok(DesktopActionResult {
                 ok: true,
-                message: format!("Typed {} characters into the active field.", text.chars().count()),
+                message: format!("Typed {} characters into the active field.", raw_text.chars().count()),
             })
         }
         "press_key" => {
+            if let Some(hwnd) = target_hwnd {
+                ensure_window_focused(hwnd);
+            }
             let combo = req
                 .key_combo
                 .as_deref()
@@ -355,6 +555,7 @@ fn execute_windows_input(
                 let vk = match p {
                     "ctrl" => VK_CONTROL,
                     "alt" => VK_MENU,
+                    "shift" => VK_SHIFT,
                     "enter" => VK_RETURN,
                     "tab" => VK_TAB,
                     "escape" | "esc" => VK_ESCAPE,
@@ -407,6 +608,9 @@ fn execute_windows_input(
             })
         }
         "scroll" => {
+            if let Some(hwnd) = target_hwnd {
+                ensure_window_focused(hwnd);
+            }
             if let (Some(rx), Some(ry)) = (req.x, req.y) {
                 let (px, py) = resolve_screen_xy(app, rx, ry);
                 unsafe {
@@ -414,9 +618,9 @@ fn execute_windows_input(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(45));
             }
-            let total_delta = req.scroll_delta.unwrap_or(-480).clamp(-1800, 1800);
-            let step_sign = if total_delta < 0 { -120 } else { 120 };
-            let ticks = (total_delta.abs() / 120).clamp(1, 12);
+            let total_delta = req.scroll_delta.unwrap_or(-600).clamp(-1800, 1800);
+            let step_sign: i32 = if total_delta < 0 { -120 } else { 120 };
+            let ticks = (total_delta.abs() / 120).clamp(1, 14);
             for i in 0..ticks {
                 let inp = [INPUT {
                     r#type: INPUT_MOUSE,
@@ -430,7 +634,7 @@ fn execute_windows_input(
                 }];
                 send_inputs(&inp);
                 if i + 1 < ticks {
-                    std::thread::sleep(std::time::Duration::from_millis(22));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }
             Ok(DesktopActionResult {
@@ -489,6 +693,7 @@ mod tests {
         assert!(!is_safe_key_combo("Ctrl+Alt+Del"));
         assert!(is_safe_key_combo("Ctrl+C"));
         assert!(is_safe_key_combo("Enter"));
+        assert!(is_safe_key_combo("Shift+Enter"));
         assert!(is_safe_key_combo("Alt+Tab"));
     }
 }

@@ -995,10 +995,10 @@ export const SettingsHubApp: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen — Newest Free Tier</option>
-                              <option value="gemini-3.8-flash">Gemini 3.8 Flash — Best All-Around Free</option>
-                              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite — Fastest Voice Free</option>
-                              <option value="gemini-2.5-flash">Gemini 2.5 Flash — Legacy Fallback</option>
+                              <option value="gemini-3.8-flash">Gemini 3.8 Flash — Instant Voice &amp; Actions (Recommended)</option>
+                              <option value="gemini-2.5-flash">Gemini 2.5 Flash — Fast &amp; Reliable</option>
+                              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite — Ultra-Fast Low Token</option>
+                              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen — Deep Reasoning (Slower)</option>
                             </>
                           )}
                         </select>
