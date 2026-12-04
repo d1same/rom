@@ -101,8 +101,10 @@ import {
   analyzeUserQuery,
   buildJarvisChatSystemPrompt,
   detectDesktopCommand,
+  detectMultiStepTask,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
+  runDesktopAgentTask,
   selectAwarenessImages,
 } from "../../lib/jarvisBrain";
 
@@ -171,6 +173,9 @@ interface Props {
 }
 
 function inferNaturalMode(text: string): ChatMode {
+  if (detectMultiStepTask(text)) {
+    return "ask";
+  }
   const low = text.trim().toLowerCase();
   if (/^(?:draft|write)\s+(?:a\s+)?(?:halo\s+|ticket\s+|email\s+|client\s+)?reply\b|^reply\s+to\b/i.test(low)) {
     return "reply";
@@ -294,6 +299,7 @@ export const ChatTab: React.FC<Props> = ({
   const [liveVoiceStatus, setLiveVoiceStatus] = useState<"off" | "listening" | "capturing" | "transcribing">("off");
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
   const liveAutoSpeakRef = useRef(false);
+  const cancelAgentRef = useRef(false);
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const sendMessageRef = useRef<((rawText: string) => Promise<void>) | null>(null);
   const [forceWeb, setForceWeb] = useState(false);
@@ -327,6 +333,7 @@ export const ChatTab: React.FC<Props> = ({
 
   const toggleLiveVoice = async () => {
     if (liveSessionRef.current) {
+      cancelAgentRef.current = true;
       liveSessionRef.current.stop();
       liveSessionRef.current = null;
       liveAutoSpeakRef.current = false;
@@ -341,6 +348,7 @@ export const ChatTab: React.FC<Props> = ({
         else if (st === "listening") void setMascotState("idle");
       },
       onBargeIn: () => {
+        cancelAgentRef.current = true;
         activeSpeechBufRef.current?.cancel();
       },
       onUtterance: (transcript) => {
@@ -443,6 +451,54 @@ export const ChatTab: React.FC<Props> = ({
         .join("\n");
 
       try {
+        // === MULTI-STEP AUTONOMOUS VISUAL DESKTOP AGENT (SCROLL & READ TICKETS/PAGES, CLICK & TYPE REPLIES) ===
+        if (!opts?.followUp && !useForceWeb && !img && detectMultiStepTask(text)) {
+          cancelAgentRef.current = false;
+          const romId = pushRom({
+            text: "",
+            statusNote: "Inspecting active window...",
+          });
+          try {
+            const result = await runDesktopAgentTask({
+              goal: text,
+              allowActions: settings.allowActions,
+              spokenStyle: liveAutoSpeakRef.current,
+              onProgress: (stepText) => {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
+                );
+              },
+              isCancelled: () => cancelAgentRef.current,
+            });
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === romId
+                  ? {
+                      ...m,
+                      statusNote:
+                        result.stepsTaken > 0
+                          ? `Completed ${result.stepsTaken} desktop step${result.stepsTaken === 1 ? "" : "s"}`
+                          : undefined,
+                      text: result.answer,
+                    }
+                  : m
+              )
+            );
+            if (liveAutoSpeakRef.current && !result.cancelled && result.answer.trim()) {
+              void speakText(result.answer.trim());
+            }
+          } catch (err) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === romId
+                  ? { ...m, statusNote: undefined, text: `Desktop task failed: ${String(err)}` }
+                  : m
+              )
+            );
+          }
+          return;
+        }
+
         // === 0. PROACTIVE REAL-WORLD TASK EXECUTION (BRIEFING, CALENDAR, EMAILS, HALO, RECALL, CALC, FILES, REMINDERS) ===
         if (!opts?.followUp && !useForceWeb && useMode === "ask") {
           // 0A. MORNING BRIEFING / DAILY OVERVIEW

@@ -407,21 +407,35 @@ fn execute_windows_input(
             })
         }
         "scroll" => {
-            let delta = req.scroll_delta.unwrap_or(-360).clamp(-1800, 1800);
-            let inp = [INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        mouseData: delta as u32,
-                        dwFlags: MOUSEEVENTF_WHEEL,
-                        ..Default::default()
+            if let (Some(rx), Some(ry)) = (req.x, req.y) {
+                let (px, py) = resolve_screen_xy(app, rx, ry);
+                unsafe {
+                    let _ = SetCursorPos(px, py);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
+            let total_delta = req.scroll_delta.unwrap_or(-480).clamp(-1800, 1800);
+            let step_sign = if total_delta < 0 { -120 } else { 120 };
+            let ticks = (total_delta.abs() / 120).clamp(1, 12);
+            for i in 0..ticks {
+                let inp = [INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            mouseData: step_sign as u32,
+                            dwFlags: MOUSEEVENTF_WHEEL,
+                            ..Default::default()
+                        },
                     },
-                },
-            }];
-            send_inputs(&inp);
+                }];
+                send_inputs(&inp);
+                if i + 1 < ticks {
+                    std::thread::sleep(std::time::Duration::from_millis(22));
+                }
+            }
             Ok(DesktopActionResult {
                 ok: true,
-                message: if delta < 0 {
+                message: if total_delta < 0 {
                     "Scrolled down.".to_string()
                 } else {
                     "Scrolled up.".to_string()

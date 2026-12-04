@@ -30,8 +30,10 @@ import {
   analyzeUserQuery,
   buildJarvisVoiceSystemPrompt,
   detectDesktopCommand,
+  detectMultiStepTask,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
+  runDesktopAgentTask,
   selectAwarenessImages,
 } from "../lib/jarvisBrain";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
@@ -72,6 +74,7 @@ export const MascotApp: React.FC = () => {
     summary: string;
   } | null>(null);
   const replyingRef = useRef(false);
+  const cancelAgentRef = useRef(false);
   const lastToggleAtRef = useRef(0);
   const toggleDirectVoiceRef = useRef<() => Promise<void>>(async () => {});
   const stopDirectVoiceRef = useRef<() => void>(() => {});
@@ -134,7 +137,49 @@ export const MascotApp: React.FC = () => {
         pendingVoiceActionRef.current = null;
       }
 
-      // 1. Desktop UI action or visual highlight ("click X", "show me where X is", "scroll down", "type ...")
+      // 1. Multi-step visual desktop agent (scroll & read tickets/pages, click & type replies)
+      if (detectMultiStepTask(safeInput)) {
+        cancelAgentRef.current = false;
+        setVoicePhase("looking");
+        setMascotState("scanning");
+        void setBackendMascotState("scanning", 0);
+        try {
+          const result = await runDesktopAgentTask({
+            goal: safeInput,
+            allowActions: s.allowActions,
+            spokenStyle: true,
+            onProgress: (stepText) => {
+              setVoiceNotice(stepText.slice(0, 38));
+              setVoicePhase("looking");
+              setMascotState("scanning");
+            },
+            isCancelled: () => cancelAgentRef.current,
+          });
+          setVoiceNotice(null);
+          if (!result.cancelled && result.answer.trim()) {
+            voiceHistoryRef.current = [
+              ...voiceHistoryRef.current.slice(-6),
+              { role: "user", text: safeInput },
+              { role: "rom", text: result.answer.trim() },
+            ];
+            setVoicePhase("speaking");
+            void speakText(result.answer.trim());
+          }
+        } catch (err) {
+          setVoiceNotice(null);
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          if (liveSessionRef.current) setVoicePhase("listening");
+          else {
+            setVoicePhase("off");
+            void setBackendMascotState("idle", 0);
+          }
+        }
+        return;
+      }
+
+      // 2. Single-step desktop UI action or visual highlight ("click X", "show me where X is", "scroll down", "type ...")
       const desktopCmd = detectDesktopCommand(safeInput);
       if (desktopCmd) {
         try {
@@ -367,12 +412,14 @@ export const MascotApp: React.FC = () => {
   );
 
   const stopDirectVoice = useCallback(() => {
+    cancelAgentRef.current = true;
     activeSpeechBufRef.current?.cancel();
     activeSpeechBufRef.current = null;
     winSpeechRef.current?.stop();
     liveSessionRef.current?.stop();
     liveSessionRef.current = null;
     replyingRef.current = false;
+    setVoiceNotice(null);
     setVoicePhase("off");
     setMascotState("idle");
     void stopSpeaking();
@@ -406,6 +453,7 @@ export const MascotApp: React.FC = () => {
         }
       },
       onBargeIn: () => {
+        cancelAgentRef.current = true;
         activeSpeechBufRef.current?.cancel();
         winSpeechRef.current?.stop();
       },
