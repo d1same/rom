@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Camera, EyeOff, MessageSquare, Settings } from "lucide-react";
+import { Camera, EyeOff, MessageSquare, Mic, Settings } from "lucide-react";
 import type { OrbColorPreset, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
@@ -9,6 +9,7 @@ import {
   onRomEvent,
   openSettingsWindow,
   startRegionSnip,
+  toggleDirectVoice,
   toggleHud,
   updateSettings,
 } from "../lib/tauriApi";
@@ -54,7 +55,12 @@ export const QuickMenuApp: React.FC = () => {
 
   const items = [
     {
-      label: "Ask Rom",
+      label: "Talk to Rom",
+      icon: <Mic className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      onClick: () => runAction(() => toggleDirectVoice()),
+    },
+    {
+      label: "Type / Chat",
       icon: <MessageSquare className="w-3.5 h-3.5" strokeWidth={1.75} />,
       onClick: () => runAction(() => toggleHud("chat")),
     },

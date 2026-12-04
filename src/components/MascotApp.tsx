@@ -1,19 +1,35 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { MascotState, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  askOllamaStream,
   getActiveAlertCount,
+  getActiveContext,
+  getSecondBrainContext,
   getSettings,
   hideQuickMenu,
   isTauriRuntime,
   onRomEvent,
   saveMascotPosition,
+  setMascotState as setBackendMascotState,
+  speakText,
   startRegionSnip,
+  stopSpeaking,
   toggleHud,
   toggleQuickMenu,
 } from "../lib/tauriApi";
+import { LocalLiveVoiceSession } from "../lib/liveVoice";
+import { StreamingSpeechBuffer } from "../lib/speechStream";
+import { scanAndRedactSecrets } from "../lib/secretGuard";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
+
+type DirectVoicePhase = "off" | "listening" | "capturing" | "transcribing" | "thinking" | "speaking";
+
+interface VoiceTurn {
+  role: "user" | "rom";
+  text: string;
+}
 
 export const MascotApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
@@ -22,7 +38,175 @@ export const MascotApp: React.FC = () => {
   const [cursorGaze, setCursorGaze] = useState<{ x: number; y: number } | null>(null);
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [trickSignal, setTrickSignal] = useState<{ trick: MascotTrick; nonce: number } | null>(null);
+  const [voicePhase, setVoicePhase] = useState<DirectVoicePhase>("off");
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+
+  const settingsRef = useRef<RomSettings>(DEFAULT_SETTINGS);
+  const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
+  const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
+  const voiceHistoryRef = useRef<VoiceTurn[]>([]);
+  const replyingRef = useRef(false);
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  const flashNotice = useCallback((msg: string) => {
+    setVoiceNotice(msg);
+    window.setTimeout(() => {
+      setVoiceNotice((cur) => (cur === msg ? null : cur));
+    }, 3400);
+  }, []);
+
+  const handleDirectUtterance = useCallback(
+    async (transcript: string) => {
+      const cleaned = transcript.trim();
+      if (!cleaned) return;
+
+      // Cancel any previous spoken turn cleanly before starting the new reply
+      activeSpeechBufRef.current?.cancel();
+      replyingRef.current = true;
+      setVoicePhase("thinking");
+      setMascotState("thinking");
+      void setBackendMascotState("thinking", 0);
+
+      const safeInput = scanAndRedactSecrets(cleaned).redactedText;
+      const s = settingsRef.current;
+
+      // Gather lightweight local context (active window + Second Brain if enabled)
+      const [ctx, brainSnippet] = await Promise.all([
+        getActiveContext().catch(() => null),
+        s.secondBrainEnabled ? getSecondBrainContext(safeInput).catch(() => "") : Promise.resolve(""),
+      ]);
+
+      const historyBlock =
+        voiceHistoryRef.current.length > 0
+          ? "Recent voice conversation:\n" +
+            voiceHistoryRef.current
+              .slice(-6)
+              .map((t) => `${t.role === "user" ? "User" : "Rom"}: ${t.text}`)
+              .join("\n") +
+            "\n\n"
+          : "";
+
+      const ctxLine = ctx?.windowTitle
+        ? `User's active window: ${ctx.appName} — ${ctx.windowTitle}.\n`
+        : "";
+      const brainLine = brainSnippet ? `${brainSnippet}\n` : "";
+
+      const reqId = `orb-voice-${Date.now()}`;
+      const speechBuf = new StreamingSpeechBuffer();
+      activeSpeechBufRef.current = speechBuf;
+
+      const unlistenChunk = await onRomEvent<{ requestId: string; delta: string }>(
+        "rom://ai-chunk",
+        (ev) => {
+          if (ev.requestId === reqId && ev.delta) {
+            speechBuf.push(ev.delta);
+            if (speechBuf.hasSpoken()) {
+              setVoicePhase("speaking");
+            }
+          }
+        }
+      );
+
+      try {
+        const reply = await askOllamaStream({
+          requestId: reqId,
+          systemPrompt:
+            "You are Rom, a calm, natural voice assistant running locally on Windows. Reply in warm, concise spoken English — 1 to 3 short sentences only. Never use markdown, bullet points, asterisks, code blocks, or preamble. Speak directly as if talking out loud.",
+          userPrompt: `${ctxLine}${brainLine}${historyBlock}User said: ${safeInput}`,
+        });
+
+        speechBuf.flush();
+        const trimmedReply = reply.trim();
+        if (trimmedReply) {
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-6),
+            { role: "user", text: safeInput },
+            { role: "rom", text: trimmedReply },
+          ];
+          if (!speechBuf.hasSpoken()) {
+            void speakText(trimmedReply);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        flashNotice("Local AI busy or not set up");
+        if (msg.toLowerCase().includes("not installed") || msg.toLowerCase().includes("setup")) {
+          void speakText("My local AI is still setting up. Open Settings to check progress.");
+        }
+      } finally {
+        unlistenChunk();
+        replyingRef.current = false;
+        if (liveSessionRef.current) {
+          setVoicePhase("listening");
+        } else {
+          setVoicePhase("off");
+          void setBackendMascotState("idle", 0);
+        }
+      }
+    },
+    [flashNotice]
+  );
+
+  const stopDirectVoice = useCallback(() => {
+    activeSpeechBufRef.current?.cancel();
+    activeSpeechBufRef.current = null;
+    liveSessionRef.current?.stop();
+    liveSessionRef.current = null;
+    replyingRef.current = false;
+    setVoicePhase("off");
+    setMascotState("idle");
+    void stopSpeaking();
+    void setBackendMascotState("idle", 0);
+  }, []);
+
+  const toggleDirectVoice = useCallback(async () => {
+    if (liveSessionRef.current) {
+      stopDirectVoice();
+      return;
+    }
+
+    const session = new LocalLiveVoiceSession({
+      onStatusChange: (st) => {
+        if (st === "capturing") {
+          setVoicePhase("capturing");
+          setMascotState("speaking");
+        } else if (st === "transcribing") {
+          setVoicePhase("transcribing");
+          setMascotState("thinking");
+        } else if (st === "listening") {
+          if (!replyingRef.current) {
+            setVoicePhase("listening");
+            setMascotState("idle");
+          }
+        } else {
+          setVoicePhase("off");
+        }
+      },
+      onBargeIn: () => {
+        activeSpeechBufRef.current?.cancel();
+      },
+      onUtterance: (transcript) => {
+        void handleDirectUtterance(transcript);
+      },
+      onError: (msg) => {
+        flashNotice(msg.slice(0, 48));
+      },
+    });
+
+    try {
+      await session.start();
+      liveSessionRef.current = session;
+      setVoicePhase("listening");
+      setTrickSignal({ trick: "spin360", nonce: Date.now() });
+    } catch (err) {
+      setVoicePhase("off");
+      flashNotice(err instanceof Error ? err.message.slice(0, 48) : "Mic unavailable");
+    }
+  }, [flashNotice, handleDirectUtterance, stopDirectVoice]);
 
   useEffect(() => {
     void getSettings().then(setSettings);
@@ -32,13 +216,17 @@ export const MascotApp: React.FC = () => {
     void onRomEvent<RomSettings>("rom://settings-updated", setSettings).then((u) =>
       unlisteners.push(u)
     );
-    void onRomEvent<MascotState>("rom://mascot-state", setMascotState).then((u) =>
-      unlisteners.push(u)
-    );
+    void onRomEvent<MascotState>("rom://mascot-state", (st) => {
+      setMascotState(st);
+      if (st === "speaking" && liveSessionRef.current) {
+        setVoicePhase("speaking");
+      } else if (st === "idle" && liveSessionRef.current && !replyingRef.current) {
+        setVoicePhase("listening");
+      }
+    }).then((u) => unlisteners.push(u));
     void onRomEvent<number>("rom://alert-count", setAlertCount).then((u) =>
       unlisteners.push(u)
     );
-    // Live global multi-monitor mouse gaze tracking (left/right/up/down across all 3-5 monitors!)
     void onRomEvent<{ x: number; y: number }>("rom://cursor-gaze", setCursorGaze).then((u) =>
       unlisteners.push(u)
     );
@@ -46,11 +234,15 @@ export const MascotApp: React.FC = () => {
       setTrickSignal({ trick, nonce: Date.now() });
     }).then((u) => unlisteners.push(u));
     void onRomEvent<number>("rom://audio-level", setAudioLevel).then((u) => unlisteners.push(u));
+    void onRomEvent<boolean>("rom://toggle-direct-voice", () => {
+      void toggleDirectVoice();
+    }).then((u) => unlisteners.push(u));
 
     return () => {
+      stopDirectVoice();
       for (const fn of unlisteners) fn();
     };
-  }, []);
+  }, [stopDirectVoice, toggleDirectVoice]);
 
   const handleMouseDown = async (e: React.MouseEvent) => {
     if (e.button === 2) {
@@ -63,6 +255,7 @@ export const MascotApp: React.FC = () => {
     await hideQuickMenu();
     pointerDownRef.current = { x: e.screenX, y: e.screenY, time: Date.now() };
 
+    let moved = false;
     if (isTauriRuntime()) {
       const win = getCurrentWindow();
       const startPos = await win.outerPosition();
@@ -72,12 +265,17 @@ export const MascotApp: React.FC = () => {
       const dx = Math.abs(endPos.x - startPos.x);
       const dy = Math.abs(endPos.y - startPos.y);
       if (dx > 5 || dy > 5) {
+        moved = true;
         await saveMascotPosition();
+      }
+    }
+
+    if (!moved) {
+      if (settingsRef.current.orbClickToTalk !== false) {
+        await toggleDirectVoice();
       } else {
         await toggleHud("chat");
       }
-    } else {
-      await toggleHud("chat");
     }
   };
 
@@ -87,13 +285,29 @@ export const MascotApp: React.FC = () => {
     await startRegionSnip("vision");
   };
 
+  const pillLabel =
+    voiceNotice ??
+    (voicePhase === "listening"
+      ? "Listening…"
+      : voicePhase === "capturing"
+        ? "Hearing you…"
+        : voicePhase === "transcribing" || voicePhase === "thinking"
+          ? "Thinking…"
+          : voicePhase === "speaking"
+            ? "Speaking…"
+            : null);
+
   return (
     <div
       onMouseDown={(e) => void handleMouseDown(e)}
       onDoubleClick={(e) => void handleDoubleClick(e)}
       onContextMenu={(e) => e.preventDefault()}
-      title="Left-Click: Talk to Rom · Right-Click: Quick Menu · Drag: Move Across Monitors · Double-Click: Snip Screen"
-      className="w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-3 overflow-visible"
+      title={
+        settings.orbClickToTalk !== false
+          ? "Click: Talk to Rom (hands-free) · Right-Click: Menu & Type Chat · Drag: Move"
+          : "Click: Ask Rom · Right-Click: Menu · Drag: Move"
+      }
+      className="relative w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-3 overflow-visible"
     >
       <div className="transition-transform duration-150 group-hover:scale-[1.03]">
         <MascotRenderer
@@ -109,6 +323,31 @@ export const MascotApp: React.FC = () => {
           interactive
         />
       </div>
+
+      {pillLabel && (
+        <div
+          style={{
+            backgroundColor: "rgba(18, 24, 30, 0.84)",
+            borderColor: "rgba(130, 195, 208, 0.35)",
+            color: "#dce8ec",
+            backdropFilter: "blur(8px)",
+          }}
+          className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium tracking-tight shadow-md flex items-center gap-1.5"
+        >
+          <span
+            style={{
+              backgroundColor:
+                voicePhase === "capturing" || voicePhase === "speaking"
+                  ? "#7bcbb8"
+                  : "#67becb",
+            }}
+            className={`w-1.5 h-1.5 rounded-full ${
+              voicePhase !== "off" ? "animate-pulse" : ""
+            }`}
+          />
+          {pillLabel}
+        </div>
+      )}
     </div>
   );
 };

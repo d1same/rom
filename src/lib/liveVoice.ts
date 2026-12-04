@@ -14,6 +14,7 @@ import { emitAudioLevel, stopSpeaking, transcribeWavBase64 } from "./tauriApi";
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
   onStatusChange: (status: "off" | "listening" | "capturing" | "transcribing") => void;
+  onBargeIn?: () => void;
   onError: (message: string) => void;
 }
 
@@ -128,10 +129,10 @@ export class LocalLiveVoiceSession {
     this.preRoll = [];
     this.cb.onStatusChange("listening");
 
-    const VOICE_THRESH = 0.032;
-    const SILENCE_END_MS = 880;
+    const VOICE_THRESH = 0.030;
+    const SILENCE_END_MS = 720;
     const MAX_UTTERANCE_MS = 9500;
-    const MIN_SPEECH_MS = 320;
+    const MIN_SPEECH_MS = 260;
 
     proc.onaudioprocess = (ev) => {
       if (!this.running) return;
@@ -161,6 +162,7 @@ export class LocalLiveVoiceSession {
           this.chunks = [...this.preRoll, copy];
           this.cb.onStatusChange("capturing");
           // Instant mid-sentence barge-in: stop Rom's TTS immediately when user speaks!
+          this.cb.onBargeIn?.();
           void stopSpeaking();
         } else {
           this.chunks.push(copy);

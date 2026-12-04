@@ -1,10 +1,11 @@
 use futures_util::StreamExt;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -17,6 +18,9 @@ const PIPER_WIN_ZIP_URL: &str =
 
 static ACTIVE_SPEECH_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static VOICE_DL_LOCK: OnceLock<AtomicBool> = OnceLock::new();
+static SPEECH_QUEUE: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static SPEECH_WORKER_ACTIVE: OnceLock<AtomicBool> = OnceLock::new();
+static SPEECH_GENERATION: OnceLock<AtomicU64> = OnceLock::new();
 
 fn speech_slot() -> &'static Mutex<Option<Child>> {
     ACTIVE_SPEECH_CHILD.get_or_init(|| Mutex::new(None))
@@ -24,6 +28,18 @@ fn speech_slot() -> &'static Mutex<Option<Child>> {
 
 fn voice_dl_lock() -> &'static AtomicBool {
     VOICE_DL_LOCK.get_or_init(|| AtomicBool::new(false))
+}
+
+fn speech_queue() -> &'static Mutex<VecDeque<String>> {
+    SPEECH_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn speech_worker_active() -> &'static AtomicBool {
+    SPEECH_WORKER_ACTIVE.get_or_init(|| AtomicBool::new(false))
+}
+
+fn speech_generation() -> &'static AtomicU64 {
+    SPEECH_GENERATION.get_or_init(|| AtomicU64::new(0))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,6 +334,10 @@ pub fn spawn_neural_voice_bootstrap(app: AppHandle) {
 }
 
 pub fn stop_speaking(app: &AppHandle) {
+    speech_generation().fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut q) = speech_queue().lock() {
+        q.clear();
+    }
     if let Ok(mut guard) = speech_slot().lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -492,24 +512,131 @@ fn speak_with_piper_synced(
     Ok(())
 }
 
-/// Speaks concise plain-English text locally on CPU using Piper Neural TTS (with automatic
-/// modern Windows voice fallback if Piper is still downloading on first run).
-pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
+/// Plays one cleaned sentence synchronously on the speech worker thread.
+fn play_single_sentence(app: &AppHandle, clean: &str, speed: f32, preset: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(piper_exe) = find_piper_exe() {
+            let (onnx_path, cfg_path) = neural_voice_paths(preset);
+            if onnx_path.is_file() && cfg_path.is_file() {
+                if speak_with_piper_synced(app, &piper_exe, &onnx_path, clean, speed).is_ok() {
+                    return;
+                }
+            }
+        }
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let rate = ((speed - 1.0) * 10.0).round().clamp(-3.0, 4.0) as i32;
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; \
+             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             $s.Rate = {}; \
+             $s.Speak($env:ROM_SPEAK_TEXT);",
+            rate
+        );
+        if let Ok(child) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("ROM_SPEAK_TEXT", clean)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            if let Ok(mut slot) = speech_slot().lock() {
+                *slot = Some(child);
+            }
+            loop {
+                std::thread::sleep(Duration::from_millis(75));
+                let finished = if let Ok(mut slot) = speech_slot().lock() {
+                    match slot.as_mut() {
+                        Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                        None => true,
+                    }
+                } else {
+                    true
+                };
+                if finished {
+                    if let Ok(mut slot) = speech_slot().lock() {
+                        *slot = None;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, clean, speed, preset);
+}
+
+fn ensure_speech_worker(app: AppHandle) {
+    if speech_worker_active()
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        loop {
+            let next_item = speech_queue().lock().ok().and_then(|mut q| q.pop_front());
+            let Some(clean) = next_item else {
+                speech_worker_active().store(false, Ordering::SeqCst);
+                let has_more = speech_queue()
+                    .lock()
+                    .map(|q| !q.is_empty())
+                    .unwrap_or(false);
+                if has_more
+                    && speech_worker_active()
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                finish_speaking(&app);
+                break;
+            };
+
+            let gen_before = speech_generation().load(Ordering::SeqCst);
+            let (speed, preset) = {
+                let state = app.state::<AppState>();
+                state
+                    .settings
+                    .lock()
+                    .map(|s| (s.voice_speed, s.voice_preset.clone()))
+                    .unwrap_or_else(|_| (1.05, "alan".to_string()))
+            };
+
+            {
+                let state = app.state::<AppState>();
+                state.is_speaking.store(true, Ordering::Relaxed);
+                if let Ok(mut m) = state.mascot_state.lock() {
+                    *m = "speaking".to_string();
+                };
+            }
+            let _ = app.emit("rom://mascot-state", "speaking");
+            tray::update_tray_visuals(&app);
+
+            play_single_sentence(&app, &clean, speed, &preset);
+
+            if speech_generation().load(Ordering::SeqCst) != gen_before {
+                // Interrupted via stop_speaking(); exit cleanly
+                let _ = app.emit("rom://audio-level", 0.0_f32);
+            }
+        }
+    });
+}
+
+/// Enqueues a spoken sentence without interrupting currently playing speech — ideal for
+/// real-time sentence-by-sentence streaming replies!
+pub fn speak_queued(app: AppHandle, text: String) -> Result<String, String> {
     let clean = strip_markdown_for_speech(&text);
     if clean.is_empty() {
         return Ok("empty".to_string());
     }
 
-    let (enabled, backend, auto_mute, speed, preset) = {
+    let (enabled, backend, auto_mute) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (
-            s.voice_enabled,
-            s.voice_backend.clone(),
-            s.voice_auto_mute_on_call,
-            s.voice_speed,
-            s.voice_preset.clone(),
-        )
+        (s.voice_enabled, s.voice_backend.clone(), s.voice_auto_mute_on_call)
     };
 
     if !enabled || backend == "off" {
@@ -520,78 +647,24 @@ pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
         return Ok("muted_on_call".to_string());
     }
 
-    stop_speaking(&app);
-
-    {
-        let state = app.state::<AppState>();
-        state.is_speaking.store(true, Ordering::Relaxed);
-        if let Ok(mut m) = state.mascot_state.lock() {
-            *m = "speaking".to_string();
-        };
-    }
-    let _ = app.emit("rom://mascot-state", "speaking");
-    tray::update_tray_visuals(&app);
-
-    let app_clone = app.clone();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "windows")]
-        {
-            // 1. Primary: Studio-quality local Piper Neural Voice with syllable-synced Orb ripples!
-            if let Some(piper_exe) = find_piper_exe() {
-                let (onnx_path, cfg_path) = neural_voice_paths(&preset);
-                if onnx_path.is_file() && cfg_path.is_file() {
-                    if speak_with_piper_synced(&app_clone, &piper_exe, &onnx_path, &clean, speed).is_ok() {
-                        finish_speaking(&app_clone);
-                        return;
-                    }
-                }
-            }
-
-            // 2. Instant zero-download fallback while Piper downloads on first launch
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let rate = ((speed - 1.0) * 10.0).round().clamp(-3.0, 4.0) as i32;
-            let script = format!(
-                "Add-Type -AssemblyName System.Speech; \
-                 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-                 $s.Rate = {}; \
-                 $s.Speak($env:ROM_SPEAK_TEXT);",
-                rate
-            );
-            if let Ok(child) = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .env("ROM_SPEAK_TEXT", &clean)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-            {
-                if let Ok(mut slot) = speech_slot().lock() {
-                    *slot = Some(child);
-                }
-                loop {
-                    std::thread::sleep(Duration::from_millis(80));
-                    let finished = if let Ok(mut slot) = speech_slot().lock() {
-                        match slot.as_mut() {
-                            Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                            None => true,
-                        }
-                    } else {
-                        true
-                    };
-                    if finished {
-                        if let Ok(mut slot) = speech_slot().lock() {
-                            *slot = None;
-                        }
-                        break;
-                    }
-                }
-            }
+    if let Ok(mut q) = speech_queue().lock() {
+        if q.len() < 24 {
+            q.push_back(clean);
         }
+    }
+    ensure_speech_worker(app);
+    Ok("queued".to_string())
+}
 
-        let _ = (speed, preset);
-        finish_speaking(&app_clone);
-    });
-
-    Ok("speaking".to_string())
+/// Speaks concise plain-English text locally on CPU using Piper Neural TTS (interrupting any
+/// prior speech cleanly).
+pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
+    let clean = strip_markdown_for_speech(&text);
+    if clean.is_empty() {
+        return Ok("empty".to_string());
+    }
+    stop_speaking(&app);
+    speak_queued(app, clean)
 }
 
 fn finish_speaking(app: &AppHandle) {

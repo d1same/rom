@@ -95,6 +95,7 @@ import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 import { RichMessage } from "../ui/RichMessage";
 import { LocalLiveVoiceSession } from "../../lib/liveVoice";
+import { StreamingSpeechBuffer } from "../../lib/speechStream";
 
 export type ChatMode = "ask" | "fix" | "shrink" | "reply";
 
@@ -284,6 +285,7 @@ export const ChatTab: React.FC<Props> = ({
   const [liveVoiceStatus, setLiveVoiceStatus] = useState<"off" | "listening" | "capturing" | "transcribing">("off");
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
   const liveAutoSpeakRef = useRef(false);
+  const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const sendMessageRef = useRef<((rawText: string) => Promise<void>) | null>(null);
   const [forceWeb, setForceWeb] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -325,6 +327,9 @@ export const ChatTab: React.FC<Props> = ({
         if (st === "capturing") void setMascotState("speaking");
         else if (st === "transcribing") void setMascotState("thinking");
         else if (st === "listening") void setMascotState("idle");
+      },
+      onBargeIn: () => {
+        activeSpeechBufRef.current?.cancel();
       },
       onUtterance: (transcript) => {
         liveAutoSpeakRef.current = true;
@@ -1655,10 +1660,17 @@ export const ChatTab: React.FC<Props> = ({
           }
         }
 
+        const speechBuf = liveAutoSpeakRef.current ? new StreamingSpeechBuffer() : null;
+        if (speechBuf) {
+          activeSpeechBufRef.current?.cancel();
+          activeSpeechBufRef.current = speechBuf;
+        }
+
         const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
           "rom://ai-chunk",
           (ev) => {
             if (ev.requestId === reqId && ev.delta) {
+              speechBuf?.push(ev.delta);
               setMessages((prev) =>
                 prev.map((m) => (m.id === romId ? { ...m, text: m.text + ev.delta } : m))
               );
@@ -1733,7 +1745,12 @@ export const ChatTab: React.FC<Props> = ({
                 : m
             )
           );
-          if (liveAutoSpeakRef.current && finalText.trim().length > 0) {
+          if (speechBuf) {
+            speechBuf.flush();
+            if (!speechBuf.hasSpoken() && finalText.trim().length > 0) {
+              void speakText(finalText.slice(0, 420));
+            }
+          } else if (liveAutoSpeakRef.current && finalText.trim().length > 0) {
             void speakText(finalText.slice(0, 420));
           }
         } finally {

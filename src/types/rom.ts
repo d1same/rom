@@ -115,6 +115,7 @@ export interface RomSettings {
   voiceBackend: "neural_piper" | "kokoro_sherpa" | "windows_native" | "off";
   voicePreset: VoicePreset;
   orbColor: OrbColorPreset;
+  orbClickToTalk: boolean;
   voiceAutoMuteOnCall: boolean;
   voiceSpeed: number;
   sttBackend: "whisper_builtin" | "windows_native";

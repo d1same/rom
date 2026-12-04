@@ -67,7 +67,7 @@ pub struct RecentDownloadItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct RomSettings {
     pub skin: String,
     pub theme: String, // "obsidian_sage" | "carbon_amber" | "nordic_slate" | "espresso_copper" | "monochrome_ink" | "paper_light"
@@ -91,6 +91,7 @@ pub struct RomSettings {
     pub voice_backend: String, // "neural_piper" | "windows_native" | "off"
     pub voice_preset: String,  // "alan" (British JARVIS) | "ryan" (Natural) | "lessac" (Studio)
     pub orb_color: String,     // "cyan" | "mint" | "gold" | "violet"
+    pub orb_click_to_talk: bool,
     pub voice_auto_mute_on_call: bool,
     pub voice_speed: f32,
     pub stt_backend: String,      // "whisper_builtin" | "windows_native"
@@ -144,6 +145,7 @@ impl Default for RomSettings {
             voice_backend: "neural_piper".to_string(),
             voice_preset: "alan".to_string(),
             orb_color: "cyan".to_string(),
+            orb_click_to_talk: true,
             voice_auto_mute_on_call: true,
             voice_speed: 1.05,
             stt_backend: "whisper_builtin".to_string(),

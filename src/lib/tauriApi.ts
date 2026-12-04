@@ -64,6 +64,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   voiceBackend: "neural_piper",
   voicePreset: "alan",
   orbColor: "cyan",
+  orbClickToTalk: true,
   voiceAutoMuteOnCall: true,
   voiceSpeed: 1.05,
   sttBackend: "whisper_builtin",
@@ -613,6 +614,16 @@ export async function installNeuralVoice(voiceId: string): Promise<VoiceStatus> 
 export async function speakText(text: string): Promise<string> {
   if (!isTauriRuntime()) return "preview";
   return invoke<string>("speak_text", { text });
+}
+
+export async function speakTextQueued(text: string): Promise<string> {
+  if (!isTauriRuntime()) return "preview";
+  return invoke<string>("speak_text_queued", { text });
+}
+
+export async function toggleDirectVoice(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("toggle_direct_voice");
 }
 
 export async function stopSpeaking(): Promise<void> {

@@ -805,6 +805,17 @@ fn speak_text(app: AppHandle, text: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn speak_text_queued(app: AppHandle, text: String) -> Result<String, String> {
+    voice::speak_queued(app, text)
+}
+
+#[tauri::command]
+fn toggle_direct_voice(app: AppHandle) -> Result<(), String> {
+    let _ = app.emit("rom://toggle-direct-voice", true);
+    Ok(())
+}
+
+#[tauri::command]
 fn stop_speaking(app: AppHandle) -> Result<(), String> {
     voice::stop_speaking(&app);
     Ok(())
@@ -1527,6 +1538,8 @@ pub fn run() {
             get_voice_status,
             install_neural_voice,
             speak_text,
+            speak_text_queued,
+            toggle_direct_voice,
             stop_speaking,
             set_ram_call_monitor,
             capture_voice_brain_dump,

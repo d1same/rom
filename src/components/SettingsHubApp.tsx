@@ -196,13 +196,11 @@ export const SettingsHubApp: React.FC = () => {
     void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
       unlisteners.push(u)
     );
-    void onRomEvent<{ level: number }>("rom://audio-level", (ev) => {
-      setPreviewAudio(Math.max(0, Math.min(1, ev.level || 0)));
-      if ((ev.level || 0) > 0.05) {
-        setPreviewState("speaking");
-      } else {
-        setPreviewState("idle");
-      }
+    void onRomEvent<number | { level: number }>("rom://audio-level", (ev) => {
+      const raw = typeof ev === "number" ? ev : ev?.level ?? 0;
+      const lvl = Math.max(0, Math.min(1, raw));
+      setPreviewAudio(lvl);
+      setPreviewState(lvl > 0.04 ? "speaking" : "idle");
     }).then((u) => unlisteners.push(u));
     void onRomEvent<VoiceProgressEvent>("rom://voice-progress", (ev) => {
       setVoiceProgress(ev);
@@ -599,6 +597,21 @@ export const SettingsHubApp: React.FC = () => {
                   )}
 
                   <label className="flex items-center justify-between gap-3 cursor-pointer pt-1 border-t border-[var(--rom-border)]">
+                    <div>
+                      <div className="font-medium text-[11px]">Click Orb to Talk Directly</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                        Just click the Orb and speak — no chat box or typing required.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.orbClickToTalk !== false}
+                      onChange={(e) => void patch({ orbClickToTalk: e.target.checked })}
+                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 cursor-pointer">
                     <span className="text-[11px]">Auto-mute on Teams/Zoom calls</span>
                     <input
                       type="checkbox"

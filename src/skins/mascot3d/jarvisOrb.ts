@@ -28,19 +28,19 @@ const ORB_VERTEX_SHADER = /* glsl */ `
   varying float vNoise;
   varying vec3 vPos;
 
-  // Compact smooth 3D trigonometric-harmonic fbm noise for fluid liquid-plasma ripples
+  // Smooth harmonic 3D wave noise for organic matte breathing & voice ripples
   float waveNoise(vec3 p, float t) {
     float n = 0.0;
-    n += sin(p.x * 3.1 + t * 1.9) * cos(p.y * 2.9 - t * 1.4) * sin(p.z * 3.3 + t * 1.6);
-    n += 0.55 * sin(p.x * 6.2 - t * 2.7 + p.y * 4.8) * cos(p.z * 5.7 + t * 2.2);
-    n += 0.28 * cos(p.y * 10.5 + t * 3.8 - p.z * 8.4);
-    return n / 1.83;
+    n += sin(p.x * 2.9 + t * 1.6) * cos(p.y * 2.7 - t * 1.2) * sin(p.z * 3.1 + t * 1.4);
+    n += 0.50 * sin(p.x * 5.6 - t * 2.3 + p.y * 4.4) * cos(p.z * 5.1 + t * 1.9);
+    n += 0.22 * cos(p.y * 9.0 + t * 3.2 - p.z * 7.4);
+    return n / 1.72;
   }
 
   void main() {
     float t = uTime * uSpeed;
     float n = waveNoise(normalize(position), t);
-    float rippleAmp = 0.055 + uAudio * 0.24;
+    float rippleAmp = 0.042 + uAudio * 0.22;
     vec3 displaced = position + normal * (n * rippleAmp);
 
     vNoise = n;
@@ -69,36 +69,38 @@ const ORB_FRAGMENT_SHADER = /* glsl */ `
     vec3 V = normalize(vViewPos);
     float ndotv = clamp(dot(N, V), 0.0, 1.0);
 
-    // Fresnel edge glow (classic JARVIS holographic orb rim!)
-    float fresnel = pow(1.0 - ndotv, 2.35);
+    // Soft diffused hemisphere light (matte velvet / frosted clay finish, zero specular gloss)
+    vec3 lightDir = normalize(vec3(0.35, 0.72, 0.60));
+    float wrapLight = clamp(dot(N, lightDir) * 0.36 + 0.64, 0.25, 1.0);
 
-    // Swirling plasma filaments across the surface
-    float band = 0.5 + 0.5 * sin(vNoise * 5.5 + uTime * 2.4 + length(vPos.xy) * 3.0);
-    float filament = smoothstep(0.45, 0.96, band);
+    // Gentle organic satin wave contours (no bright specular hot spots)
+    float wave = 0.5 + 0.5 * sin(vNoise * 4.2 + uTime * 1.7 + length(vPos.xy) * 2.2);
+    float contour = smoothstep(0.22, 0.88, wave);
 
-    // Blend luminous core -> mid plasma -> electric Fresnel rim
-    vec3 col = mix(uColorMid, uColorCore, filament * (0.55 + uAudio * 0.45));
-    col = mix(col, uColorRim, fresnel * 0.92);
+    // Soft velvety edge tint instead of glossy glass Fresnel glare
+    float softRim = pow(1.0 - ndotv, 2.4) * 0.36;
 
-    // Subtle bright specular plasma highlights
-    col += uColorCore * pow(filament, 3.0) * (0.35 + uAudio * 0.75);
-    col += uColorRim * fresnel * (0.65 + uAudio * 0.85);
+    // Grounded matte surface color with gentle audio-driven warmth
+    vec3 baseCol = mix(uColorMid, uColorCore, contour * (0.34 + uAudio * 0.28));
+    vec3 shaded = baseCol * wrapLight;
+    shaded = mix(shaded, uColorRim, softRim + uAudio * 0.14);
 
-    float alpha = clamp(0.42 + fresnel * 0.56 + filament * 0.22 + uAudio * 0.14, 0.38, 0.96);
-    gl_FragColor = vec4(col, alpha);
+    // Subtle matte grain depth near the silhouette
+    float alpha = clamp(0.86 + (1.0 - ndotv) * 0.10, 0.84, 0.96);
+    gl_FragColor = vec4(shaded, alpha);
   }
 `;
 
-function createSoftGlowSpriteTexture(): THREE.CanvasTexture {
+function createSoftMatteAuraTexture(): THREE.CanvasTexture {
   const c = document.createElement("canvas");
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext("2d");
   if (ctx) {
-    const g = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
-    g.addColorStop(0, "rgba(220, 255, 255, 1.0)");
-    g.addColorStop(0.28, "rgba(85, 235, 255, 0.52)");
-    g.addColorStop(0.62, "rgba(35, 165, 220, 0.16)");
+    const g = ctx.createRadialGradient(64, 64, 10, 64, 64, 62);
+    g.addColorStop(0, "rgba(180, 210, 220, 0.42)");
+    g.addColorStop(0.45, "rgba(120, 170, 185, 0.18)");
+    g.addColorStop(0.78, "rgba(60, 100, 115, 0.05)");
     g.addColorStop(1, "rgba(0, 0, 0, 0.0)");
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, 128, 128);
@@ -130,100 +132,100 @@ export function createJarvisOrb(): JarvisOrbHandle {
   const group = new THREE.Group();
   const textures: THREE.Texture[] = [];
 
-  const glowTex = createSoftGlowSpriteTexture();
-  textures.push(glowTex);
+  const auraTex = createSoftMatteAuraTexture();
+  textures.push(auraTex);
 
-  // Soft additive outer holographic halo aura
+  // Whisper-soft ambient halo (non-additive so it never looks shiny or blown out)
   const auraMat = new THREE.SpriteMaterial({
-    map: glowTex,
-    color: 0x3ce8ff,
+    map: auraTex,
+    color: 0x3b8e9c,
     transparent: true,
-    opacity: 0.42,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.22,
+    blending: THREE.NormalBlending,
     depthWrite: false,
   });
   const auraSprite = new THREE.Sprite(auraMat);
-  auraSprite.scale.set(2.95, 2.95, 1);
+  auraSprite.scale.set(2.45, 2.45, 1);
   group.add(auraSprite);
 
-  // Blazing inner star-core inside the translucent plasma shell
+  // Subtle inner matte depth core (no white glare)
   const coreMat = new THREE.MeshBasicMaterial({
-    color: 0xd8ffff,
+    color: 0x265963,
     transparent: true,
-    opacity: 0.9,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.26,
+    blending: THREE.NormalBlending,
     depthWrite: false,
   });
-  const coreMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(0.34, 3), coreMat);
+  const coreMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(0.32, 2), coreMat);
   group.add(coreMesh);
 
-  // Wireframe neural geodesic lattice pulsing just beneath the plasma skin
+  // Delicate matte geodesic wireframe breathing lightly under the surface
   const latticeMat = new THREE.MeshBasicMaterial({
-    color: 0x62f8ff,
+    color: 0x5caab8,
     wireframe: true,
     transparent: true,
-    opacity: 0.28,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.14,
+    blending: THREE.NormalBlending,
     depthWrite: false,
   });
   const latticeMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(0.62, 2), latticeMat);
   group.add(latticeMesh);
 
-  // Main Volumetric GLSL Audio-Reactive Plasma Orb!
+  // Main Matte-Velvet Audio-Reactive 3D Orb
   const orbUniforms = {
     uTime: { value: 0 },
     uAudio: { value: 0 },
     uSpeed: { value: 1.0 },
-    uColorCore: { value: new THREE.Color(0xd0ffff) },
-    uColorMid: { value: new THREE.Color(0x1fd8f5) },
-    uColorRim: { value: new THREE.Color(0x5ef2c0) },
+    uColorCore: { value: new THREE.Color(0x63bcc9) },
+    uColorMid: { value: new THREE.Color(0x215c6b) },
+    uColorRim: { value: new THREE.Color(0x7acbb8) },
   };
   const orbMat = new THREE.ShaderMaterial({
     vertexShader: ORB_VERTEX_SHADER,
     fragmentShader: ORB_FRAGMENT_SHADER,
     uniforms: orbUniforms,
     transparent: true,
-    depthWrite: false,
+    depthWrite: true,
     blending: THREE.NormalBlending,
   });
-  const orbMesh = new THREE.Mesh(new THREE.SphereGeometry(0.76, 64, 64), orbMat);
+  const orbMesh = new THREE.Mesh(new THREE.SphereGeometry(0.75, 64, 64), orbMat);
   group.add(orbMesh);
 
-  // 3 Precision Counter-Rotating Holographic JARVIS HUD Telemetry Rings!
+  // 3 Fine Matte Counter-Rotating Orbital Rings (smooth animations, zero gloss)
   const ringMatPrimary = new THREE.MeshBasicMaterial({
-    color: 0x5ef2ff,
+    color: 0x62b5c4,
     transparent: true,
-    opacity: 0.78,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.44,
+    blending: THREE.NormalBlending,
     depthWrite: false,
   });
   const ringMatAccent = new THREE.MeshBasicMaterial({
-    color: 0x6bf5c5,
+    color: 0x76c7b0,
     transparent: true,
-    opacity: 0.62,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.34,
+    blending: THREE.NormalBlending,
     depthWrite: false,
   });
 
-  const ringOuter = makeSegmentedHudRing(1.06, 0.015, 6, 0.68, ringMatPrimary);
+  const ringOuter = makeSegmentedHudRing(1.05, 0.010, 6, 0.64, ringMatPrimary);
   ringOuter.rotation.set(0.55, 0.25, 0);
 
-  const ringMid = makeSegmentedHudRing(0.95, 0.011, 12, 0.52, ringMatAccent);
+  const ringMid = makeSegmentedHudRing(0.94, 0.008, 10, 0.48, ringMatAccent);
   ringMid.rotation.set(-0.78, 0.4, 0.35);
 
-  const ringInner = new THREE.Mesh(new THREE.TorusGeometry(0.86, 0.008, 8, 64), ringMatPrimary);
+  const ringInner = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.006, 8, 64), ringMatPrimary);
   ringInner.rotation.set(1.15, -0.35, 0);
 
   group.add(ringOuter, ringMid, ringInner);
 
-  // 96 Shimmering Holographic Orbital Stardust Particles
-  const particleCount = 96;
+  // 72 Soft Matte Orbital Particles that breathe outward when talking
+  const particleCount = 72;
   const basePositions = new Float32Array(particleCount * 3);
   const livePositions = new Float32Array(particleCount * 3);
   for (let i = 0; i < particleCount; i++) {
     const phi = Math.acos(1 - (2 * (i + 0.5)) / particleCount);
     const theta = Math.PI * (1 + Math.sqrt(5)) * i;
-    const r = 0.92 + (i % 7) * 0.055;
+    const r = 0.91 + (i % 7) * 0.05;
     const x = r * Math.sin(phi) * Math.cos(theta);
     const y = r * Math.cos(phi);
     const z = r * Math.sin(phi) * Math.sin(theta);
@@ -237,12 +239,12 @@ export function createJarvisOrb(): JarvisOrbHandle {
   const particleGeo = new THREE.BufferGeometry();
   particleGeo.setAttribute("position", new THREE.BufferAttribute(livePositions, 3));
   const particleMat = new THREE.PointsMaterial({
-    map: glowTex,
-    color: 0x8efaff,
-    size: 0.14,
+    map: auraTex,
+    color: 0x8bcad4,
+    size: 0.11,
     transparent: true,
-    opacity: 0.75,
-    blending: THREE.AdditiveBlending,
+    opacity: 0.42,
+    blending: THREE.NormalBlending,
     depthWrite: false,
   });
   const particles = new THREE.Points(particleGeo, particleMat);
@@ -256,58 +258,56 @@ export function createJarvisOrb(): JarvisOrbHandle {
   return {
     group,
     update(dt, t, state, audioLevel, orbColor, lookX, lookY, activeTrick) {
-      // Synthesize a subtle organic speech cadence only if real WAV/mic RMS hasn't arrived yet
       let effectiveAudio = Math.max(0, Math.min(1, audioLevel));
       if (effectiveAudio < 0.03 && (state === "speaking" || state === "on_call")) {
         effectiveAudio =
-          0.26 +
-          0.30 * Math.abs(Math.sin(t * 9.5)) +
-          0.18 * Math.abs(Math.sin(t * 16.3 + 1.1));
+          0.24 +
+          0.26 * Math.abs(Math.sin(t * 9.0)) +
+          0.16 * Math.abs(Math.sin(t * 15.1 + 1.1));
       } else if (state === "alert") {
-        effectiveAudio = Math.max(effectiveAudio, 0.45 + 0.35 * Math.abs(Math.sin(t * 7.0)));
+        effectiveAudio = Math.max(effectiveAudio, 0.42 + 0.30 * Math.abs(Math.sin(t * 6.5)));
       } else if (state === "celebrate") {
-        effectiveAudio = Math.max(effectiveAudio, 0.55 + 0.3 * Math.sin(t * 11.0));
+        effectiveAudio = Math.max(effectiveAudio, 0.50 + 0.25 * Math.sin(t * 10.0));
       } else if (state === "thinking" || state === "scanning") {
-        effectiveAudio = Math.max(effectiveAudio, 0.24 + 0.14 * Math.sin(t * 5.0));
+        effectiveAudio = Math.max(effectiveAudio, 0.20 + 0.12 * Math.sin(t * 4.8));
       } else if (state === "sleeping") {
         effectiveAudio = 0.02;
       }
 
-      smoothAudio += (effectiveAudio - smoothAudio) * Math.min(1, dt * 14);
+      smoothAudio += (effectiveAudio - smoothAudio) * Math.min(1, dt * 13);
 
-      // Base palette from chosen Orb color preset
+      // Calm, refined matte palettes (muted anodized satin tones, zero neon gloss)
       const presetPalettes: Record<OrbColorPreset, [number, number, number]> = {
-        cyan: [0xd8ffff, 0x1fd8f5, 0x5ef2c0],
-        mint: [0xe6fff7, 0x3ef0b8, 0x76ffd8],
-        gold: [0xfff6d6, 0xffb84d, 0xffe08a],
-        violet: [0xf2e8ff, 0x9b6bff, 0x56d8ff],
+        cyan: [0x67becb, 0x225d6c, 0x7bcbb8],
+        mint: [0x74c7a9, 0x266353, 0x92d6be],
+        gold: [0xd9b070, 0x73562d, 0xe3c691],
+        violet: [0x9f89cc, 0x473a6b, 0x7faec9],
       };
       const [pCore, pMid, pRim] = presetPalettes[orbColor] ?? presetPalettes.cyan;
 
-      // State color palette choreography
       if (state === "alert" || state === "on_hold") {
-        targetCore.setHex(0xfff5d6);
-        targetMid.setHex(0xffa938);
-        targetRim.setHex(0xffd275);
+        targetCore.setHex(0xdca862);
+        targetMid.setHex(0x7a5324);
+        targetRim.setHex(0xe3bd81);
       } else if (state === "thinking" || state === "scanning") {
-        targetCore.setHex(0xe0f2ff);
-        targetMid.setHex(0x409cff);
-        targetRim.setHex(0x8c7aff);
+        targetCore.setHex(0x7da7d6);
+        targetMid.setHex(0x2d4e78);
+        targetRim.setHex(0x9a8fd1);
       } else if (state === "celebrate") {
-        targetCore.setHex(0xffffff);
-        targetMid.setHex(0x5ef2c0);
-        targetRim.setHex(0xffd466);
+        targetCore.setHex(0x8fd6ba);
+        targetMid.setHex(0x2e6e58);
+        targetRim.setHex(0xdcc27e);
       } else if (state === "sleeping") {
-        targetCore.setHex(0x6ea8b0);
-        targetMid.setHex(0x164a56);
-        targetRim.setHex(0x286e78);
+        targetCore.setHex(0x4b6a70);
+        targetMid.setHex(0x1a3036);
+        targetRim.setHex(0x3a5961);
       } else {
         targetCore.setHex(pCore);
         targetMid.setHex(pMid);
         targetRim.setHex(pRim);
       }
 
-      const colorLerp = Math.min(1, dt * 5.5);
+      const colorLerp = Math.min(1, dt * 5.0);
       orbUniforms.uColorCore.value.lerp(targetCore, colorLerp);
       orbUniforms.uColorMid.value.lerp(targetMid, colorLerp);
       orbUniforms.uColorRim.value.lerp(targetRim, colorLerp);
@@ -315,68 +315,70 @@ export function createJarvisOrb(): JarvisOrbHandle {
       orbUniforms.uAudio.value = smoothAudio;
       orbUniforms.uSpeed.value =
         state === "sleeping"
-          ? 0.42
+          ? 0.4
           : state === "thinking" || state === "scanning"
-            ? 1.75
-            : 1.0 + smoothAudio * 1.1;
+            ? 1.65
+            : 0.95 + smoothAudio * 1.05;
 
-      coreMat.color.copy(orbUniforms.uColorCore.value);
-      latticeMat.color.copy(orbUniforms.uColorMid.value);
-      ringMatPrimary.color.copy(orbUniforms.uColorMid.value);
+      coreMat.color.copy(orbUniforms.uColorMid.value);
+      latticeMat.color.copy(orbUniforms.uColorCore.value);
+      ringMatPrimary.color.copy(orbUniforms.uColorCore.value);
       ringMatAccent.color.copy(orbUniforms.uColorRim.value);
       auraMat.color.copy(orbUniforms.uColorMid.value);
-      particleMat.color.copy(orbUniforms.uColorCore.value);
+      particleMat.color.copy(orbUniforms.uColorRim.value);
 
-      // Pulse inner core, wireframe lattice, and outer bloom with audio amplitude
-      const coreScale = 0.86 + smoothAudio * 0.42 + Math.sin(t * 3.2) * 0.05;
+      const coreScale = 0.88 + smoothAudio * 0.30 + Math.sin(t * 2.8) * 0.04;
       coreMesh.scale.setScalar(coreScale);
-      coreMesh.rotation.y = t * 0.85;
-      coreMesh.rotation.x = t * 0.55;
+      coreMesh.rotation.y = t * 0.7;
+      coreMesh.rotation.x = t * 0.45;
 
-      const latScale = 1.0 + smoothAudio * 0.16;
+      const latScale = 1.0 + smoothAudio * 0.14;
       latticeMesh.scale.setScalar(latScale);
-      latticeMesh.rotation.y = -t * 0.65;
-      latticeMesh.rotation.z = t * 0.4;
-      latticeMat.opacity = 0.18 + smoothAudio * 0.34;
+      latticeMesh.rotation.y = -t * 0.55;
+      latticeMesh.rotation.z = t * 0.35;
+      latticeMat.opacity = 0.10 + smoothAudio * 0.18;
 
-      const auraScale = 2.75 + smoothAudio * 0.9 + Math.sin(t * 2.4) * 0.12;
+      const auraScale = 2.35 + smoothAudio * 0.55 + Math.sin(t * 2.1) * 0.08;
       auraSprite.scale.set(auraScale, auraScale, 1);
-      auraMat.opacity = state === "sleeping" ? 0.18 : 0.36 + smoothAudio * 0.34;
+      auraMat.opacity = state === "sleeping" ? 0.10 : 0.18 + smoothAudio * 0.18;
 
-      // Counter-rotating holographic HUD rings respond to state, tricks & mouse gaze!
+      // Counter-rotating matte orbital rings keep all smooth kinetic animations
       const ringBoost =
         activeTrick?.trick === "spin360" || activeTrick?.trick === "dance"
-          ? 3.2
+          ? 3.0
           : state === "thinking" || state === "scanning"
-            ? 2.2
-            : 1.0 + smoothAudio * 1.35;
+            ? 2.1
+            : 1.0 + smoothAudio * 1.3;
 
-      ringOuter.rotation.z += dt * 0.65 * ringBoost;
-      ringOuter.rotation.x = 0.55 + lookY * 0.35 + Math.sin(t * 0.8) * 0.12;
-      ringOuter.rotation.y = 0.25 + lookX * 0.45;
+      ringOuter.rotation.z += dt * 0.60 * ringBoost;
+      ringOuter.rotation.x = 0.55 + lookY * 0.34 + Math.sin(t * 0.8) * 0.11;
+      ringOuter.rotation.y = 0.25 + lookX * 0.44;
 
-      ringMid.rotation.z -= dt * 0.95 * ringBoost;
-      ringMid.rotation.x = -0.78 - lookY * 0.28 + Math.cos(t * 0.9) * 0.15;
+      ringMid.rotation.z -= dt * 0.88 * ringBoost;
+      ringMid.rotation.x = -0.78 - lookY * 0.26 + Math.cos(t * 0.9) * 0.14;
 
-      ringInner.rotation.z += dt * 1.45 * ringBoost;
-      ringInner.rotation.y = -0.35 + Math.sin(t * 1.3) * 0.28;
+      ringInner.rotation.z += dt * 1.35 * ringBoost;
+      ringInner.rotation.y = -0.35 + Math.sin(t * 1.2) * 0.26;
 
-      // Orbiting stardust particles breathe outward with voice/audio bursts
+      // Orbiting particles breathe outward with voice/audio bursts
       const posAttr = particleGeo.getAttribute("position") as THREE.BufferAttribute;
       const arr = posAttr.array as Float32Array;
-      const expand = 1.0 + smoothAudio * 0.24 + (activeTrick ? Math.sin(activeTrick.progress * Math.PI) * 0.28 : 0);
+      const expand =
+        1.0 +
+        smoothAudio * 0.22 +
+        (activeTrick ? Math.sin(activeTrick.progress * Math.PI) * 0.25 : 0);
       for (let i = 0; i < particleCount; i++) {
         const bx = basePositions[i * 3];
         const by = basePositions[i * 3 + 1];
         const bz = basePositions[i * 3 + 2];
-        const wobble = 1.0 + Math.sin(t * 2.5 + i * 0.7) * 0.05;
+        const wobble = 1.0 + Math.sin(t * 2.3 + i * 0.7) * 0.045;
         arr[i * 3] = bx * expand * wobble;
         arr[i * 3 + 1] = by * expand * wobble;
         arr[i * 3 + 2] = bz * expand * wobble;
       }
       posAttr.needsUpdate = true;
-      particles.rotation.y = t * (0.28 + smoothAudio * 0.55);
-      particles.rotation.x = Math.sin(t * 0.4) * 0.18;
+      particles.rotation.y = t * (0.25 + smoothAudio * 0.50);
+      particles.rotation.x = Math.sin(t * 0.4) * 0.16;
     },
     dispose() {
       for (const tex of textures) tex.dispose();

@@ -40,14 +40,14 @@ export const StealthOrbSvg: React.FC<Props> = ({
             <feMergeNode in="SourceGraphic" />
           </feMerge>
         </filter>
-        <radialGradient id="orb-shell" cx="35%" cy="30%" r="70%">
-          <stop offset="0%" stopColor="#697987" />
-          <stop offset="60%" stopColor="#3c4955" />
-          <stop offset="100%" stopColor="#202932" />
+        <radialGradient id="orb-shell" cx="42%" cy="38%" r="68%">
+          <stop offset="0%" stopColor="#465460" />
+          <stop offset="65%" stopColor="#2e3942" />
+          <stop offset="100%" stopColor="#1e262d" />
         </radialGradient>
         <radialGradient id="orb-core" cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="#f2fffa" />
-          <stop offset="45%" stopColor={coreColor} />
+          <stop offset="0%" stopColor={coreColor} stopOpacity="0.82" />
+          <stop offset="55%" stopColor={coreColor} stopOpacity="0.45" />
           <stop offset="100%" stopColor={coreColor} stopOpacity="0" />
         </radialGradient>
       </defs>
