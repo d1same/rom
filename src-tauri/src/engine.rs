@@ -886,7 +886,7 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
     let app_boot = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let (backend, model_id, stt_backend, stt_model) = {
+        let (backend, cloud_provider, has_gemini_key, model_id, stt_backend, stt_model) = {
             let st = app_boot.state::<AppState>();
             let res = st
                 .settings
@@ -894,6 +894,8 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
                 .map(|s| {
                     (
                         s.ai_backend.clone(),
+                        s.cloud_provider.clone(),
+                        !s.gemini_api_key.trim().is_empty(),
                         s.ollama_model.clone(),
                         s.stt_backend.clone(),
                         s.stt_whisper_model.clone(),
@@ -902,6 +904,8 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
                 .unwrap_or_else(|_| {
                     (
                         "builtin_llama".to_string(),
+                        "local".to_string(),
+                        false,
                         "qwen3.5:4b".to_string(),
                         "whisper_builtin".to_string(),
                         "small-q5_1".to_string(),
@@ -909,7 +913,8 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
                 });
             res
         };
-        if backend == "builtin_llama" {
+        // Skip auto-downloading the 2.7 GB local LLM when the user is on Google Gemini!
+        if backend == "builtin_llama" && !(cloud_provider == "gemini" && has_gemini_key) {
             let _ = ensure_model_downloaded(&app_boot, &model_id).await;
         }
         if stt_backend == "whisper_builtin" {

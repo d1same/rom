@@ -532,6 +532,12 @@ export interface GeminiTestResult {
   reply: string;
 }
 
+export interface GeminiModelOption {
+  id: string;
+  displayName: string;
+  description: string;
+}
+
 export interface DesktopAwareness {
   cursorX: number;
   cursorY: number;

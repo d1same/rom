@@ -293,9 +293,13 @@ export const HudApp: React.FC = () => {
           <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0">
             <span
               title={
-                ollama?.activeModelInstalled
-                  ? `Local AI ready (${settings.ollamaModel})`
-                  : "Setting up local model..."
+                settings.cloudProvider === "gemini"
+                  ? ollama?.activeModelInstalled
+                    ? `Google Gemini ready (${settings.geminiModel || "gemini-3.8-flash"})`
+                    : "Paste your free Google Gemini key in Settings"
+                  : ollama?.activeModelInstalled
+                    ? `Local AI ready (${settings.ollamaModel})`
+                    : "Setting up local model..."
               }
               style={{
                 backgroundColor: ollama?.activeModelInstalled

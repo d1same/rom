@@ -141,7 +141,7 @@ impl Default for RomSettings {
             clipboard_secret_auto_clear_sec: 30,
             ai_backend: "builtin_llama".to_string(),
             cloud_provider: "local".to_string(),
-            gemini_model: "gemini-2.5-flash".to_string(),
+            gemini_model: "gemini-3.8-flash".to_string(),
             gemini_api_key: String::new(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             ollama_model: "qwen3.5:4b".to_string(),

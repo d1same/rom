@@ -84,6 +84,10 @@ fn update_settings(
         changed
     };
     save_settings_to_disk(&updated)?;
+    // If user switched to Google Gemini, cleanly unload local llama-server to free RAM & prevent confusion
+    if updated.cloud_provider == "gemini" && !updated.gemini_api_key.trim().is_empty() {
+        engine::stop_llama_server();
+    }
     if hotkeys_changed {
         register_global_hotkeys(&app);
     }
@@ -410,19 +414,23 @@ async fn check_ollama_status(
             !s.gemini_api_key.trim().is_empty(),
         )
     };
-    if cloud_provider == "gemini" && has_gemini_key {
+    if cloud_provider == "gemini" {
         let gm = if gemini_model.trim().is_empty() {
-            "gemini-2.5-flash".to_string()
+            "gemini-3.8-flash".to_string()
         } else {
             gemini_model
         };
         return Ok(ollama::OllamaStatus {
-            reachable: true,
+            reachable: has_gemini_key,
             installed_locally: true,
             installed_models: vec![gm.clone()],
             active_model: format!("Google {}", gm),
-            active_model_installed: true,
-            error: None,
+            active_model_installed: has_gemini_key,
+            error: if has_gemini_key {
+                None
+            } else {
+                Some("Paste your free Google Gemini API key in Settings -> Brain & Safety.".to_string())
+            },
         });
     }
     if backend == "builtin_llama" {
@@ -476,6 +484,26 @@ async fn test_gemini_connection(
 }
 
 #[tauri::command]
+async fn list_gemini_models(
+    state: tauri::State<'_, AppState>,
+    api_key_override: Option<String>,
+) -> Result<Vec<cloud_ai::GeminiModelOption>, String> {
+    let saved_key = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .gemini_api_key
+        .clone();
+    let raw_key = api_key_override.unwrap_or_default();
+    let key = if raw_key.trim().is_empty() || raw_key.trim() == security::TOKEN_MASK_SENTINEL {
+        saved_key
+    } else {
+        raw_key
+    };
+    cloud_ai::list_gemini_models(&key).await
+}
+
+#[tauri::command]
 async fn ask_ollama_stream(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
@@ -507,34 +535,20 @@ async fn ask_ollama_stream(
     };
     let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
 
-    // Primary fast path: Google Gemini (free AI Studio key, native Vision, sub-second streaming!)
-    if cloud_provider == "gemini" && !gemini_key.trim().is_empty() {
-        match cloud_ai::stream_gemini(
+    // Strictly honor the user's selected AI provider — NEVER silently jump between Google Gemini and Local AI!
+    if cloud_provider == "gemini" {
+        let res = cloud_ai::stream_gemini(
             &app,
             &gemini_key,
             &gemini_model,
             &system_prompt,
             &user_prompt,
-            images_base64.clone(),
+            images_base64,
             &request_id,
         )
-        .await
-        {
-            Ok(reply) => {
-                let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
-                return Ok(reply);
-            }
-            Err(err) => {
-                // Only fall back to local built-in AI on offline network errors if local model exists
-                let is_offline = err.starts_with("NETWORK_ERROR:");
-                let local_ready = backend == "builtin_llama"
-                    && engine::get_engine_status(&model, &backend).active_model_installed;
-                if !(is_offline && local_ready) {
-                    let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
-                    return Err(err.trim_start_matches("NETWORK_ERROR: ").to_string());
-                }
-            }
-        }
+        .await;
+        let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+        return res.map_err(|e| e.trim_start_matches("NETWORK_ERROR: ").to_string());
     }
 
     let already_loaded = backend == "builtin_llama" && engine::is_server_running_for(&model);
@@ -1612,6 +1626,7 @@ pub fn run() {
             get_hardware_profile,
             check_ollama_status,
             test_gemini_connection,
+            list_gemini_models,
             get_model_progress,
             ask_ollama_stream,
             unload_ollama_model,

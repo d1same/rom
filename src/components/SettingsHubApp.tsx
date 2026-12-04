@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type {
   ActiveWindowContext,
+  GeminiModelOption,
   HardwareProfile,
   MascotState,
   ModelProgressEvent,
@@ -62,6 +63,7 @@ import {
   installNeuralVoice,
   installUpdate,
   installWhisperStt,
+  listGeminiModels,
   listReminders,
   minimizeSettingsWindow,
   onRomEvent,
@@ -148,6 +150,8 @@ export const SettingsHubApp: React.FC = () => {
   const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
   const [geminiTesting, setGeminiTesting] = useState(false);
   const [geminiMsg, setGeminiMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [geminiModels, setGeminiModels] = useState<GeminiModelOption[]>([]);
+  const [loadingGeminiModels, setLoadingGeminiModels] = useState(false);
 
   const refreshDiagnostics = useCallback(async () => {
     const [hw, ol, ctx, voice, stt, rStats, rems, bStat] = await Promise.all([
@@ -189,6 +193,9 @@ export const SettingsHubApp: React.FC = () => {
       setSettings(s);
       setTokenDraft(s.githubUpdateToken || "");
       setGeminiKeyDraft(s.geminiApiKey || "");
+      if (s.geminiApiKey) {
+        void listGeminiModels().then(setGeminiModels).catch(() => {});
+      }
     });
     void getAppVersion().then(setAppVersion);
     void refreshDiagnostics();
@@ -278,7 +285,8 @@ export const SettingsHubApp: React.FC = () => {
   }, [refreshDiagnostics, runUpdateCheck]);
 
   const patch = async (partial: Partial<RomSettings>) => {
-    const saved = await updateSettings({ ...settings, ...partial });
+    const latest = await getSettings();
+    const saved = await updateSettings({ ...latest, ...partial });
     setSettings(saved);
   };
 
@@ -912,12 +920,13 @@ export const SettingsHubApp: React.FC = () => {
                               });
                               const res = await testGeminiConnection(
                                 keyTrim,
-                                settings.geminiModel || "gemini-2.5-flash"
+                                settings.geminiModel || "gemini-3.8-flash"
                               );
                               setGeminiMsg({
                                 ok: true,
                                 text: `Connected (${res.latencyMs}ms) · ${res.reply}`,
                               });
+                              void listGeminiModels(keyTrim).then(setGeminiModels).catch(() => {});
                               void refreshDiagnostics();
                             } catch (e) {
                               setGeminiMsg({ ok: false, text: String(e) });
@@ -941,35 +950,58 @@ export const SettingsHubApp: React.FC = () => {
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="font-medium text-[11px]">Gemini Model</span>
-                        <div className="flex items-center gap-1">
-                          {(
-                            [
-                              { id: "gemini-2.5-flash", label: "2.5 Flash (Best)" },
-                              { id: "gemini-2.5-flash-lite", label: "2.5 Flash-Lite (Fastest)" },
-                            ] as const
-                          ).map((m) => {
-                            const active = (settings.geminiModel || "gemini-2.5-flash") === m.id;
-                            return (
-                              <button
-                                key={m.id}
-                                type="button"
-                                onClick={() => void patch({ geminiModel: m.id })}
-                                style={{
-                                  backgroundColor: active
-                                    ? "var(--rom-accent-soft)"
-                                    : "var(--rom-bg-input)",
-                                  borderColor: active ? "var(--rom-accent)" : "var(--rom-border)",
-                                  color: active ? "var(--rom-accent)" : "var(--rom-text-sec)",
-                                }}
-                                className="rounded-[5px] border px-2 py-0.5 text-[10px] cursor-pointer"
-                              >
-                                {m.label}
-                              </button>
-                            );
-                          })}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[11px]">Gemini Model</span>
+                          <button
+                            type="button"
+                            disabled={loadingGeminiModels}
+                            onClick={async () => {
+                              setLoadingGeminiModels(true);
+                              try {
+                                const list = await listGeminiModels(geminiKeyDraft.trim() || undefined);
+                                setGeminiModels(list);
+                              } catch (e) {
+                                setGeminiMsg({ ok: false, text: String(e) });
+                              } finally {
+                                setLoadingGeminiModels(false);
+                              }
+                            }}
+                            style={{ color: "var(--rom-accent)" }}
+                            className="inline-flex items-center gap-1 text-[10px] hover:underline cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-2.5 h-2.5 ${loadingGeminiModels ? "animate-spin" : ""}`} />
+                            {loadingGeminiModels ? "Loading..." : "Refresh Live Models"}
+                          </button>
                         </div>
+
+                        <select
+                          value={settings.geminiModel || "gemini-3.8-flash"}
+                          onChange={(e) => void patch({ geminiModel: e.target.value })}
+                          className="rom-input w-full px-2.5 py-1.5 text-[11px]"
+                        >
+                          {geminiModels.length > 0 ? (
+                            <>
+                              {!geminiModels.some((m) => m.id === (settings.geminiModel || "gemini-3.8-flash")) && (
+                                <option value={settings.geminiModel || "gemini-3.8-flash"}>
+                                  {settings.geminiModel || "gemini-3.8-flash"} (current)
+                                </option>
+                              )}
+                              {geminiModels.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.displayName} ({m.id})
+                                </option>
+                              ))}
+                            </>
+                          ) : (
+                            <>
+                              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen — Newest Free Tier</option>
+                              <option value="gemini-3.8-flash">Gemini 3.8 Flash — Best All-Around Free</option>
+                              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite — Fastest Voice Free</option>
+                              <option value="gemini-2.5-flash">Gemini 2.5 Flash — Legacy Fallback</option>
+                            </>
+                          )}
+                        </select>
                       </div>
                     </div>
                   ) : (

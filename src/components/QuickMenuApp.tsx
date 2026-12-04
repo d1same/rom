@@ -49,7 +49,8 @@ export const QuickMenuApp: React.FC = () => {
   };
 
   const pickOrbColor = async (orbColor: OrbColorPreset) => {
-    const saved = await updateSettings({ ...settings, orbColor });
+    const latest = await getSettings();
+    const saved = await updateSettings({ ...latest, orbColor });
     setSettings(saved);
   };
 

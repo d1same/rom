@@ -15,6 +15,7 @@ import type {
   DownloadedFileExcerpt,
   FixVaultEntry,
   FocusRadarItem,
+  GeminiModelOption,
   GeminiTestResult,
   HardwareProfile,
   LaunchResult,
@@ -58,7 +59,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   clipboardSecretAutoClearSec: 30,
   aiBackend: "builtin_llama",
   cloudProvider: "local",
-  geminiModel: "gemini-2.5-flash",
+  geminiModel: "gemini-3.8-flash",
   geminiApiKey: "",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "qwen3.5:4b",
@@ -431,6 +432,13 @@ export async function testGeminiConnection(
   return invoke<GeminiTestResult>("test_gemini_connection", {
     apiKeyOverride: apiKeyOverride ?? null,
     modelOverride: modelOverride ?? null,
+  });
+}
+
+export async function listGeminiModels(apiKeyOverride?: string): Promise<GeminiModelOption[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<GeminiModelOption[]>("list_gemini_models", {
+    apiKeyOverride: apiKeyOverride ?? null,
   });
 }
 
