@@ -76,6 +76,7 @@ export const MascotApp: React.FC = () => {
     summary: string;
   } | null>(null);
   const replyingRef = useRef(false);
+  const pendingSpeakUntilRef = useRef(0);
   const cancelAgentRef = useRef(false);
   const lastToggleAtRef = useRef(0);
   const toggleDirectVoiceRef = useRef<() => Promise<void>>(async () => {});
@@ -105,6 +106,7 @@ export const MascotApp: React.FC = () => {
       activeSpeechBufRef.current?.cancel();
       winSpeechRef.current?.stop();
       replyingRef.current = true;
+      liveSessionRef.current?.setAssistantBusy(true);
 
       const safeInput = scanAndRedactSecrets(cleaned).redactedText;
       const s = settingsRef.current;
@@ -129,6 +131,7 @@ export const MascotApp: React.FC = () => {
             void speakText(err instanceof Error ? err.message : String(err));
           } finally {
             replyingRef.current = false;
+            liveSessionRef.current?.setAssistantBusy(false);
             if (liveSessionRef.current) setVoicePhase("listening");
           }
           return;
@@ -137,6 +140,7 @@ export const MascotApp: React.FC = () => {
           pendingVoiceActionRef.current = null;
           void speakText("Cancelled.");
           replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
           if (liveSessionRef.current) setVoicePhase("listening");
           return;
         }
@@ -170,19 +174,23 @@ export const MascotApp: React.FC = () => {
             ];
             setMascotState("speaking");
             setVoicePhase("speaking");
+            pendingSpeakUntilRef.current = Date.now() + 900;
             void speakText(result.answer.trim());
           }
         } catch (err) {
           setVoiceNotice(null);
           setMascotState("speaking");
           setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 900;
           void speakText(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
-          if (mascotStateRef.current === "speaking") {
+          liveSessionRef.current?.setAssistantBusy(false);
+          if (mascotStateRef.current === "speaking" || Date.now() < pendingSpeakUntilRef.current) {
             setVoicePhase("speaking");
           } else if (liveSessionRef.current) {
             setVoicePhase("listening");
+            void setBackendMascotState("idle", 0);
           } else {
             setVoicePhase("off");
             void setBackendMascotState("idle", 0);
@@ -291,6 +299,7 @@ export const MascotApp: React.FC = () => {
           void speakText(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
           if (liveSessionRef.current) setVoicePhase("listening");
           else setVoicePhase("off");
         }
@@ -303,11 +312,13 @@ export const MascotApp: React.FC = () => {
       if (analysis.wantsOpenApp) {
         try {
           const launched = await launchAppOrTool(analysis.wantsOpenApp);
+          pendingSpeakUntilRef.current = Date.now() + 900;
           void speakText(
             launched.launched ? `Opening ${launched.target}.` : launched.message
           );
           replyingRef.current = false;
-          if (liveSessionRef.current) setVoicePhase("listening");
+          liveSessionRef.current?.setAssistantBusy(false);
+          if (liveSessionRef.current) setVoicePhase("speaking");
           return;
         } catch {
           // Fall through to full JARVIS reasoning if not a direct app name
@@ -437,6 +448,7 @@ export const MascotApp: React.FC = () => {
             ];
             setMascotState("speaking");
             setVoicePhase("speaking");
+            pendingSpeakUntilRef.current = Date.now() + 900;
             void speakText(result.answer.trim());
           }
         } else {
@@ -453,7 +465,10 @@ export const MascotApp: React.FC = () => {
             if (!speechBuf.hasSpoken()) {
               setMascotState("speaking");
               setVoicePhase("speaking");
+              pendingSpeakUntilRef.current = Date.now() + 900;
               void speakText(trimmedReply);
+            } else {
+              pendingSpeakUntilRef.current = Date.now() + 900;
             }
           }
         }
@@ -463,15 +478,22 @@ export const MascotApp: React.FC = () => {
         if (msg.toLowerCase().includes("not installed") || msg.toLowerCase().includes("setup")) {
           setMascotState("speaking");
           setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 900;
           void speakText("My local AI is still setting up. Open Settings to check progress.");
         }
       } finally {
         unlistenChunk();
         replyingRef.current = false;
-        if (mascotStateRef.current === "speaking" || speechBuf.hasSpoken()) {
+        liveSessionRef.current?.setAssistantBusy(false);
+        if (
+          mascotStateRef.current === "speaking" ||
+          speechBuf.hasSpoken() ||
+          Date.now() < pendingSpeakUntilRef.current
+        ) {
           setVoicePhase("speaking");
         } else if (liveSessionRef.current) {
           setVoicePhase("listening");
+          void setBackendMascotState("idle", 0);
         } else {
           setVoicePhase("off");
           void setBackendMascotState("idle", 0);
@@ -510,13 +532,16 @@ export const MascotApp: React.FC = () => {
       onStatusChange: (st) => {
         if (st === "capturing") {
           setVoicePhase("capturing");
+          void setBackendMascotState("thinking", 0);
         } else if (st === "transcribing") {
           setVoicePhase("transcribing");
           setMascotState("thinking");
+          void setBackendMascotState("thinking", 0);
         } else if (st === "listening") {
-          if (!replyingRef.current) {
+          if (!replyingRef.current && Date.now() >= pendingSpeakUntilRef.current) {
             setVoicePhase("listening");
             setMascotState("idle");
+            void setBackendMascotState("idle", 0);
           }
         } else {
           setVoicePhase("off");
@@ -581,6 +606,12 @@ export const MascotApp: React.FC = () => {
       winSpeech.stop();
     }).then((u) => unlisteners.push(u));
     void onRomEvent<MascotState>("rom://mascot-state", (st) => {
+      if (
+        st === "idle" &&
+        (replyingRef.current || Date.now() < pendingSpeakUntilRef.current)
+      ) {
+        return;
+      }
       setMascotState(st);
       liveSessionRef.current?.setAssistantSpeaking(st === "speaking");
       if (st === "speaking" && liveSessionRef.current) {
@@ -631,9 +662,12 @@ export const MascotApp: React.FC = () => {
 
       const dx = Math.abs(endPos.x - startPos.x);
       const dy = Math.abs(endPos.y - startPos.y);
-      if (dx > 5 || dy > 5) {
+      const elapsedMs = Date.now() - (pointerDownRef.current?.time ?? Date.now());
+      if (dx > 4 || dy > 4 || elapsedMs > 320) {
         moved = true;
-        await saveMascotPosition();
+        if (dx > 4 || dy > 4) {
+          await saveMascotPosition();
+        }
       }
     }
 

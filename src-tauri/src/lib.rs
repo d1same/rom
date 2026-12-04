@@ -547,7 +547,9 @@ async fn ask_ollama_stream(
             &request_id,
         )
         .await;
-        if !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed) {
+        if !request_id.starts_with("agent-")
+            && !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
+        {
             let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
         }
         return res.map_err(|e| e.trim_start_matches("NETWORK_ERROR: ").to_string());

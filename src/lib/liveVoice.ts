@@ -92,6 +92,7 @@ export class LocalLiveVoiceSession {
   private running = false;
   private transcribing = false;
   private assistantSpeaking = false;
+  private assistantBusy = false;
   private speakingEndedAtMs = 0;
   private loudBargeFrames = 0;
   private speechActive = false;
@@ -116,6 +117,17 @@ export class LocalLiveVoiceSession {
     this.loudBargeFrames = 0;
     if (speaking) {
       // Discard any partial echo fragments captured just as Rom began talking
+      this.speechActive = false;
+      this.chunks = [];
+    }
+  }
+
+  /** Keeps mic in barge-in-only mode while Rom is thinking, looking, or executing a desktop task
+   *  so mouse clicks / screen switches never abort an active turn and snap back to Listening. */
+  setAssistantBusy(busy: boolean): void {
+    this.assistantBusy = busy;
+    this.loudBargeFrames = 0;
+    if (busy) {
       this.speechActive = false;
       this.chunks = [];
     }
@@ -179,6 +191,7 @@ export class LocalLiveVoiceSession {
       // Only emit over Tauri IPC when amplitude meaningfully changes (stops silent IPC flood!)
       if (
         !this.assistantSpeaking &&
+        !this.assistantBusy &&
         now - this.lastEmitMs > 75 &&
         (Math.abs(normLevel - this.lastEmittedLevel) > 0.04 ||
           (normLevel === 0 && this.lastEmittedLevel > 0))
@@ -190,12 +203,18 @@ export class LocalLiveVoiceSession {
 
       if (this.transcribing) return;
 
-      // While Rom is speaking (or during brief speaker echo tail), require sustained loud voice to barge in
-      if (this.assistantSpeaking || now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS) {
+      // While Rom is speaking, busy thinking/acting, or in speaker echo cooldown,
+      // require sustained loud voice to intentionally barge in (ignores clicks/screen switches!)
+      if (
+        this.assistantSpeaking ||
+        this.assistantBusy ||
+        now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS
+      ) {
         if (rms >= BARGE_IN_THRESH) {
           this.loudBargeFrames += 1;
           if (this.loudBargeFrames >= BARGE_IN_FRAMES) {
             this.assistantSpeaking = false;
+            this.assistantBusy = false;
             this.speakingEndedAtMs = 0;
             this.loudBargeFrames = 0;
             this.speechActive = true;
