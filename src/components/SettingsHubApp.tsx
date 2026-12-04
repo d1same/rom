@@ -40,6 +40,7 @@ import type {
   ReminderItem,
   RomSettings,
   ScreenRecallStats,
+  SecondBrainStatus,
   SettingsSection,
   SkinId,
   SttProgressEvent,
@@ -66,9 +67,11 @@ import {
   getHardwareProfile,
   getModelProgress,
   getScreenRecallStats,
+  getSecondBrainStatus,
   getSettings,
   getSttStatus,
   hideSettingsWindow,
+  initSecondBrain,
   installUpdate,
   installWhisperStt,
   inspectTargetWindow,
@@ -76,8 +79,10 @@ import {
   minimizeSettingsWindow,
   onRomEvent,
   openExternalUrl,
+  openSecondBrainFolder,
   pullLocalModel,
   setMascotState,
+  showScreenOverlay,
   snoozeReminder,
   startRegionSnip,
   triggerMascotTrick,
@@ -175,8 +180,11 @@ export const SettingsHubApp: React.FC = () => {
   const [memorySub, setMemorySub] = useState<"memory" | "vault">("memory");
   const [todaySub, setTodaySub] = useState<"radar" | "reminders" | "calls" | "recap">("radar");
 
-  // Screen Recall & Reminders state
+  // Screen Recall, Second Brain & Reminders state
   const [recallStats, setRecallStats] = useState<ScreenRecallStats | null>(null);
+  const [brainStatus, setBrainStatus] = useState<SecondBrainStatus | null>(null);
+  const [brainPathDraft, setBrainPathDraft] = useState("");
+  const [brainMsg, setBrainMsg] = useState<string | null>(null);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [newRemTitle, setNewRemTitle] = useState("");
   const [newRemMinutes, setNewRemMinutes] = useState("30");
@@ -208,7 +216,7 @@ export const SettingsHubApp: React.FC = () => {
   const [inspection, setInspection] = useState<WindowInspection | null>(null);
 
   const refreshDiagnostics = useCallback(async () => {
-    const [hw, ol, ctx, anchor, stt, rStats, rems] = await Promise.all([
+    const [hw, ol, ctx, anchor, stt, rStats, rems, bStat] = await Promise.all([
       getHardwareProfile(),
       checkOllamaStatus(),
       getActiveContext(),
@@ -216,12 +224,15 @@ export const SettingsHubApp: React.FC = () => {
       getSttStatus(),
       getScreenRecallStats(),
       listReminders(false),
+      getSecondBrainStatus(),
     ]);
     setHardware(hw);
     setOllama(ol);
     setSttStatus(stt);
     setRecallStats(rStats);
     setReminders(rems);
+    setBrainStatus(bStat);
+    setBrainPathDraft((prev) => prev || bStat.rootPath);
     if (ctx) setActiveContext(ctx);
     if (anchor) setContextAnchor(anchor);
   }, []);
@@ -717,6 +728,36 @@ export const SettingsHubApp: React.FC = () => {
                             {tr.label}
                           </button>
                         ))}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void showScreenOverlay({
+                              durationMs: 5500,
+                              items: [
+                                {
+                                  kind: "ring",
+                                  x: 0.5,
+                                  y: 0.45,
+                                  radius: 54,
+                                  label: "Rom JARVIS On-Screen HUD",
+                                  color: "#3ce8ff",
+                                },
+                                {
+                                  kind: "arrow",
+                                  x: 0.34,
+                                  y: 0.33,
+                                  x2: 0.46,
+                                  y2: 0.43,
+                                  label: "Click-through visual callout",
+                                  color: "#5ef2c0",
+                                },
+                              ],
+                            })
+                          }
+                          className="rom-btn px-2 py-1 text-[10px] font-medium hover:text-[var(--rom-accent)] cursor-pointer"
+                        >
+                          Test HUD Overlay
+                        </button>
                         <label className="rom-btn px-2 py-1 text-[10px] font-medium inline-flex items-center gap-1 hover:text-[var(--rom-accent)] cursor-pointer">
                           <Upload className="w-3 h-3" />
                           Import .vrm / .glb
@@ -1315,6 +1356,74 @@ export const SettingsHubApp: React.FC = () => {
                         />
                       </label>
                     </div>
+
+                    {/* Second Brain Structured Folder Memory */}
+                    <div className="rom-panel p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-semibold">
+                            Second Brain Folder (`AGENTS.md`, `_context/`, read-only `_raw/`)
+                          </div>
+                          <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                            Grounds every built-in local AI answer in your personal notes folder (works with Obsidian vaults). `_raw/` is strictly read-only in Rust.
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={settings.secondBrainEnabled}
+                          onChange={(e) => void patch({ secondBrainEnabled: e.target.checked })}
+                          className="accent-emerald-400 w-4 h-4 cursor-pointer shrink-0"
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={brainPathDraft}
+                          onChange={(e) => setBrainPathDraft(e.target.value)}
+                          placeholder="C:\Users\You\RomBrain"
+                          className="rom-input flex-1 px-2.5 py-1.5 text-[11px] font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setBrainMsg(null);
+                            try {
+                              const st = await initSecondBrain(brainPathDraft);
+                              setBrainStatus(st);
+                              await patch({ secondBrainPath: st.rootPath, secondBrainEnabled: true });
+                              setBrainMsg("Second Brain folder ready!");
+                            } catch (err) {
+                              setBrainMsg(String(err));
+                            }
+                          }}
+                          className="rom-btn px-2.5 py-1.5 text-[10px] font-semibold hover:text-[var(--rom-accent)] cursor-pointer shrink-0"
+                        >
+                          {brainStatus?.initialized ? "Apply / Sync" : "Initialize Folder"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openSecondBrainFolder()}
+                          className="rom-btn px-2.5 py-1.5 text-[10px] font-medium hover:text-[var(--rom-accent)] cursor-pointer shrink-0"
+                        >
+                          Open Folder
+                        </button>
+                      </div>
+
+                      {brainStatus && (
+                        <div className="flex flex-wrap items-center gap-2 text-[10px]" style={{ color: "var(--rom-text-muted)" }}>
+                          <span>AGENTS.md: {brainStatus.hasAgentsMd ? "Active" : "Not created"}</span>
+                          <span>· _context: {brainStatus.contextFiles}</span>
+                          <span>· _raw (read-only): {brainStatus.rawFiles}</span>
+                          <span>· _research: {brainStatus.researchFiles}</span>
+                          <span>· projects: {brainStatus.projectFiles}</span>
+                        </div>
+                      )}
+                      {brainMsg && (
+                        <div className="text-[10px] text-emerald-300">{brainMsg}</div>
+                      )}
+                    </div>
+
                     <MemoryPanel activeClient={activeContext?.detectedClient ?? null} />
                   </div>
                 ) : (

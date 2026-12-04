@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import type { MascotState, SkinId } from "../types/rom";
 import { buildHeroMascotRig, type HeroRigRefs } from "./mascot3d/rigs";
+import { createJarvisOrb, type JarvisOrbHandle } from "./mascot3d/jarvisOrb";
 import { createSoftShadowTexture, createStudioEnvironment } from "./mascot3d/textures";
 import {
   BUILTIN_MODEL_URLS,
@@ -24,6 +25,7 @@ interface Mascot3DCanvasProps {
   size?: number;
   lookX: number;
   lookY: number;
+  audioLevel?: number;
   trickSignal?: { trick: MascotTrick; nonce: number } | null;
   squishNonce?: number;
   orbitDrag?: boolean;
@@ -36,14 +38,15 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   size = 136,
   lookX,
   lookY,
+  audioLevel = 0,
   trickSignal,
   squishNonce = 0,
   orbitDrag = false,
   onWebGlError,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const propsRef = useRef({ state, lookX, lookY });
-  propsRef.current = { state, lookX, lookY };
+  const propsRef = useRef({ state, lookX, lookY, audioLevel });
+  propsRef.current = { state, lookX, lookY, audioLevel };
 
   const [customModelRevision, setCustomModelRevision] = useState<number>(
     () => getCustomGlbMeta()?.updatedAt ?? 0
@@ -158,11 +161,18 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
     stageRoot.add(alertRing);
 
     let proceduralRig: HeroRigRefs | null = null;
+    let jarvisOrb: JarvisOrbHandle | null = null;
     let charCtrl: LoadedCharacterController | null = null;
     let disposed = false;
 
     const mountProceduralFallback = () => {
-      if (disposed || proceduralRig || charCtrl) return;
+      if (disposed || proceduralRig || charCtrl || jarvisOrb) return;
+      if (skin === "jarvis_orb") {
+        const orb = createJarvisOrb();
+        bodyPivot.add(orb.group);
+        jarvisOrb = orb;
+        return;
+      }
       const rig = buildHeroMascotRig(skin);
       rig.shadowMesh.visible = false;
       rig.alertRing.visible = false;
@@ -223,7 +233,7 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       const dt = Math.min((now - lastFrameMs) * 0.001, 0.08);
       lastFrameMs = now;
       const t = (now - t0) * 0.001;
-      const { state: st, lookX: lx, lookY: ly } = propsRef.current;
+      const { state: st, lookX: lx, lookY: ly, audioLevel: liveAudio } = propsRef.current;
 
       const glowHex =
         st === "alert" || st === "on_hold"
@@ -365,6 +375,11 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       bodyPivot.rotation.set(smoothPitch + extraPitch, smoothYaw + extraYaw, extraRoll);
       bodyPivot.scale.set(sx, sy, sz);
 
+      // Step Holographic Audio-Reactive JARVIS 3D Energy Orb!
+      if (jarvisOrb) {
+        jarvisOrb.update(dt, t, st, liveAudio, smoothEyeX, smoothEyeY, activeTrick);
+      }
+
       // Step VRM skeletal rig + facial expressions + SpringBone physics (or GLB AnimationMixer)
       if (charCtrl) {
         charCtrl.update(dt, t, st, smoothEyeX, smoothEyeY, activeTrick);
@@ -443,6 +458,7 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       window.cancelAnimationFrame(rafId);
       charControllerRef.current = null;
       charCtrl?.dispose();
+      jarvisOrb?.dispose();
       if (proceduralRig) {
         proceduralRig.faceScreen?.dispose();
         for (const tex of proceduralRig.extraTextures) {

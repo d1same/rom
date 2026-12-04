@@ -24,11 +24,13 @@ import type {
   OllamaStatus,
   OrganizeDownloadsResult,
   OutlookEmailSummary,
+  OverlayPayload,
   RecentActivityItem,
   ReminderItem,
   RomSettings,
   ScreenRecallEntry,
   ScreenRecallStats,
+  SecondBrainStatus,
   SttStatus,
   UpdateInfo,
   VoiceStatus,
@@ -69,6 +71,10 @@ export const DEFAULT_SETTINGS: RomSettings = {
   autoWebSearch: true,
   screenRecallEnabled: true,
   screenRecallDays: 7,
+  secondBrainEnabled: true,
+  secondBrainPath: "",
+  allowActions: false,
+  askBeforeAction: true,
   userStyleSamples: [],
   knownClients: [],
   rabbitHoleMinutes: 25,
@@ -780,6 +786,59 @@ export async function runSafeNetDiag(
 
 export async function lockWorkstation(): Promise<string> {
   return invoke<string>("lock_workstation");
+}
+
+// === ON-SCREEN VISUAL ANNOTATOR OVERLAY ===
+export async function showScreenOverlay(payload: OverlayPayload): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("show_screen_overlay", { payload });
+}
+
+export async function clearScreenOverlay(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("clear_screen_overlay");
+}
+
+// === SECOND BRAIN LOCAL FOLDER MEMORY ===
+export async function getSecondBrainStatus(): Promise<SecondBrainStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: true,
+      rootPath: "~/RomBrain",
+      initialized: false,
+      hasAgentsMd: false,
+      contextFiles: 0,
+      rawFiles: 0,
+      researchFiles: 0,
+      projectFiles: 0,
+    };
+  }
+  return invoke<SecondBrainStatus>("get_second_brain_status");
+}
+
+export async function initSecondBrain(customPath?: string): Promise<SecondBrainStatus> {
+  if (!isTauriRuntime()) return getSecondBrainStatus();
+  return invoke<SecondBrainStatus>("init_second_brain", {
+    customPath: customPath ?? null,
+  });
+}
+
+export async function saveSecondBrainNote(
+  folder: "_research" | "projects",
+  title: string,
+  body: string
+): Promise<string> {
+  return invoke<string>("save_second_brain_note", { folder, title, body });
+}
+
+export async function getSecondBrainContext(query: string): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("get_second_brain_context", { query });
+}
+
+export async function openSecondBrainFolder(): Promise<string> {
+  if (!isTauriRuntime()) return "Desktop mode required";
+  return invoke<string>("open_second_brain_folder");
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

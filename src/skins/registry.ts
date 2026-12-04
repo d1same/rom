@@ -13,6 +13,16 @@ export interface SkinMeta {
 
 export const SKIN_REGISTRY: SkinMeta[] = [
   {
+    id: "jarvis_orb",
+    name: "JARVIS Orb",
+    subtitle: "Audio-Reactive 3D Plasma Orb",
+    vibe: "Holographic glowing energy orb that ripples as you & Rom speak, with orbiting HUD rings",
+    accent: "#3ce8ff",
+    secondaryAccent: "#5ef2c0",
+    packGroup: "core",
+    packNumber: 0,
+  },
+  {
     id: "rom_classic",
     name: "Polybot",
     subtitle: "Rigged Mint Retro-Bot (VRM)",

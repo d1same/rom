@@ -1,5 +1,5 @@
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1741,4 +1741,91 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayAnnotation {
+    pub kind: String, // "ring" | "arrow" | "box" | "callout"
+    pub x: f64,
+    pub y: f64,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub radius: Option<f64>,
+    pub label: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayPayload {
+    pub items: Vec<OverlayAnnotation>,
+    pub duration_ms: Option<u64>,
+}
+
+static OVERLAY_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Displays a transparent, click-through full-monitor HUD overlay with animated rings, arrows,
+/// boxes, or callouts, then auto-hides cleanly after `duration_ms`.
+pub fn show_screen_overlay(app: &AppHandle, payload: OverlayPayload) -> Result<(), String> {
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        return Err("Overlay window not initialized".to_string());
+    };
+
+    // Match the exact physical monitor where Rom currently sits!
+    if let Some(mascot) = app.get_webview_window("mascot") {
+        if let Ok(Some(mon)) = mascot.current_monitor() {
+            let pos = mon.position();
+            let size = mon.size();
+            let _ = overlay.set_position(tauri::Position::Physical(*pos));
+            let _ = overlay.set_size(tauri::Size::Physical(*size));
+        }
+    }
+
+    // Click-through so the user can interact directly with the highlighted app underneath!
+    let _ = overlay.set_ignore_cursor_events(true);
+
+    let stealth = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.stealth_on_screen_share)
+        .unwrap_or(true);
+    apply_stealth_affinity(&overlay, stealth);
+
+    let _ = overlay.show();
+    force_dwm_repaint(&overlay);
+
+    let dur = payload.duration_ms.unwrap_or(7500).clamp(1800, 30000);
+    let _ = app.emit("rom://overlay-annotations", &payload);
+
+    let nonce = OVERLAY_NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(dur + 250));
+        if OVERLAY_NONCE.load(std::sync::atomic::Ordering::SeqCst) == nonce {
+            if let Some(win) = app_clone.get_webview_window("overlay") {
+                let _ = win.hide();
+            }
+        }
+    });
+
+    Ok(())
+}
+
+pub fn clear_screen_overlay(app: &AppHandle) -> Result<(), String> {
+    OVERLAY_NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = app.emit(
+        "rom://overlay-annotations",
+        OverlayPayload {
+            items: Vec::new(),
+            duration_ms: Some(0),
+        },
+    );
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.hide();
+    }
+    Ok(())
 }

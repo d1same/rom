@@ -1,5 +1,6 @@
 mod actions;
 mod audio;
+mod brain;
 mod db;
 mod engine;
 mod observer;
@@ -104,6 +105,9 @@ fn update_settings(
     }
     if let Some(cloud) = app.get_webview_window("cloud") {
         win32::apply_stealth_affinity(&cloud, updated.stealth_on_screen_share);
+    }
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        win32::apply_stealth_affinity(&overlay, updated.stealth_on_screen_share);
     }
 
     tray::update_tray_visuals(&app);
@@ -1089,6 +1093,99 @@ fn arrange_windows_side_by_side(
 }
 
 #[tauri::command]
+fn show_screen_overlay(app: AppHandle, payload: win32::OverlayPayload) -> Result<(), String> {
+    win32::show_screen_overlay(&app, payload)
+}
+
+#[tauri::command]
+fn clear_screen_overlay(app: AppHandle) -> Result<(), String> {
+    win32::clear_screen_overlay(&app)
+}
+
+#[tauri::command]
+fn get_second_brain_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<brain::SecondBrainStatus, String> {
+    let guard = state.settings.lock().map_err(|e| e.to_string())?;
+    Ok(brain::inspect_second_brain(
+        &guard.second_brain_path,
+        guard.second_brain_enabled,
+    ))
+}
+
+#[tauri::command]
+fn init_second_brain(
+    state: tauri::State<'_, AppState>,
+    custom_path: Option<String>,
+) -> Result<brain::SecondBrainStatus, String> {
+    let path = {
+        let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+        if let Some(p) = custom_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                guard.second_brain_path = trimmed.to_string();
+            }
+        }
+        guard.second_brain_enabled = true;
+        let _ = save_settings_to_disk(&guard);
+        guard.second_brain_path.clone()
+    };
+    brain::init_second_brain(&path)
+}
+
+#[tauri::command]
+fn save_second_brain_note(
+    state: tauri::State<'_, AppState>,
+    folder: String,
+    title: String,
+    body: String,
+) -> Result<String, String> {
+    let path = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .second_brain_path
+        .clone();
+    brain::save_second_brain_note(&path, &folder, &title, &body)
+}
+
+#[tauri::command]
+fn get_second_brain_context(
+    state: tauri::State<'_, AppState>,
+    query: String,
+) -> Result<String, String> {
+    let guard = state.settings.lock().map_err(|e| e.to_string())?;
+    if !guard.second_brain_enabled {
+        return Ok(String::new());
+    }
+    Ok(brain::build_second_brain_context(
+        &guard.second_brain_path,
+        &query,
+    ))
+}
+
+#[tauri::command]
+fn open_second_brain_folder(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let path = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .second_brain_path
+        .clone();
+    if !std::path::Path::new(&path).is_dir() {
+        let _ = brain::init_second_brain(&path);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+    }
+    Ok(format!("Opened {}", path))
+}
+
+#[tauri::command]
 async fn read_recent_download_text(
     query: Option<String>,
 ) -> Result<actions::DownloadedFileExcerpt, String> {
@@ -1428,6 +1525,13 @@ pub fn run() {
             search_classic_outlook_emails,
             run_calculator_task,
             arrange_windows_side_by_side,
+            show_screen_overlay,
+            clear_screen_overlay,
+            get_second_brain_status,
+            init_second_brain,
+            save_second_brain_note,
+            get_second_brain_context,
+            open_second_brain_folder,
             read_recent_download_text,
             organize_downloads_safe,
             search_screen_recall,

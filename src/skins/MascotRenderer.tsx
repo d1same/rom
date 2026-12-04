@@ -20,6 +20,7 @@ interface MascotRendererProps {
   interactive?: boolean;
   render3d?: boolean;
   orbitDrag?: boolean;
+  audioLevel?: number;
   externalGaze?: { x: number; y: number } | null;
   trickSignal?: { trick: MascotTrick; nonce: number } | null;
   enableIdleTricks?: boolean;
@@ -34,6 +35,7 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
   interactive = false,
   render3d = true,
   orbitDrag = false,
+  audioLevel = 0,
   externalGaze = null,
   trickSignal = null,
   enableIdleTricks = false,
@@ -132,6 +134,7 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
         return <CyberWizardSvg {...sharedProps} />;
       case "neo_clip":
         return <NeoClipSvg {...sharedProps} />;
+      case "jarvis_orb":
       case "stealth_orb":
         return <StealthOrbSvg {...sharedProps} />;
       case "cyber_rover":
@@ -165,6 +168,7 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
           size={size}
           lookX={look.x}
           lookY={look.y}
+          audioLevel={audioLevel}
           trickSignal={internalTrick}
           squishNonce={squishKey}
           orbitDrag={orbitDrag}

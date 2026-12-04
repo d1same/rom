@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for Rom mascot, HUD, and region snip windows",
-  "windows": ["mascot", "hud", "settings", "quickmenu", "cloud", "snip"],
+  "windows": ["mascot", "hud", "settings", "quickmenu", "cloud", "snip", "overlay"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

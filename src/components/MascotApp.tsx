@@ -20,6 +20,7 @@ export const MascotApp: React.FC = () => {
   const [mascotState, setMascotState] = useState<MascotState>("idle");
   const [alertCount, setAlertCount] = useState<number>(0);
   const [cursorGaze, setCursorGaze] = useState<{ x: number; y: number } | null>(null);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [trickSignal, setTrickSignal] = useState<{ trick: MascotTrick; nonce: number } | null>(null);
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
@@ -44,6 +45,7 @@ export const MascotApp: React.FC = () => {
     void onRomEvent<MascotTrick>("rom://mascot-trick", (trick) => {
       setTrickSignal({ trick, nonce: Date.now() });
     }).then((u) => unlisteners.push(u));
+    void onRomEvent<number>("rom://audio-level", setAudioLevel).then((u) => unlisteners.push(u));
 
     return () => {
       for (const fn of unlisteners) fn();
@@ -99,6 +101,7 @@ export const MascotApp: React.FC = () => {
           state={mascotState}
           alertCount={alertCount}
           size={settings.mascotSize}
+          audioLevel={audioLevel}
           externalGaze={cursorGaze}
           trickSignal={trickSignal}
           enableIdleTricks

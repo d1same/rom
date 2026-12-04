@@ -34,6 +34,7 @@ export default defineConfig({
         menu: resolve(__dirname, "menu.html"),
         cloud: resolve(__dirname, "cloud.html"),
         snip: resolve(__dirname, "snip.html"),
+        overlay: resolve(__dirname, "overlay.html"),
       },
     },
   },

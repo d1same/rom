@@ -39,11 +39,13 @@ import {
   captureActiveWorkWindow,
   captureVoiceBrainDump,
   clearClipboardNow,
+  clearScreenOverlay,
   controlTeamsCall,
   copyToClipboard,
   createClassicOutlookDraft,
   fetchWebSnippet,
   focusWindowBeacon,
+  getSecondBrainContext,
   incrementFixReused,
   launchAppOrTool,
   listMonitors,
@@ -54,6 +56,7 @@ import {
   onRomEvent,
   openClassicOutlookById,
   openExternalUrl,
+  openSecondBrainFolder,
   organizeDownloadsSafe,
   readClassicOutlookCalendar,
   readClassicOutlookEmails,
@@ -62,12 +65,14 @@ import {
   runCalculatorTask,
   runSafeNetDiag,
   saveMemory,
+  saveSecondBrainNote,
   scanWorkspaceScreen,
   searchClassicOutlookEmails,
   searchFixVault,
   searchScreenRecall,
   setFocusSprintActive,
   setMascotState,
+  showScreenOverlay,
   speakText,
   triggerMascotTrick,
   webSearch,
@@ -1049,6 +1054,67 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
 
+          // On-Screen Visual Annotator HUD commands ("test overlay", "clear overlay")
+          if (/^(?:test|show|demo)\s+(?:hud\s+)?(?:overlay|ring|annotator)$/i.test(low)) {
+            await showScreenOverlay({
+              durationMs: 6500,
+              items: [
+                {
+                  kind: "ring",
+                  x: 0.5,
+                  y: 0.44,
+                  radius: 54,
+                  label: "Rom JARVIS HUD Target",
+                  color: "#3ce8ff",
+                },
+                {
+                  kind: "arrow",
+                  x: 0.34,
+                  y: 0.32,
+                  x2: 0.46,
+                  y2: 0.42,
+                  label: "Click-through — your apps stay interactive!",
+                  color: "#3ce8ff",
+                },
+                {
+                  kind: "callout",
+                  x: 0.38,
+                  y: 0.58,
+                  label: "Say 'clear overlay' anytime or let it auto-fade",
+                  color: "#5ef2c0",
+                },
+              ],
+            });
+            pushRom({ text: "JARVIS on-screen visual overlay active for 6.5s (fully click-through!)." });
+            return;
+          }
+          if (/^(?:clear|hide|dismiss)\s+(?:hud\s+)?(?:overlay|rings?|annotations?)$/i.test(low)) {
+            await clearScreenOverlay();
+            pushRom({ text: "Cleared on-screen overlay." });
+            return;
+          }
+          if (/^(?:open\s+)?(?:my\s+)?second\s+brain(?:\s+folder)?$/i.test(low)) {
+            const msg = await openSecondBrainFolder();
+            pushRom({ text: msg });
+            return;
+          }
+          if (/^save\s+(?:this|last|that|answer)?\s*(?:to\s+)?(?:my\s+)?(?:second\s+)?brain(?:\s+as\s+(.+))?$/i.test(low)) {
+            const titleMatch = text.match(/\bas\s+(.+)$/i);
+            const lastRomMsg = [...messages].reverse().find((m) => m.role === "rom" && m.text.trim().length > 10);
+            if (!lastRomMsg) {
+              pushRom({ text: "There's no recent Rom answer to save yet — ask me something first!" });
+              return;
+            }
+            const noteTitle = titleMatch ? titleMatch[1].trim() : lastRomMsg.text.split("\n")[0].replace(/^#+\s*/, "").slice(0, 54);
+            try {
+              const savedPath = await saveSecondBrainNote("_research", noteTitle, lastRomMsg.text);
+              pushRom({ text: `Saved to your Second Brain (\`_research/\`):\n\`${savedPath}\`` });
+            } catch (err) {
+              pushRom({ text: `Couldn't save to Second Brain: ${String(err)}` });
+            }
+            return;
+          }
+
           if (/^(?:what have i been doing|recent activity|my activity|what was i working on)\??$/i.test(low)) {
             if (recentActivity.length === 0) {
               pushRom({ text: "I just started watching — switch between a few apps and I'll keep a rolling trail for you." });
@@ -1300,21 +1366,27 @@ export const ChatTab: React.FC<Props> = ({
             useForceWeb ||
             (settings.autoWebSearch && useMode === "ask" && shouldAutoSearchWeb(scan.redactedText)));
 
-        const [vaultHits, recalledMems] = await Promise.all([
+        const [vaultHits, recalledMems, secondBrainCtx] = await Promise.all([
           !opts?.followUp && scan.redactedText.length >= 4
             ? searchFixVault(scan.redactedText, 2)
             : Promise.resolve([]),
           settings.memoryEnabled
             ? recallMemories(scan.redactedText, activeContext?.detectedClient ?? null, 6)
             : Promise.resolve([]),
+          settings.secondBrainEnabled
+            ? getSecondBrainContext(scan.redactedText).catch(() => "")
+            : Promise.resolve(""),
         ]);
 
         const memorySystemBlock =
-          recalledMems.length > 0
+          (recalledMems.length > 0
             ? `\n\n<rom_personal_memory>\nUse these learned personal facts, preferences, and client notes when relevant:\n${recalledMems
                 .map((m) => `- [${m.category}${m.client ? ` | ${m.client}` : ""}] ${m.content}`)
                 .join("\n")}\n</rom_personal_memory>`
-            : "";
+            : "") +
+          (secondBrainCtx.trim().length > 0
+            ? `\n\n<rom_second_brain>\n${secondBrainCtx.trim()}\n</rom_second_brain>`
+            : "");
 
         // === 3. 1-STEP TROUBLESHOOTER ===
         if (useMode === "fix") {

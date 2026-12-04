@@ -100,6 +100,10 @@ pub struct RomSettings {
     pub auto_web_search: bool,
     pub screen_recall_enabled: bool,
     pub screen_recall_days: u32,
+    pub second_brain_enabled: bool,
+    pub second_brain_path: String,
+    pub allow_actions: bool,
+    pub ask_before_action: bool,
     pub user_style_samples: Vec<String>,
     pub known_clients: Vec<String>,
     pub rabbit_hole_minutes: u32,
@@ -147,6 +151,10 @@ impl Default for RomSettings {
             auto_web_search: true,
             screen_recall_enabled: true,
             screen_recall_days: 7,
+            second_brain_enabled: true,
+            second_brain_path: default_second_brain_path(),
+            allow_actions: false,
+            ask_before_action: true,
             user_style_samples: Vec::new(),
             known_clients: Vec::new(),
             rabbit_hole_minutes: 25,
@@ -200,6 +208,11 @@ pub fn app_data_dir() -> PathBuf {
     let dir = base.join("Rom");
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+pub fn default_second_brain_path() -> String {
+    let base = dirs::home_dir().unwrap_or_else(app_data_dir);
+    base.join("RomBrain").to_string_lossy().to_string()
 }
 
 pub fn settings_file_path() -> PathBuf {

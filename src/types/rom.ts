@@ -11,6 +11,7 @@ export type MascotState =
   | "sleeping";
 
 export type SkinId =
+  | "jarvis_orb"
   | "rom_classic"
   | "cyber_wizard"
   | "neo_clip"
@@ -126,6 +127,10 @@ export interface RomSettings {
   autoWebSearch: boolean;
   screenRecallEnabled: boolean;
   screenRecallDays: number;
+  secondBrainEnabled: boolean;
+  secondBrainPath: string;
+  allowActions: boolean;
+  askBeforeAction: boolean;
   userStyleSamples: string[];
   knownClients: string[];
   rabbitHoleMinutes: number;
@@ -137,6 +142,35 @@ export interface RomSettings {
   pinnedOcrZone: PinnedOcrZone | null;
   cloudFallbackEnabled: boolean;
   monitorAnchor: MonitorAnchor | null;
+}
+
+export interface OverlayAnnotation {
+  kind: "ring" | "arrow" | "box" | "callout";
+  x: number;
+  y: number;
+  x2?: number;
+  y2?: number;
+  width?: number;
+  height?: number;
+  radius?: number;
+  label?: string;
+  color?: string;
+}
+
+export interface OverlayPayload {
+  items: OverlayAnnotation[];
+  durationMs?: number;
+}
+
+export interface SecondBrainStatus {
+  enabled: boolean;
+  rootPath: string;
+  initialized: boolean;
+  hasAgentsMd: boolean;
+  contextFiles: number;
+  rawFiles: number;
+  researchFiles: number;
+  projectFiles: number;
 }
 
 export interface HardwareProfile {
