@@ -612,6 +612,133 @@ $outFile = $env:ROM_MIC_WAV
     Ok(cleaned)
 }
 
+/// Transcribes a short ephemeral 16kHz mono PCM WAV uploaded from WebAudio Live Voice Mode
+/// directly through built-in `whisper.cpp` (zero cloud, immediately deletes temp clip).
+pub fn transcribe_wav_base64(app: &AppHandle, wav_b64: &str) -> Result<String, String> {
+    use base64::Engine;
+
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(wav_b64.trim())
+        .map_err(|e| format!("Invalid WAV payload: {}", e))?;
+    if raw.len() < 64 || raw.len() > 8 * 1024 * 1024 {
+        return Err("Audio clip too short or exceeds 8 MB safety limit.".to_string());
+    }
+
+    let (model_key, language_mode, clients) = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.stt_whisper_model.clone(),
+                s.stt_language.clone(),
+                s.known_clients.clone(),
+            )
+        })
+        .unwrap_or_else(|_| ("small-q5_1".to_string(), "auto".to_string(), Vec::new()));
+
+    let wav_path = security::private_cache_dir().join(format!(
+        "rom_live_vad_{}_{}.wav",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    fs::write(&wav_path, &raw).map_err(|e| format!("Failed writing ephemeral WAV: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        if let Some(cli) = find_whisper_cli() {
+            let model_path = whisper_model_path(&model_key);
+            if model_path.exists() {
+                let vocab_prompt = build_whisper_vocab_prompt(&clients);
+                let threads = std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(2, 6))
+                    .unwrap_or(4);
+                let mut args: Vec<String> = vec![
+                    "-m".into(),
+                    model_path.to_string_lossy().to_string(),
+                    "-f".into(),
+                    wav_path.to_string_lossy().to_string(),
+                    "-t".into(),
+                    threads.to_string(),
+                    "-nt".into(),
+                    "-np".into(),
+                    "--prompt".into(),
+                    vocab_prompt,
+                ];
+                match language_mode.as_str() {
+                    "en" => {
+                        args.push("-l".into());
+                        args.push("en".into());
+                    }
+                    "translate" => {
+                        args.push("-l".into());
+                        args.push("auto".into());
+                        args.push("-tr".into());
+                    }
+                    _ => {
+                        args.push("-l".into());
+                        args.push("auto".into());
+                    }
+                }
+                let out = Command::new(&cli)
+                    .args(&args)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                let _ = fs::remove_file(&wav_path);
+
+                let out = out.map_err(|e| format!("Whisper failed: {}", e))?;
+                let text = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| {
+                        !l.is_empty()
+                            && !l.eq_ignore_ascii_case("[BLANK_AUDIO]")
+                            && !l.starts_with('[')
+                            && !l.starts_with('(')
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .trim()
+                    .to_string();
+                return Ok(text);
+            }
+        }
+
+        // Zero-download Windows SAPI WAV fallback when Whisper isn't installed yet
+        let ps = r#"
+Add-Type -AssemblyName System.Speech
+$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$r.SetInputToWaveFile($env:ROM_LIVE_WAV)
+$parts = @()
+while ($true) {
+  $res = $r.Recognize()
+  if ($null -eq $res) { break }
+  if ($res.Text) { $parts += $res.Text }
+}
+$r.Dispose()
+Write-Output ($parts -join ' ')
+"#;
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .env("ROM_LIVE_WAV", wav_path.to_string_lossy().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = fs::remove_file(&wav_path);
+        let out = out.map_err(|e| format!("Windows Speech failed: {}", e))?;
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = fs::remove_file(&wav_path);
+        Err("Live voice transcription is Windows-only.".to_string())
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn capture_with_whisper(
     _whisper_cli: &Path,

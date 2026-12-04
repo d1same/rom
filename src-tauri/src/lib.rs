@@ -1,5 +1,6 @@
 mod actions;
 mod audio;
+mod automation;
 mod brain;
 mod db;
 mod engine;
@@ -1103,6 +1104,30 @@ fn clear_screen_overlay(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn emit_audio_level(app: AppHandle, level: f32) -> Result<(), String> {
+    let clamped = level.clamp(0.0, 1.0);
+    let _ = app.emit("rom://audio-level", clamped);
+    Ok(())
+}
+
+#[tauri::command]
+async fn transcribe_wav_base64(app: AppHandle, wav_base64: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || audio::transcribe_wav_base64(&app, &wav_base64))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn execute_desktop_action(
+    app: AppHandle,
+    req: automation::DesktopActionRequest,
+) -> Result<automation::DesktopActionResult, String> {
+    tokio::task::spawn_blocking(move || automation::execute_desktop_action(&app, req))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_second_brain_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<brain::SecondBrainStatus, String> {
@@ -1527,6 +1552,9 @@ pub fn run() {
             arrange_windows_side_by_side,
             show_screen_overlay,
             clear_screen_overlay,
+            emit_audio_level,
+            transcribe_wav_base64,
+            execute_desktop_action,
             get_second_brain_status,
             init_second_brain,
             save_second_brain_note,

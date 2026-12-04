@@ -173,6 +173,21 @@ export interface SecondBrainStatus {
   projectFiles: number;
 }
 
+export interface DesktopActionRequest {
+  kind: "click" | "double_click" | "right_click" | "type_text" | "press_key" | "scroll";
+  x?: number;
+  y?: number;
+  text?: string;
+  keyCombo?: string;
+  scrollDelta?: number;
+  label?: string;
+}
+
+export interface DesktopActionResult {
+  ok: boolean;
+  message: string;
+}
+
 export interface HardwareProfile {
   totalRamGb: number;
   availableRamGb: number;

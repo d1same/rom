@@ -9,6 +9,8 @@ import type {
   CallThreadRecord,
   ContextAnchor,
   DailyRecap,
+  DesktopActionRequest,
+  DesktopActionResult,
   DownloadedFileExcerpt,
   FixVaultEntry,
   FocusRadarItem,
@@ -797,6 +799,21 @@ export async function showScreenOverlay(payload: OverlayPayload): Promise<void> 
 export async function clearScreenOverlay(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("clear_screen_overlay");
+}
+
+export async function emitAudioLevel(level: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("emit_audio_level", { level });
+}
+
+export async function transcribeWavBase64(wavBase64: string): Promise<string> {
+  return invoke<string>("transcribe_wav_base64", { wavBase64 });
+}
+
+export async function executeDesktopAction(
+  req: DesktopActionRequest
+): Promise<DesktopActionResult> {
+  return invoke<DesktopActionResult>("execute_desktop_action", { req });
 }
 
 // === SECOND BRAIN LOCAL FOLDER MEMORY ===

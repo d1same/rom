@@ -14,6 +14,7 @@ import {
   Mic,
   Minimize2,
   Monitor,
+  Radio,
   Send,
   Sparkles,
   Volume2,
@@ -22,6 +23,7 @@ import {
 } from "lucide-react";
 import type {
   ActiveWindowContext,
+  DesktopActionRequest,
   FixVaultEntry,
   MemoryCategory,
   MonitorInfo,
@@ -43,6 +45,7 @@ import {
   controlTeamsCall,
   copyToClipboard,
   createClassicOutlookDraft,
+  executeDesktopAction,
   fetchWebSnippet,
   focusWindowBeacon,
   getSecondBrainContext,
@@ -91,6 +94,7 @@ import {
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 import { RichMessage } from "../ui/RichMessage";
+import { LocalLiveVoiceSession } from "../../lib/liveVoice";
 
 export type ChatMode = "ask" | "fix" | "shrink" | "reply";
 
@@ -129,6 +133,8 @@ interface ChatMessage {
   wrongClientWarn?: { activeClient: string; mismatchedClient: string } | null;
   savedToMemory?: boolean;
   openedInOutlook?: boolean;
+  pendingAction?: DesktopActionRequest;
+  actionStatus?: "pending" | "done" | "cancelled";
 }
 
 interface Props {
@@ -275,6 +281,10 @@ export const ChatTab: React.FC<Props> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
+  const [liveVoiceStatus, setLiveVoiceStatus] = useState<"off" | "listening" | "capturing" | "transcribing">("off");
+  const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
+  const liveAutoSpeakRef = useRef(false);
+  const sendMessageRef = useRef<((rawText: string) => Promise<void>) | null>(null);
   const [forceWeb, setForceWeb] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -292,6 +302,57 @@ export const ChatTab: React.FC<Props> = ({
       listening;
     onExpandedChange(needsExpand, messages.length);
   }, [messages.length, attachedImage, blackFrameWarning, listening, onExpandedChange]);
+
+  useEffect(() => {
+    return () => {
+      liveSessionRef.current?.stop();
+      liveSessionRef.current = null;
+    };
+  }, []);
+
+  const toggleLiveVoice = async () => {
+    if (liveSessionRef.current) {
+      liveSessionRef.current.stop();
+      liveSessionRef.current = null;
+      liveAutoSpeakRef.current = false;
+      setLiveVoiceStatus("off");
+      void setMascotState("idle");
+      return;
+    }
+    const session = new LocalLiveVoiceSession({
+      onStatusChange: (st) => {
+        setLiveVoiceStatus(st);
+        if (st === "capturing") void setMascotState("speaking");
+        else if (st === "transcribing") void setMascotState("thinking");
+        else if (st === "listening") void setMascotState("idle");
+      },
+      onUtterance: (transcript) => {
+        liveAutoSpeakRef.current = true;
+        void sendMessageRef.current?.(transcript);
+      },
+      onError: (msg) => {
+        setMessages((prev) => [
+          ...prev,
+          { id: `lv-err-${Date.now()}`, role: "rom", text: `Live Voice: ${msg}` },
+        ]);
+      },
+    });
+    try {
+      await session.start();
+      liveSessionRef.current = session;
+      liveAutoSpeakRef.current = true;
+    } catch (err) {
+      setLiveVoiceStatus("off");
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `lv-start-${Date.now()}`,
+          role: "rom",
+          text: `Couldn't start Live Voice: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ]);
+    }
+  };
 
   useEffect(() => {
     if (clearSignal > 0) {
@@ -1115,6 +1176,86 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
 
+          // Safe Desktop UI Automation ("click at 50% 50%", "type ...", "press Ctrl+S", "scroll down")
+          const parseSafeDesktopAction = (): DesktopActionRequest | null => {
+            const clickM = text.match(
+              /^(double\s+click|right\s+click|click)\s+(?:at\s+)?(\d+(?:\.\d+)?)(%)?\s*[,\s]\s*(\d+(?:\.\d+)?)(%)?$/i
+            );
+            if (clickM) {
+              const rawKind = clickM[1].toLowerCase().replace(/\s+/g, "_");
+              const kind =
+                rawKind === "double_click"
+                  ? "double_click"
+                  : rawKind === "right_click"
+                    ? "right_click"
+                    : "click";
+              const x = clickM[3] ? Number(clickM[2]) / 100 : Number(clickM[2]);
+              const y = clickM[5] ? Number(clickM[4]) / 100 : Number(clickM[4]);
+              return { kind, x, y, label: `Rom ${kind.replace("_", " ")}` };
+            }
+            const typeM = text.match(/^type\s+["']?(.+?)["']?$/i);
+            if (typeM && typeM[1].trim().length > 0) {
+              return { kind: "type_text", text: typeM[1].trim(), label: "Type text" };
+            }
+            const keyM = text.match(/^press\s+([a-z0-9+ -]{1,24})$/i);
+            if (keyM) {
+              return { kind: "press_key", keyCombo: keyM[1].trim(), label: `Press ${keyM[1].trim()}` };
+            }
+            if (/^scroll\s+(down|up)$/i.test(low)) {
+              const up = low.endsWith("up");
+              return { kind: "scroll", scrollDelta: up ? 480 : -480, label: up ? "Scroll up" : "Scroll down" };
+            }
+            return null;
+          };
+
+          const desktopAct = parseSafeDesktopAction();
+          if (desktopAct) {
+            if (!settings.allowActions) {
+              pushRom({
+                text: "Desktop actions are currently **OFF** for safety. Turn on **Allow Desktop Actions** in **Settings → Safety & System** to let Rom click, type, or scroll for you.",
+              });
+              return;
+            }
+            if (desktopAct.x !== undefined && desktopAct.y !== undefined) {
+              void showScreenOverlay({
+                durationMs: 4500,
+                items: [
+                  {
+                    kind: "ring",
+                    x: desktopAct.x,
+                    y: desktopAct.y,
+                    radius: 40,
+                    label: desktopAct.label || "Target",
+                    color: "#ffb84d",
+                  },
+                ],
+              });
+            }
+            if (settings.askBeforeAction) {
+              const summary =
+                desktopAct.kind === "type_text"
+                  ? `Type \`${desktopAct.text}\` into the active window`
+                  : desktopAct.kind === "press_key"
+                    ? `Press \`${desktopAct.keyCombo}\``
+                    : desktopAct.kind === "scroll"
+                      ? desktopAct.label || "Scroll"
+                      : `${desktopAct.kind.replace("_", " ")} at (${desktopAct.x}, ${desktopAct.y})`;
+              pushRom({
+                text: `Confirm desktop action: **${summary}**`,
+                pendingAction: desktopAct,
+                actionStatus: "pending",
+              });
+              return;
+            }
+            try {
+              const res = await executeDesktopAction(desktopAct);
+              pushRom({ text: res.message });
+            } catch (err) {
+              pushRom({ text: `Blocked: ${String(err)}` });
+            }
+            return;
+          }
+
           if (/^(?:what have i been doing|recent activity|my activity|what was i working on)\??$/i.test(low)) {
             if (recentActivity.length === 0) {
               pushRom({ text: "I just started watching — switch between a few apps and I'll keep a rolling trail for you." });
@@ -1592,6 +1733,9 @@ export const ChatTab: React.FC<Props> = ({
                 : m
             )
           );
+          if (liveAutoSpeakRef.current && finalText.trim().length > 0) {
+            void speakText(finalText.slice(0, 420));
+          }
         } finally {
           unlisten();
         }
@@ -1615,6 +1759,9 @@ export const ChatTab: React.FC<Props> = ({
       settings.memoryEnabled,
       settings.memoryAutoLearn,
       settings.autoWebSearch,
+      settings.secondBrainEnabled,
+      settings.allowActions,
+      settings.askBeforeAction,
       selectedMonitorIdx,
       tsSymptom,
       tsHistory,
@@ -1624,6 +1771,8 @@ export const ChatTab: React.FC<Props> = ({
       onOpenNotifications,
     ]
   );
+
+  sendMessageRef.current = (raw) => sendMessage(raw);
 
   const handleSuggestedAction = async (msgId: string, action: SuggestedAction) => {
     if (action.kind === "focus_window") {
@@ -2052,6 +2201,58 @@ export const ChatTab: React.FC<Props> = ({
                   </div>
                 )}
 
+                {/* Safe Desktop Action Ask-First Confirmation Card */}
+                {m.role === "rom" && m.pendingAction && m.actionStatus === "pending" && (
+                  <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--rom-border)]">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const act = m.pendingAction!;
+                        try {
+                          const res = await executeDesktopAction(act);
+                          setMessages((prev) =>
+                            prev.map((x) =>
+                              x.id === m.id
+                                ? { ...x, actionStatus: "done", text: `${x.text}\n\n✅ ${res.message}` }
+                                : x
+                            )
+                          );
+                        } catch (err) {
+                          setMessages((prev) =>
+                            prev.map((x) =>
+                              x.id === m.id
+                                ? { ...x, actionStatus: "cancelled", text: `${x.text}\n\n⚠️ ${String(err)}` }
+                                : x
+                            )
+                          );
+                        }
+                      }}
+                      style={{
+                        backgroundColor: "var(--rom-accent-soft)",
+                        borderColor: "var(--rom-accent)",
+                        color: "var(--rom-accent)",
+                      }}
+                      className="rounded-[5px] border px-2.5 py-1 text-[10px] font-semibold cursor-pointer hover:brightness-110"
+                    >
+                      Confirm &amp; Run
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void clearScreenOverlay();
+                        setMessages((prev) =>
+                          prev.map((x) =>
+                            x.id === m.id ? { ...x, actionStatus: "cancelled", text: `${x.text} *(Cancelled)*` } : x
+                          )
+                        );
+                      }}
+                      className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
                 {/* Proactive 1-Click Next-Step Suggestion Chips */}
                 {m.role === "rom" && m.suggestedActions && m.suggestedActions.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-1 border-t border-[var(--rom-border)]">
@@ -2248,9 +2449,27 @@ export const ChatTab: React.FC<Props> = ({
         </button>
         <button
           type="button"
-          disabled={listening || busy}
+          onClick={() => void toggleLiveVoice()}
+          title={
+            liveVoiceStatus === "off"
+              ? "Start Local Interruptible Live Voice (speaks aloud, ripples JARVIS Orb, interrupt anytime by talking!)"
+              : `Live Voice: ${liveVoiceStatus} — click to stop`
+          }
+          style={{
+            color: liveVoiceStatus !== "off" ? "var(--rom-accent)" : "var(--rom-text-sec)",
+            backgroundColor: liveVoiceStatus !== "off" ? "var(--rom-accent-soft)" : "transparent",
+          }}
+          className={`rounded-[5px] p-1.5 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-accent)] transition cursor-pointer ${
+            liveVoiceStatus === "capturing" ? "animate-pulse" : ""
+          }`}
+        >
+          <Radio className="w-3.5 h-3.5" strokeWidth={1.75} />
+        </button>
+        <button
+          type="button"
+          disabled={listening || busy || liveVoiceStatus !== "off"}
           onClick={() => void handleVoice()}
-          title="Speak to Rom (Whisper AI)"
+          title="One-shot Mic Dictation (Whisper AI)"
           style={{ color: listening ? "#e59a3c" : "var(--rom-text-sec)" }}
           className={`rounded-[5px] p-1.5 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-accent)] transition cursor-pointer ${
             listening ? "animate-pulse" : ""
