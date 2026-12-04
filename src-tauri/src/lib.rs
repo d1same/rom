@@ -1,6 +1,7 @@
 mod actions;
 mod audio;
 mod automation;
+mod awareness;
 mod brain;
 mod db;
 mod engine;
@@ -1144,6 +1145,19 @@ async fn execute_desktop_action(
 }
 
 #[tauri::command]
+async fn inspect_desktop_awareness(
+    app: AppHandle,
+    target_hint: Option<String>,
+    include_vision: bool,
+) -> Result<awareness::DesktopAwareness, String> {
+    tokio::task::spawn_blocking(move || {
+        awareness::inspect_desktop_awareness(&app, target_hint, include_vision)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_second_brain_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<brain::SecondBrainStatus, String> {
@@ -1575,6 +1589,7 @@ pub fn run() {
             emit_audio_level,
             transcribe_wav_base64,
             execute_desktop_action,
+            inspect_desktop_awareness,
             get_second_brain_status,
             init_second_brain,
             save_second_brain_note,

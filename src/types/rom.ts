@@ -508,3 +508,32 @@ export interface SttProgressEvent {
   done: boolean;
   error: string | null;
 }
+
+export interface OpenWindowSummary {
+  appName: string;
+  title: string;
+  monitorIndex: number;
+  isForeground: boolean;
+  isUnderCursor: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopAwareness {
+  cursorX: number;
+  cursorY: number;
+  cursorMonitorIndex: number;
+  cursorOnRom: boolean;
+  windowUnderCursor: OpenWindowSummary | null;
+  activeWindow: OpenWindowSummary | null;
+  openWindows: OpenWindowSummary[];
+  monitors: MonitorInfo[];
+  inspectedLabel: string;
+  privacyBlocked: boolean;
+  pointerOcrText: string;
+  windowOcrText: string;
+  pointerCropBase64: string | null;
+  screenImageBase64: string | null;
+}

@@ -11,6 +11,7 @@ import type {
   DailyRecap,
   DesktopActionRequest,
   DesktopActionResult,
+  DesktopAwareness,
   DownloadedFileExcerpt,
   FixVaultEntry,
   FocusRadarItem,
@@ -835,6 +836,34 @@ export async function executeDesktopAction(
   req: DesktopActionRequest
 ): Promise<DesktopActionResult> {
   return invoke<DesktopActionResult>("execute_desktop_action", { req });
+}
+
+export async function inspectDesktopAwareness(
+  targetHint?: string | null,
+  includeVision = true
+): Promise<DesktopAwareness> {
+  if (!isTauriRuntime()) {
+    return {
+      cursorX: 0,
+      cursorY: 0,
+      cursorMonitorIndex: 1,
+      cursorOnRom: false,
+      windowUnderCursor: null,
+      activeWindow: null,
+      openWindows: [],
+      monitors: [],
+      inspectedLabel: "Preview desktop",
+      privacyBlocked: false,
+      pointerOcrText: "",
+      windowOcrText: "",
+      pointerCropBase64: null,
+      screenImageBase64: null,
+    };
+  }
+  return invoke<DesktopAwareness>("inspect_desktop_awareness", {
+    targetHint: targetHint ?? null,
+    includeVision,
+  });
 }
 
 // === SECOND BRAIN LOCAL FOLDER MEMORY ===

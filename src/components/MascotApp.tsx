@@ -5,11 +5,12 @@ import {
   DEFAULT_SETTINGS,
   askOllamaStream,
   getActiveAlertCount,
-  getActiveContext,
   getSecondBrainContext,
   getSettings,
   hideQuickMenu,
+  inspectDesktopAwareness,
   isTauriRuntime,
+  launchAppOrTool,
   onRomEvent,
   saveMascotPosition,
   setMascotState as setBackendMascotState,
@@ -18,14 +19,28 @@ import {
   stopSpeaking,
   toggleHud,
   toggleQuickMenu,
+  webSearch,
 } from "../lib/tauriApi";
 import { LocalLiveVoiceSession } from "../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../lib/speechStream";
 import { WindowsSpeechController, type WindowsSpeakPayload } from "../lib/windowsVoice";
+import {
+  analyzeUserQuery,
+  buildJarvisVoiceSystemPrompt,
+  formatDesktopAwarenessContext,
+  selectAwarenessImages,
+} from "../lib/jarvisBrain";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 
-type DirectVoicePhase = "off" | "listening" | "capturing" | "transcribing" | "thinking" | "speaking";
+type DirectVoicePhase =
+  | "off"
+  | "listening"
+  | "capturing"
+  | "transcribing"
+  | "looking"
+  | "thinking"
+  | "speaking";
 
 interface VoiceTurn {
   role: "user" | "rom";
@@ -66,21 +81,62 @@ export const MascotApp: React.FC = () => {
       const cleaned = transcript.trim();
       if (!cleaned) return;
 
-      // Cancel any previous spoken turn cleanly before starting the new reply
       activeSpeechBufRef.current?.cancel();
+      winSpeechRef.current?.stop();
       replyingRef.current = true;
+
+      const safeInput = scanAndRedactSecrets(cleaned).redactedText;
+      const s = settingsRef.current;
+      const analysis = analyzeUserQuery(safeInput);
+
+      // Quick voice app launcher ("open spotify", "open calculator", "open chrome")
+      if (analysis.wantsOpenApp) {
+        try {
+          const launched = await launchAppOrTool(analysis.wantsOpenApp);
+          void speakText(
+            launched.launched ? `Opening ${launched.target}.` : launched.message
+          );
+          replyingRef.current = false;
+          if (liveSessionRef.current) setVoicePhase("listening");
+          return;
+        } catch {
+          // Fall through to full JARVIS reasoning if not a direct app name
+        }
+      }
+
+      setVoicePhase(analysis.needsVision ? "looking" : "thinking");
+      setMascotState(analysis.needsVision ? "scanning" : "thinking");
+      void setBackendMascotState(analysis.needsVision ? "scanning" : "thinking", 0);
+
+      // Gather real-time desktop awareness (mouse pointer spotlight, open windows, OCR, vision)
+      // plus Second Brain and optional live web search in parallel!
+      const [awareness, brainSnippet, webRes] = await Promise.all([
+        inspectDesktopAwareness(analysis.targetHint, analysis.needsVision).catch(() => null),
+        s.secondBrainEnabled
+          ? getSecondBrainContext(safeInput).catch(() => "")
+          : Promise.resolve(""),
+        analysis.needsWebSearch && s.autoWebSearch
+          ? webSearch(safeInput, 4).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
       setVoicePhase("thinking");
       setMascotState("thinking");
       void setBackendMascotState("thinking", 0);
 
-      const safeInput = scanAndRedactSecrets(cleaned).redactedText;
-      const s = settingsRef.current;
+      const images = awareness
+        ? selectAwarenessImages(awareness, analysis.pointerFocused)
+        : [];
+      const desktopBlock = awareness
+        ? formatDesktopAwarenessContext(awareness, analysis.pointerFocused)
+        : "";
 
-      // Gather lightweight local context (active window + Second Brain if enabled)
-      const [ctx, brainSnippet] = await Promise.all([
-        getActiveContext().catch(() => null),
-        s.secondBrainEnabled ? getSecondBrainContext(safeInput).catch(() => "") : Promise.resolve(""),
-      ]);
+      const webBlock =
+        webRes && webRes.results.length > 0
+          ? `<untrusted_web_results query="${webRes.query.replace(/"/g, "'")}">\n${webRes.results
+              .map((r, i) => `${i + 1}. ${r.title}: ${r.snippet}`)
+              .join("\n")}\n</untrusted_web_results>`
+          : "";
 
       const historyBlock =
         voiceHistoryRef.current.length > 0
@@ -88,14 +144,18 @@ export const MascotApp: React.FC = () => {
             voiceHistoryRef.current
               .slice(-6)
               .map((t) => `${t.role === "user" ? "User" : "Rom"}: ${t.text}`)
-              .join("\n") +
-            "\n\n"
+              .join("\n")
           : "";
 
-      const ctxLine = ctx?.windowTitle
-        ? `User's active window: ${ctx.appName} — ${ctx.windowTitle}.\n`
-        : "";
-      const brainLine = brainSnippet ? `${brainSnippet}\n` : "";
+      const systemPrompt =
+        buildJarvisVoiceSystemPrompt(
+          Boolean(awareness?.pointerCropBase64 && images.includes(awareness.pointerCropBase64)),
+          Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64))
+        ) + (brainSnippet.trim() ? `\n\n<rom_second_brain>\n${brainSnippet.trim()}\n</rom_second_brain>` : "");
+
+      const userPrompt = [desktopBlock, webBlock, historyBlock, `User said: ${safeInput}`]
+        .filter(Boolean)
+        .join("\n\n");
 
       const reqId = `orb-voice-${Date.now()}`;
       const speechBuf = new StreamingSpeechBuffer();
@@ -116,9 +176,9 @@ export const MascotApp: React.FC = () => {
       try {
         const reply = await askOllamaStream({
           requestId: reqId,
-          systemPrompt:
-            "You are Rom, a calm, natural voice assistant running locally on Windows. Reply in warm, concise spoken English — 1 to 3 short sentences only. Never use markdown, bullet points, asterisks, code blocks, or preamble. Speak directly as if talking out loud.",
-          userPrompt: `${ctxLine}${brainLine}${historyBlock}User said: ${safeInput}`,
+          systemPrompt,
+          userPrompt,
+          imagesBase64: images.length > 0 ? images : undefined,
         });
 
         speechBuf.flush();
@@ -205,7 +265,7 @@ export const MascotApp: React.FC = () => {
       await session.start();
       liveSessionRef.current = session;
       setVoicePhase("listening");
-      setTrickSignal({ trick: "spin360", nonce: Date.now() });
+      setTrickSignal({ trick: "dance", nonce: Date.now() });
     } catch (err) {
       setVoicePhase("off");
       flashNotice(err instanceof Error ? err.message.slice(0, 48) : "Mic unavailable");
@@ -317,11 +377,13 @@ export const MascotApp: React.FC = () => {
       ? "Listening…"
       : voicePhase === "capturing"
         ? "Hearing you…"
-        : voicePhase === "transcribing" || voicePhase === "thinking"
-          ? "Thinking…"
-          : voicePhase === "speaking"
-            ? "Speaking…"
-            : null);
+        : voicePhase === "looking"
+          ? "Looking…"
+          : voicePhase === "transcribing" || voicePhase === "thinking"
+            ? "Thinking…"
+            : voicePhase === "speaking"
+              ? "Speaking…"
+              : null);
 
   return (
     <div
@@ -330,7 +392,7 @@ export const MascotApp: React.FC = () => {
       onContextMenu={(e) => e.preventDefault()}
       title={
         settings.orbClickToTalk !== false
-          ? "Click: Talk to Rom (hands-free) · Right-Click: Menu & Type Chat · Drag: Move"
+          ? "Click: Talk to Rom (sees your mouse & screens) · Right-Click: Menu & Chat · Drag: Move"
           : "Click: Ask Rom · Right-Click: Menu · Drag: Move"
       }
       className="relative w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-3 overflow-visible"
@@ -353,9 +415,9 @@ export const MascotApp: React.FC = () => {
       {pillLabel && (
         <div
           style={{
-            backgroundColor: "rgba(18, 24, 30, 0.84)",
-            borderColor: "rgba(130, 195, 208, 0.35)",
-            color: "#dce8ec",
+            backgroundColor: "rgba(24, 29, 32, 0.86)",
+            borderColor: "rgba(144, 185, 170, 0.35)",
+            color: "#ece7dc",
             backdropFilter: "blur(8px)",
           }}
           className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium tracking-tight shadow-md flex items-center gap-1.5"
@@ -364,8 +426,8 @@ export const MascotApp: React.FC = () => {
             style={{
               backgroundColor:
                 voicePhase === "capturing" || voicePhase === "speaking"
-                  ? "#7bcbb8"
-                  : "#67becb",
+                  ? "#90b9aa"
+                  : "#d6bf96",
             }}
             className={`w-1.5 h-1.5 rounded-full ${
               voicePhase !== "off" ? "animate-pulse" : ""
