@@ -9,10 +9,10 @@ interface Props {
 }
 
 const PALETTES: Record<OrbColorPreset, { top: string; bottom: string; ring: string }> = {
-  cyan: { top: "#3a4347", bottom: "#5c776e", ring: "#90b9aa" },
-  mint: { top: "#344642", bottom: "#679383", ring: "#a0ccb9" },
-  gold: { top: "#4c423a", bottom: "#8b745a", ring: "#d6bf96" },
-  violet: { top: "#3e3b4a", bottom: "#6d6584", ring: "#b0a7cc" },
+  cyan: { top: "#566368", bottom: "#7ca396", ring: "#b5d6ca" },
+  mint: { top: "#4d6962", bottom: "#84b8a5", ring: "#bce0d2" },
+  gold: { top: "#6e6054", bottom: "#b39778", ring: "#e6d3b3" },
+  violet: { top: "#5d586e", bottom: "#8e85ab", ring: "#c7c0e0" },
 };
 
 export const KiboPebbleSvg: React.FC<Props> = ({

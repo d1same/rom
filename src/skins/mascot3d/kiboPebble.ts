@@ -68,9 +68,10 @@ const PEBBLE_FRAGMENT_SHADER = /* glsl */ `
     col = mix(col, uColorRim, softEdge);
 
     // Delicate stone micro-texture
-    col += grain(vLocalPos) * 0.016;
+    col += grain(vLocalPos) * 0.012;
 
     gl_FragColor = vec4(col, 1.0);
+    #include <colorspace_fragment>
   }
 `;
 
@@ -166,9 +167,9 @@ export function createKiboPebble(): KiboPebbleHandle {
 
   // Sculpted Matte Ceramic Pebble Body
   const pebbleUniforms = {
-    uColorTop: { value: new THREE.Color(0x3a4347) },
-    uColorBottom: { value: new THREE.Color(0x5b756d) },
-    uColorRim: { value: new THREE.Color(0x8eb8a9) },
+    uColorTop: { value: new THREE.Color(0x566368) },
+    uColorBottom: { value: new THREE.Color(0x7ca396) },
+    uColorRim: { value: new THREE.Color(0xb5d6ca) },
     uAudio: { value: 0 },
   };
   const pebbleMat = new THREE.ShaderMaterial({
@@ -179,35 +180,37 @@ export function createKiboPebble(): KiboPebbleHandle {
   const pebbleMesh = new THREE.Mesh(createPebbleGeometry(), pebbleMat);
   bodyPivot.add(pebbleMesh);
 
-  // Minimal Expressive Warm-Cream Pill Eyes (matte ceramic inlay look)
+  // Minimal Expressive Warm-Cream Pill Eyes (mounted cleanly proud of the matte ceramic face)
   const faceGroup = new THREE.Group();
-  faceGroup.position.set(0, 0.03, 0.64);
+  faceGroup.position.set(0, 0.03, 0.668);
   bodyPivot.add(faceGroup);
 
   const eyeMat = new THREE.MeshBasicMaterial({
-    color: 0xf4eee0,
+    color: 0xf7f2e4,
     transparent: true,
-    opacity: 0.96,
+    opacity: 0.98,
   });
-  const eyeGeo = new THREE.CapsuleGeometry(0.064, 0.135, 10, 16);
+  const eyeGeo = new THREE.CapsuleGeometry(0.066, 0.14, 10, 16);
 
   const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
-  leftEye.position.set(-0.215, 0.02, 0);
-  leftEye.scale.set(1, 1, 0.42);
+  leftEye.position.set(-0.215, 0.02, -0.012);
+  leftEye.rotation.y = -0.15;
+  leftEye.scale.set(1, 1, 0.45);
 
   const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
-  rightEye.position.set(0.215, 0.02, 0);
-  rightEye.scale.set(1, 1, 0.42);
+  rightEye.position.set(0.215, 0.02, -0.012);
+  rightEye.rotation.y = 0.15;
+  rightEye.scale.set(1, 1, 0.45);
 
   // Subtle matte voice-pulse dot below eyes (appears gently while Rom talks)
   const voiceDotMat = new THREE.MeshBasicMaterial({
-    color: 0xede6d5,
+    color: 0xf2ebda,
     transparent: true,
     opacity: 0.0,
   });
   const voiceDot = new THREE.Mesh(new THREE.CapsuleGeometry(0.028, 0.055, 8, 12), voiceDotMat);
   voiceDot.rotation.z = Math.PI / 2;
-  voiceDot.position.set(0, -0.17, 0.02);
+  voiceDot.position.set(0, -0.175, 0.01);
   voiceDot.scale.set(1, 1, 0.45);
 
   faceGroup.add(leftEye, rightEye, voiceDot);
@@ -246,27 +249,27 @@ export function createKiboPebble(): KiboPebbleHandle {
       smoothLookX += (lookX - smoothLookX) * Math.min(1, dt * 7);
       smoothLookY += (lookY - smoothLookY) * Math.min(1, dt * 7);
 
-      // 4 Calm Matte Ceramic Palettes
+      // 4 Calm Matte Ceramic Palettes (true sRGB after colorspace_fragment)
       const palettes: Record<OrbColorPreset, [number, number, number]> = {
-        cyan: [0x394247, 0x5c776e, 0x90b9aa],   // Charcoal Sage (Concept B signature)
-        mint: [0x344642, 0x679383, 0xa0ccb9],   // Soft Moss
-        gold: [0x4c423a, 0x8b745a, 0xd6bf96],   // Warm Clay
-        violet: [0x3e3b4a, 0x6d6584, 0xb0a7cc], // Dusk Stone
+        cyan: [0x566368, 0x7ca396, 0xb5d6ca],   // Charcoal Sage (Concept B signature)
+        mint: [0x4d6962, 0x84b8a5, 0xbce0d2],   // Soft Moss
+        gold: [0x6e6054, 0xb39778, 0xe6d3b3],   // Warm Clay
+        violet: [0x5d586e, 0x8e85ab, 0xc7c0e0], // Dusk Stone
       };
       const [pTop, pBot, pRim] = palettes[palette] ?? palettes.cyan;
 
       if (state === "alert" || state === "on_hold") {
-        targetTop.setHex(0x4b3f33);
-        targetBottom.setHex(0x9a7545);
-        targetRim.setHex(0xe0bd85);
+        targetTop.setHex(0x6c5945);
+        targetBottom.setHex(0xc49558);
+        targetRim.setHex(0xf0d29c);
       } else if (state === "thinking" || state === "scanning") {
-        targetTop.setHex(0x36414f);
-        targetBottom.setHex(0x526b85);
-        targetRim.setHex(0x97b4d1);
+        targetTop.setHex(0x4e5f73);
+        targetBottom.setHex(0x7293b5);
+        targetRim.setHex(0xb4cde6);
       } else if (state === "sleeping") {
-        targetTop.setHex(0x2d3438);
-        targetBottom.setHex(0x3c4b49);
-        targetRim.setHex(0x637874);
+        targetTop.setHex(0x444e54);
+        targetBottom.setHex(0x5a6e6b);
+        targetRim.setHex(0x879e99);
       } else {
         targetTop.setHex(pTop);
         targetBottom.setHex(pBot);
@@ -352,7 +355,7 @@ export function createKiboPebble(): KiboPebbleHandle {
           ? 0.055
           : -smoothLookY * 0.055;
 
-      faceGroup.position.set(eyeOffsetX, 0.03 + eyeOffsetY, 0.64);
+      faceGroup.position.set(eyeOffsetX, 0.03 + eyeOffsetY, 0.668);
 
       const eyeScaleY =
         state === "sleeping"
