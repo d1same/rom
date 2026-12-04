@@ -34,17 +34,45 @@ const PEBBLE_VERTEX_SHADER = /* glsl */ `
 `;
 
 const PEBBLE_FRAGMENT_SHADER = /* glsl */ `
-  uniform vec3 uColorTop;
-  uniform vec3 uColorBottom;
-  uniform vec3 uColorRim;
-  uniform float uAudio;
+  uniform vec3 uColorCrown;
+  uniform vec3 uColorMid;
+  uniform vec3 uColorBase;
+  uniform vec3 uColorHalo;
+  uniform vec3 uEyeGlowColor;
+  uniform vec2 uEyeOffset;
+  uniform float uHaloEnergy;
+  uniform float uEyeGlowStrength;
   varying vec3 vNormal;
   varying vec3 vViewPos;
   varying vec3 vLocalPos;
 
-  // Ultra-subtle tactile matte ceramic grain (no gloss, no plastic shine)
-  float grain(vec3 p) {
-    return fract(sin(dot(floor(p * 85.0), vec3(12.9898, 78.233, 45.164))) * 43758.5453) - 0.5;
+  // Smooth continuous stoneware micro-grain (tactile bead-blasted matte ceramic)
+  float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+  }
+
+  float ceramicGrain(vec3 p) {
+    vec3 q = p * 52.0;
+    vec3 i = floor(q);
+    vec3 f = fract(q);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    float nxy0 = mix(nx00, nx10, f.y);
+    float nxy1 = mix(nx01, nx11, f.y);
+    return mix(nxy0, nxy1, f.z) - 0.5;
   }
 
   void main() {
@@ -52,31 +80,85 @@ const PEBBLE_FRAGMENT_SHADER = /* glsl */ `
     vec3 V = normalize(vViewPos);
     float ndotv = clamp(dot(N, V), 0.0, 1.0);
 
-    // Soft wrap-diffused daylight (velvety matte clay/ceramic — zero specular hotspot)
-    vec3 keyDir = normalize(vec3(-0.32, 0.78, 0.54));
-    vec3 fillDir = normalize(vec3(0.55, -0.25, 0.45));
-    float keyLight = clamp(dot(N, keyDir) * 0.34 + 0.66, 0.32, 1.0);
-    float fillLight = clamp(dot(N, fillDir) * 0.14 + 0.14, 0.0, 0.25);
+    // 3-stop sculpted ceramic tonal gradient (warm sunlit top crown -> rich taupe mid -> grounded dark underside)
+    float yNorm = clamp((vLocalPos.y + 0.72) / 1.44, 0.0, 1.0);
+    vec3 baseCol = mix(uColorBase, uColorMid, smoothstep(0.0, 0.52, yNorm));
+    baseCol = mix(baseCol, uColorCrown, smoothstep(0.45, 0.96, yNorm));
 
-    // Gentle organic two-tone ceramic glaze gradient (warm charcoal top -> muted sage/stone base)
-    float h = smoothstep(-0.72, 0.62, vLocalPos.y);
-    vec3 baseCol = mix(uColorBottom, uColorTop, h);
+    // Overhead studio softbox key light + gentle warm fill (real 3D weight & velvet depth)
+    vec3 keyDir = normalize(vec3(-0.20, 0.84, 0.50));
+    vec3 fillDir = normalize(vec3(0.55, 0.15, 0.65));
+    float keyWrap = clamp((dot(N, keyDir) + 0.45) / 1.45, 0.0, 1.0);
+    float keyDiff = mix(0.48, 1.14, pow(keyWrap, 1.15));
+    float fillDiff = clamp(dot(N, fillDir), 0.0, 1.0) * 0.14;
 
-    // Subtle matte edge lift (ceramic silhouette separation without glass glare)
-    float softEdge = pow(1.0 - ndotv, 2.8) * (0.20 + uAudio * 0.12);
-    vec3 col = baseCol * (keyLight + fillLight * 0.45);
-    col = mix(col, uColorRim, softEdge);
+    // Broad velvety satin ceramic top sheen (soft stoneware reflection, never glossy plastic)
+    vec3 H = normalize(keyDir + V);
+    float satinDome = pow(max(dot(N, H), 0.0), 5.5) * 0.13 * smoothstep(-0.1, 0.75, N.y);
 
-    // Delicate stone micro-texture
-    col += grain(vLocalPos) * 0.012;
+    // Grounded underside ambient occlusion
+    float bottomAO = mix(0.66, 1.02, smoothstep(-0.88, 0.18, N.y));
+
+    vec3 col = baseCol * (keyDiff + fillDiff) * bottomAO + uColorCrown * satinDome;
+
+    // Soft warm sage/halo rim bounce wrapping around the matte silhouette
+    float rim = pow(1.0 - ndotv, 2.35) * (0.26 + uHaloEnergy * 0.18);
+    float rimUp = mix(0.65, 1.05, smoothstep(-0.6, 0.7, N.y));
+    col = mix(col, uColorHalo, clamp(rim * rimUp, 0.0, 0.52));
+
+    // Delicate warm ceramic light bounce on the stone face right around the glowing cream eyes
+    if (vLocalPos.z > 0.2) {
+      vec2 faceXY = vLocalPos.xy - uEyeOffset;
+      float dLeft = length((faceXY - vec2(-0.205, 0.01)) * vec2(1.15, 0.85));
+      float dRight = length((faceXY - vec2(0.205, 0.01)) * vec2(1.15, 0.85));
+      float eyeBounce = (exp(-dLeft * 7.2) + exp(-dRight * 7.2)) * 0.16 * uEyeGlowStrength;
+      col += uEyeGlowColor * eyeBounce;
+    }
+
+    // Ultra-fine matte ceramic stoneware texture
+    float g = ceramicGrain(vLocalPos) * 0.016 + ceramicGrain(vLocalPos * 2.1 + 3.7) * 0.008;
+    col += g;
 
     gl_FragColor = vec4(col, 1.0);
     #include <colorspace_fragment>
   }
 `;
 
+const EYE_VERTEX_SHADER = /* glsl */ `
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+
+  void main() {
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vViewPos = -mvPos.xyz;
+    vNormal = normalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const EYE_FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uCoreColor;
+  uniform vec3 uEdgeColor;
+  uniform float uOpacity;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+
+  void main() {
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(vViewPos);
+    float ndotv = clamp(dot(N, V), 0.0, 1.0);
+    // Warm butter-cream luminous center fading gently into warm toasted-ivory pill bevel
+    vec3 col = mix(uEdgeColor, uCoreColor, pow(ndotv, 0.52));
+    // Subtle top softbox highlight on the smooth ceramic eye inlay
+    float topLift = clamp(N.y * 0.5 + 0.5, 0.0, 1.0) * 0.06;
+    col += topLift;
+    gl_FragColor = vec4(col, uOpacity);
+    #include <colorspace_fragment>
+  }
+`;
+
 function createPebbleGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.SphereGeometry(0.82, 64, 48);
+  const geo = new THREE.SphereGeometry(0.82, 72, 56);
   const pos = geo.getAttribute("position") as THREE.BufferAttribute;
 
   for (let i = 0; i < pos.count; i++) {
@@ -84,24 +166,23 @@ function createPebbleGeometry(): THREE.BufferGeometry {
     let y = pos.getY(i);
     let z = pos.getZ(i);
 
-    // Normalize onto unit sphere to sculpt a soft organic squircle/river-stone pebble
     const len = Math.hypot(x, y, z) || 1;
     const nx = x / len;
     const ny = y / len;
     const nz = z / len;
 
-    // Gentle superellipsoid fullness + slightly broader grounded bottom
-    const p = 2.45;
+    // Concept B sculpted river-stone pebble: gently tapered dome crown, fuller cozy grounded bottom
+    const p = 2.55;
     const denom = Math.pow(
       Math.pow(Math.abs(nx), p) + Math.pow(Math.abs(ny), p) + Math.pow(Math.abs(nz), p),
       1 / p
     );
-    const s = 0.80 / (denom || 1);
-    const bottomFullness = 1.0 + Math.max(0, -ny) * 0.075 - Math.max(0, ny) * 0.03;
+    const s = 0.77 / (denom || 1);
+    const organicTaper = 1.0 + Math.max(0, -ny) * 0.115 - Math.max(0, ny) * 0.065;
 
-    x = nx * s * 1.12 * bottomFullness;
-    y = ny * s * 0.94;
-    z = nz * s * 0.78;
+    x = nx * s * 1.07 * organicTaper;
+    y = ny * s * 0.92;
+    z = nz * s * 0.75;
 
     pos.setXYZ(i, x, y, z);
   }
@@ -110,18 +191,57 @@ function createPebbleGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
+function createRadialAuraTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext("2d");
+  if (ctx) {
+    const g = ctx.createRadialGradient(128, 128, 22, 128, 128, 124);
+    g.addColorStop(0.0, "rgba(255, 255, 255, 0.72)");
+    g.addColorStop(0.42, "rgba(255, 255, 255, 0.42)");
+    g.addColorStop(0.68, "rgba(255, 255, 255, 0.14)");
+    g.addColorStop(0.88, "rgba(255, 255, 255, 0.03)");
+    g.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 function createSoftShadowTexture(): THREE.CanvasTexture {
   const c = document.createElement("canvas");
   c.width = 128;
-  c.height = 64;
+  c.height = 96;
   const ctx = c.getContext("2d");
   if (ctx) {
-    const g = ctx.createRadialGradient(64, 32, 4, 64, 32, 60);
-    g.addColorStop(0, "rgba(10, 14, 16, 0.46)");
-    g.addColorStop(0.55, "rgba(10, 14, 16, 0.18)");
-    g.addColorStop(1, "rgba(10, 14, 16, 0.0)");
+    const g = ctx.createRadialGradient(64, 48, 6, 64, 48, 56);
+    g.addColorStop(0.0, "rgba(8, 8, 9, 0.62)");
+    g.addColorStop(0.5, "rgba(8, 8, 9, 0.28)");
+    g.addColorStop(0.82, "rgba(8, 8, 9, 0.06)");
+    g.addColorStop(1.0, "rgba(8, 8, 9, 0.0)");
     ctx.fillStyle = g;
-    ctx.fillRect(0, 0, 128, 64);
+    ctx.fillRect(0, 0, 128, 96);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createEyeShadowTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 96;
+  const ctx = c.getContext("2d");
+  if (ctx) {
+    const g = ctx.createRadialGradient(32, 50, 4, 32, 50, 30);
+    g.addColorStop(0.0, "rgba(12, 10, 9, 0.58)");
+    g.addColorStop(0.55, "rgba(12, 10, 9, 0.22)");
+    g.addColorStop(1.0, "rgba(12, 10, 9, 0.0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 64, 96);
   }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -134,43 +254,68 @@ export function createKiboPebble(): KiboPebbleHandle {
   group.add(bodyPivot);
 
   const textures: THREE.Texture[] = [];
+  const auraTex = createRadialAuraTexture();
   const shadowTex = createSoftShadowTexture();
-  textures.push(shadowTex);
+  const eyeShadowTex = createEyeShadowTexture();
+  textures.push(auraTex, shadowTex, eyeShadowTex);
 
-  // Soft grounded contact shadow underneath Kibo
-  const shadowMat = new THREE.SpriteMaterial({
-    map: shadowTex,
+  // 1. Soft Luminous Warm Sage/Ceramic Radial Halo behind Kibo (matches Concept B studio bloom!)
+  const auraMat = new THREE.SpriteMaterial({
+    map: auraTex,
+    color: 0xc9d6be,
     transparent: true,
-    opacity: 0.65,
+    opacity: 0.72,
     depthWrite: false,
   });
-  const shadowSprite = new THREE.Sprite(shadowMat);
-  shadowSprite.position.set(0, -0.96, -0.05);
-  shadowSprite.scale.set(1.75, 0.56, 1);
-  group.add(shadowSprite);
+  const auraSprite = new THREE.Sprite(auraMat);
+  auraSprite.position.set(0, 0.02, -0.42);
+  auraSprite.scale.set(2.42, 2.42, 1);
+  group.add(auraSprite);
 
-  // 3 Soft Matte Concentric Soundwave Rings behind the pebble (zero gloss / non-additive)
-  const waveRings: { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; phase: number }[] = [];
-  for (let i = 0; i < 3; i++) {
+  // 2. Crisp Delicate Concentric Acoustic Halo Rings (calm studio presence + ripple on speech/listen)
+  const waveRings: { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; baseScale: number; phase: number }[] = [];
+  const ringConfigs = [
+    { baseScale: 0.94, tube: 0.0082, phase: 0.0 },
+    { baseScale: 1.07, tube: 0.0068, phase: 0.33 },
+    { baseScale: 1.20, tube: 0.0056, phase: 0.66 },
+  ];
+  for (let i = 0; i < ringConfigs.length; i++) {
+    const cfg = ringConfigs[i];
     const mat = new THREE.MeshBasicMaterial({
-      color: 0x89b5a6,
+      color: 0xd9e3ce,
       transparent: true,
-      opacity: 0.0,
+      opacity: 0.18,
       blending: THREE.NormalBlending,
       depthWrite: false,
     });
-    const mesh = new THREE.Mesh(new THREE.TorusGeometry(0.84, 0.014, 8, 72), mat);
-    mesh.position.set(0, 0.02, -0.34 - i * 0.05);
+    const mesh = new THREE.Mesh(new THREE.TorusGeometry(0.86, cfg.tube, 10, 96), mat);
+    mesh.position.set(0, 0.02, -0.34 - i * 0.03);
     group.add(mesh);
-    waveRings.push({ mesh, mat, phase: i / 3 });
+    waveRings.push({ mesh, mat, baseScale: cfg.baseScale, phase: cfg.phase });
   }
 
-  // Sculpted Matte Ceramic Pebble Body
+  // 3. Soft Grounded Studio Contact Shadow cradling Kibo's lower edge
+  const shadowMat = new THREE.SpriteMaterial({
+    map: shadowTex,
+    transparent: true,
+    opacity: 0.76,
+    depthWrite: false,
+  });
+  const shadowSprite = new THREE.Sprite(shadowMat);
+  shadowSprite.position.set(0, -0.78, -0.10);
+  shadowSprite.scale.set(1.78, 0.62, 1);
+  group.add(shadowSprite);
+
+  // 4. Sculpted Matte Ceramic Pebble Body (warm espresso-taupe stoneware default matching Concept B)
   const pebbleUniforms = {
-    uColorTop: { value: new THREE.Color(0x566368) },
-    uColorBottom: { value: new THREE.Color(0x7ca396) },
-    uColorRim: { value: new THREE.Color(0xb5d6ca) },
-    uAudio: { value: 0 },
+    uColorCrown: { value: new THREE.Color(0x78736b) },
+    uColorMid: { value: new THREE.Color(0x4c4842) },
+    uColorBase: { value: new THREE.Color(0x2b2825) },
+    uColorHalo: { value: new THREE.Color(0xc9d6be) },
+    uEyeGlowColor: { value: new THREE.Color(0xfff1d2) },
+    uEyeOffset: { value: new THREE.Vector2(0, 0) },
+    uHaloEnergy: { value: 0 },
+    uEyeGlowStrength: { value: 1.0 },
   };
   const pebbleMat = new THREE.ShaderMaterial({
     vertexShader: PEBBLE_VERTEX_SHADER,
@@ -180,120 +325,193 @@ export function createKiboPebble(): KiboPebbleHandle {
   const pebbleMesh = new THREE.Mesh(createPebbleGeometry(), pebbleMat);
   bodyPivot.add(pebbleMesh);
 
-  // Minimal Expressive Warm-Cream Pill Eyes (mounted cleanly proud of the matte ceramic face)
+  // 5. Luminous Warm-Cream Pill Eyes with 3D Bevel Shading & Subtle Recessed Drop Shadows
   const faceGroup = new THREE.Group();
-  faceGroup.position.set(0, 0.03, 0.668);
+  faceGroup.position.set(0, 0.015, 0.615);
   bodyPivot.add(faceGroup);
 
-  const eyeMat = new THREE.MeshBasicMaterial({
-    color: 0xf7f2e4,
+  const eyeUniforms = {
+    uCoreColor: { value: new THREE.Color(0xfff5db) },
+    uEdgeColor: { value: new THREE.Color(0xe6ca9c) },
+    uOpacity: { value: 0.99 },
+  };
+  const eyeMat = new THREE.ShaderMaterial({
+    vertexShader: EYE_VERTEX_SHADER,
+    fragmentShader: EYE_FRAGMENT_SHADER,
+    uniforms: eyeUniforms,
     transparent: true,
-    opacity: 0.98,
   });
-  const eyeGeo = new THREE.CapsuleGeometry(0.066, 0.14, 10, 16);
+  const eyeGeo = new THREE.CapsuleGeometry(0.072, 0.145, 14, 24);
+
+  const leftEyeShadowMat = new THREE.SpriteMaterial({
+    map: eyeShadowTex,
+    transparent: true,
+    opacity: 0.55,
+    depthWrite: false,
+  });
+  const leftEyeShadow = new THREE.Sprite(leftEyeShadowMat);
+  leftEyeShadow.position.set(-0.205, -0.014, -0.032);
+  leftEyeShadow.scale.set(0.24, 0.36, 1);
+
+  const rightEyeShadowMat = new THREE.SpriteMaterial({
+    map: eyeShadowTex,
+    transparent: true,
+    opacity: 0.55,
+    depthWrite: false,
+  });
+  const rightEyeShadow = new THREE.Sprite(rightEyeShadowMat);
+  rightEyeShadow.position.set(0.205, -0.014, -0.032);
+  rightEyeShadow.scale.set(0.24, 0.36, 1);
 
   const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
-  leftEye.position.set(-0.215, 0.02, -0.012);
-  leftEye.rotation.y = -0.15;
-  leftEye.scale.set(1, 1, 0.45);
+  leftEye.position.set(-0.205, 0.01, -0.008);
+  leftEye.rotation.y = -0.14;
+  leftEye.scale.set(1, 1, 0.44);
 
   const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
-  rightEye.position.set(0.215, 0.02, -0.012);
-  rightEye.rotation.y = 0.15;
-  rightEye.scale.set(1, 1, 0.45);
+  rightEye.position.set(0.205, 0.01, -0.008);
+  rightEye.rotation.y = 0.14;
+  rightEye.scale.set(1, 1, 0.44);
 
-  // Subtle matte voice-pulse dot below eyes (appears gently while Rom talks)
-  const voiceDotMat = new THREE.MeshBasicMaterial({
-    color: 0xf2ebda,
+  // 6. Warm-Cream Expressive Mouth Pill (STRICTLY ONLY visible when ROM speaks — never when user talks!)
+  const mouthUniforms = {
+    uCoreColor: { value: new THREE.Color(0xfff2d2) },
+    uEdgeColor: { value: new THREE.Color(0xe0c191) },
+    uOpacity: { value: 0.0 },
+  };
+  const mouthMat = new THREE.ShaderMaterial({
+    vertexShader: EYE_VERTEX_SHADER,
+    fragmentShader: EYE_FRAGMENT_SHADER,
+    uniforms: mouthUniforms,
+    transparent: true,
+  });
+  const voiceMouth = new THREE.Mesh(new THREE.CapsuleGeometry(0.032, 0.072, 10, 18), mouthMat);
+  voiceMouth.rotation.z = Math.PI / 2;
+  voiceMouth.position.set(0, -0.21, -0.005);
+  voiceMouth.scale.set(1, 1, 0.42);
+
+  const mouthShadowMat = new THREE.SpriteMaterial({
+    map: eyeShadowTex,
     transparent: true,
     opacity: 0.0,
+    depthWrite: false,
   });
-  const voiceDot = new THREE.Mesh(new THREE.CapsuleGeometry(0.028, 0.055, 8, 12), voiceDotMat);
-  voiceDot.rotation.z = Math.PI / 2;
-  voiceDot.position.set(0, -0.175, 0.01);
-  voiceDot.scale.set(1, 1, 0.45);
+  const mouthShadow = new THREE.Sprite(mouthShadowMat);
+  mouthShadow.position.set(0, -0.222, -0.028);
+  mouthShadow.scale.set(0.22, 0.14, 1);
 
-  faceGroup.add(leftEye, rightEye, voiceDot);
+  faceGroup.add(leftEyeShadow, rightEyeShadow, leftEye, rightEye, mouthShadow, voiceMouth);
 
   // Animation state
-  const targetTop = new THREE.Color();
-  const targetBottom = new THREE.Color();
-  const targetRim = new THREE.Color();
-  let smoothAudio = 0;
+  const targetCrown = new THREE.Color();
+  const targetMid = new THREE.Color();
+  const targetBase = new THREE.Color();
+  const targetHalo = new THREE.Color();
+  let smoothRomSpeech = 0;
+  let smoothUserListen = 0;
   let smoothLookX = 0;
   let smoothLookY = 0;
   let nextBlinkAt = 2.6;
-  let blinkPhase = 0; // >0 while blinking
+  let blinkPhase = 0;
   let ringClock = 0;
 
   return {
     group,
     update(dt, t, state, audioLevel, palette, lookX, lookY, activeTrick) {
-      let effectiveAudio = Math.max(0, Math.min(1, audioLevel));
-      if (effectiveAudio < 0.04 && (state === "speaking" || state === "on_call")) {
-        effectiveAudio =
-          0.26 +
-          0.26 * Math.abs(Math.sin(t * 8.6)) +
-          0.16 * Math.abs(Math.sin(t * 14.3 + 1.1));
-      } else if (state === "alert") {
-        effectiveAudio = Math.max(effectiveAudio, 0.36 + 0.28 * Math.abs(Math.sin(t * 6.0)));
-      } else if (state === "celebrate") {
-        effectiveAudio = Math.max(effectiveAudio, 0.44 + 0.24 * Math.sin(t * 9.5));
-      } else if (state === "thinking" || state === "scanning") {
-        effectiveAudio = Math.max(effectiveAudio, 0.16 + 0.08 * Math.sin(t * 4.5));
-      } else if (state === "sleeping") {
-        effectiveAudio = 0;
+      const clampedInputAudio = Math.max(0, Math.min(1, audioLevel));
+      const isRomSpeaking = state === "speaking" || state === "on_call";
+      const isThinking = state === "thinking" || state === "scanning";
+      const isSleeping = state === "sleeping";
+
+      // STRICT SEPARATION:
+      // - `romSpeechTarget` drives Kibo's MOUTH and speaking bounce ONLY when Rom is talking!
+      // - `userListenTarget` drives attentive halo pulse & eye perk when the USER is talking (mouth stays closed!).
+      let romSpeechTarget = 0;
+      let userListenTarget = 0;
+
+      if (isRomSpeaking) {
+        // Use real Piper RMS envelope when present, seamlessly supplemented by natural syllable rhythm
+        const syllableWave =
+          0.22 +
+          0.34 * Math.abs(Math.sin(t * 9.8)) * (0.62 + 0.38 * Math.sin(t * 4.3 + 0.7)) +
+          0.14 * Math.abs(Math.sin(t * 15.6 + 1.4));
+        romSpeechTarget =
+          clampedInputAudio >= 0.07
+            ? Math.min(1, clampedInputAudio * 0.85 + syllableWave * 0.25)
+            : syllableWave;
+      } else if (!isSleeping) {
+        userListenTarget = clampedInputAudio;
+        if (state === "alert") {
+          userListenTarget = Math.max(userListenTarget, 0.42 + 0.24 * Math.abs(Math.sin(t * 6.0)));
+        } else if (state === "celebrate") {
+          userListenTarget = Math.max(userListenTarget, 0.48 + 0.22 * Math.sin(t * 9.0));
+        } else if (isThinking) {
+          userListenTarget = Math.max(userListenTarget, 0.22 + 0.10 * Math.sin(t * 4.2));
+        }
       }
 
-      smoothAudio += (effectiveAudio - smoothAudio) * Math.min(1, dt * 13);
+      smoothRomSpeech += (romSpeechTarget - smoothRomSpeech) * Math.min(1, dt * 16);
+      smoothUserListen += (userListenTarget - smoothUserListen) * Math.min(1, dt * 11);
+      const totalEnergy = Math.max(smoothRomSpeech, smoothUserListen);
+
       smoothLookX += (lookX - smoothLookX) * Math.min(1, dt * 7);
       smoothLookY += (lookY - smoothLookY) * Math.min(1, dt * 7);
 
-      // 4 Calm Matte Ceramic Palettes (true sRGB after colorspace_fragment)
-      const palettes: Record<OrbColorPreset, [number, number, number]> = {
-        cyan: [0x566368, 0x7ca396, 0xb5d6ca],   // Charcoal Sage (Concept B signature)
-        mint: [0x4d6962, 0x84b8a5, 0xbce0d2],   // Soft Moss
-        gold: [0x6e6054, 0xb39778, 0xe6d3b3],   // Warm Clay
-        violet: [0x5d586e, 0x8e85ab, 0xc7c0e0], // Dusk Stone
+      // 4 Rich Luxury Matte Stoneware Ceramic Palettes [crown, mid, base, halo]
+      const palettes: Record<OrbColorPreset, [number, number, number, number]> = {
+        // Default: Concept B Signature — Warm Espresso-Taupe Ceramic + Luminous Sage-Cream Halo
+        cyan: [0x78736b, 0x4c4842, 0x2b2825, 0xc9d6be],
+        // Eucalyptus Sage Ceramic + Mint Mist Halo
+        mint: [0x5d726a, 0x3b4d47, 0x222e2a, 0xbcded1],
+        // Warm Terracotta Clay Ceramic + Champagne Sand Halo
+        gold: [0x826a59, 0x574539, 0x342821, 0xe8d4b2],
+        // Dusk Slate Ceramic + Soft Lavender Mist Halo
+        violet: [0x686178, 0x454054, 0x292634, 0xd0caea],
       };
-      const [pTop, pBot, pRim] = palettes[palette] ?? palettes.cyan;
+      const [pCrown, pMid, pBase, pHalo] = palettes[palette] ?? palettes.cyan;
 
       if (state === "alert" || state === "on_hold") {
-        targetTop.setHex(0x6c5945);
-        targetBottom.setHex(0xc49558);
-        targetRim.setHex(0xf0d29c);
-      } else if (state === "thinking" || state === "scanning") {
-        targetTop.setHex(0x4e5f73);
-        targetBottom.setHex(0x7293b5);
-        targetRim.setHex(0xb4cde6);
-      } else if (state === "sleeping") {
-        targetTop.setHex(0x444e54);
-        targetBottom.setHex(0x5a6e6b);
-        targetRim.setHex(0x879e99);
+        targetCrown.setHex(0x8a6d4f);
+        targetMid.setHex(0x5e4934);
+        targetBase.setHex(0x382a1e);
+        targetHalo.setHex(0xf2d39b);
+      } else if (isThinking) {
+        targetCrown.setHex(0x637382);
+        targetMid.setHex(0x3f4c59);
+        targetBase.setHex(0x242d36);
+        targetHalo.setHex(0xc2d8ec);
+      } else if (isSleeping) {
+        targetCrown.setHex(0x5b5853);
+        targetMid.setHex(0x3a3834);
+        targetBase.setHex(0x211f1d);
+        targetHalo.setHex(0x9da896);
       } else {
-        targetTop.setHex(pTop);
-        targetBottom.setHex(pBot);
-        targetRim.setHex(pRim);
+        targetCrown.setHex(pCrown);
+        targetMid.setHex(pMid);
+        targetBase.setHex(pBase);
+        targetHalo.setHex(pHalo);
       }
 
       const cLerp = Math.min(1, dt * 5.0);
-      pebbleUniforms.uColorTop.value.lerp(targetTop, cLerp);
-      pebbleUniforms.uColorBottom.value.lerp(targetBottom, cLerp);
-      pebbleUniforms.uColorRim.value.lerp(targetRim, cLerp);
-      pebbleUniforms.uAudio.value = smoothAudio;
+      pebbleUniforms.uColorCrown.value.lerp(targetCrown, cLerp);
+      pebbleUniforms.uColorMid.value.lerp(targetMid, cLerp);
+      pebbleUniforms.uColorBase.value.lerp(targetBase, cLerp);
+      pebbleUniforms.uColorHalo.value.lerp(targetHalo, cLerp);
+      pebbleUniforms.uHaloEnergy.value = totalEnergy;
+      pebbleUniforms.uEyeGlowStrength.value = isSleeping ? 0.35 : 0.95 + totalEnergy * 0.25;
 
-      // Calm breathing bob & subtle conversational bounce
-      const breathFreq = state === "sleeping" ? 1.2 : 2.1;
-      const breathY = Math.sin(t * breathFreq) * (state === "sleeping" ? 0.025 : 0.045);
+      // Calm breathing bob & subtle conversational bounce ONLY when Rom talks
+      const breathFreq = isSleeping ? 1.15 : 2.0;
+      const breathY = Math.sin(t * breathFreq) * (isSleeping ? 0.022 : 0.036);
       const talkBounce =
-        state === "speaking" || state === "celebrate"
-          ? Math.abs(Math.sin(t * 7.2)) * smoothAudio * 0.055
+        isRomSpeaking || state === "celebrate"
+          ? Math.abs(Math.sin(t * 7.6)) * smoothRomSpeech * 0.048
           : 0;
       const trickHop =
         activeTrick?.trick === "dance"
-          ? Math.abs(Math.sin(activeTrick.progress * Math.PI * 3)) * 0.14
+          ? Math.abs(Math.sin(activeTrick.progress * Math.PI * 3)) * 0.13
           : activeTrick?.trick === "stretch"
-            ? Math.sin(activeTrick.progress * Math.PI) * 0.08
+            ? Math.sin(activeTrick.progress * Math.PI) * 0.07
             : 0;
 
       bodyPivot.position.y = breathY + talkBounce + trickHop;
@@ -303,39 +521,38 @@ export function createKiboPebble(): KiboPebbleHandle {
       let sy = 1.0;
       if (activeTrick?.trick === "stretch") {
         const p = Math.sin(activeTrick.progress * Math.PI);
-        sx = 1.0 - p * 0.10;
-        sy = 1.0 + p * 0.14;
+        sx = 1.0 - p * 0.09;
+        sy = 1.0 + p * 0.13;
       } else {
-        const pulse = smoothAudio * 0.045;
-        sx = 1.0 + pulse * 0.65;
-        sy = 1.0 + pulse * 0.35 + Math.sin(t * breathFreq) * 0.015;
+        const pulse = smoothRomSpeech * 0.038 + smoothUserListen * 0.015;
+        sx = 1.0 + pulse * 0.6;
+        sy = 1.0 + pulse * 0.35 + Math.sin(t * breathFreq) * 0.012;
       }
       bodyPivot.scale.set(sx, sy, 1.0);
 
-      // Gentle cursor tracking tilt + thinking curiosity tilt + spin trick
-      const baseTiltZ =
-        state === "thinking" || state === "scanning"
-          ? 0.12 + Math.sin(t * 2.0) * 0.04
-          : activeTrick?.trick === "dance"
-            ? Math.sin(activeTrick.progress * Math.PI * 4) * 0.22
-            : -smoothLookX * 0.08;
+      // Attentive head tilt when user talks or Rom thinks; gentle nod while Rom talks
+      const listenTilt = smoothUserListen > 0.08 ? 0.075 * smoothUserListen : 0;
+      const baseTiltZ = isThinking
+        ? 0.11 + Math.sin(t * 2.0) * 0.035
+        : activeTrick?.trick === "dance"
+          ? Math.sin(activeTrick.progress * Math.PI * 4) * 0.20
+          : -smoothLookX * 0.07 + listenTilt;
       const spinY =
         activeTrick?.trick === "spin360"
           ? activeTrick.progress * Math.PI * 2
           : 0;
-      const talkNodX =
-        state === "speaking" ? Math.sin(t * 6.5) * smoothAudio * 0.07 : 0;
+      const talkNodX = isRomSpeaking ? Math.sin(t * 6.8) * smoothRomSpeech * 0.065 : 0;
 
-      bodyPivot.rotation.y = smoothLookX * 0.34 + spinY;
-      bodyPivot.rotation.x = smoothLookY * 0.22 + talkNodX;
+      bodyPivot.rotation.y = smoothLookX * 0.30 + spinY;
+      bodyPivot.rotation.x = smoothLookY * 0.20 + talkNodX;
       bodyPivot.rotation.z = baseTiltZ;
 
-      // Shadow gently follows bob height
-      const shadowScale = 1.72 - bodyPivot.position.y * 0.65;
-      shadowSprite.scale.set(shadowScale, shadowScale * 0.32, 1);
+      // Shadow follows bob height
+      const shadowScale = 1.78 - bodyPivot.position.y * 0.55;
+      shadowSprite.scale.set(shadowScale, shadowScale * 0.35, 1);
 
       // Natural randomized blinking
-      if (t >= nextBlinkAt && state !== "sleeping") {
+      if (t >= nextBlinkAt && !isSleeping) {
         blinkPhase = 1.0;
         const doubleBlink = Math.random() < 0.18;
         nextBlinkAt = t + (doubleBlink ? 0.28 : 2.8 + Math.random() * 2.8);
@@ -345,51 +562,81 @@ export function createKiboPebble(): KiboPebbleHandle {
       }
       const blinkSquash = blinkPhase > 0 ? 1.0 - Math.sin(blinkPhase * Math.PI) * 0.90 : 1.0;
 
-      // Eye position & expressive shape per state
-      const eyeOffsetX =
-        state === "thinking" || state === "scanning"
-          ? Math.sin(t * 1.9) * 0.055
-          : smoothLookX * 0.085;
-      const eyeOffsetY =
-        state === "thinking" || state === "scanning"
-          ? 0.055
-          : -smoothLookY * 0.055;
+      // Eye tracking position + synced ceramic face glow bounce
+      const eyeOffsetX = isThinking
+        ? Math.sin(t * 1.9) * 0.05
+        : smoothLookX * 0.075;
+      const eyeOffsetY = isThinking
+        ? 0.045
+        : -smoothLookY * 0.048;
 
-      faceGroup.position.set(eyeOffsetX, 0.03 + eyeOffsetY, 0.668);
+      faceGroup.position.set(eyeOffsetX, 0.015 + eyeOffsetY, 0.615);
+      pebbleUniforms.uEyeOffset.value.set(eyeOffsetX, eyeOffsetY);
 
-      const eyeScaleY =
-        state === "sleeping"
-          ? 0.14
-          : state === "celebrate"
-            ? 0.55
-            : (1.0 + smoothAudio * 0.14) * blinkSquash;
-      const eyeScaleX = state === "sleeping" ? 1.25 : 1.0 + (1.0 - blinkSquash) * 0.16;
+      const eyePerk = smoothUserListen * 0.12 + smoothRomSpeech * 0.08;
+      const eyeScaleY = isSleeping
+        ? 0.14
+        : state === "celebrate"
+          ? 0.56
+          : (1.0 + eyePerk) * blinkSquash;
+      const eyeScaleX = isSleeping ? 1.24 : 1.0 + (1.0 - blinkSquash) * 0.15;
 
-      leftEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY), 0.42);
-      rightEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY), 0.42);
-      eyeMat.opacity = state === "sleeping" ? 0.62 : 0.96;
+      leftEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY), 0.44);
+      rightEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY), 0.44);
+      leftEyeShadow.scale.set(0.24 * eyeScaleX, 0.36 * Math.max(0.2, eyeScaleY), 1);
+      rightEyeShadow.scale.set(0.24 * eyeScaleX, 0.36 * Math.max(0.2, eyeScaleY), 1);
+      eyeUniforms.uOpacity.value = isSleeping ? 0.62 : 0.99;
+      leftEyeShadowMat.opacity = isSleeping ? 0.22 : 0.55;
+      rightEyeShadowMat.opacity = isSleeping ? 0.22 : 0.55;
 
-      // Subtle warm-cream voice indicator below eyes while talking
-      const speakingVisible = state === "speaking" || state === "on_call" || smoothAudio > 0.14;
-      const targetDotOpacity = speakingVisible && state !== "sleeping" ? Math.min(0.85, smoothAudio * 1.2) : 0.0;
-      voiceDotMat.opacity += (targetDotOpacity - voiceDotMat.opacity) * Math.min(1, dt * 12);
-      const dotW = 0.65 + smoothAudio * 1.15;
-      const dotH = 0.75 + smoothAudio * 0.55;
-      voiceDot.scale.set(dotH, dotW, 0.45);
+      // MOUTH: STRICTLY ONLY animates when ROM IS SPEAKING (`isRomSpeaking`)!
+      // Stays completely closed (opacity = 0) while idle or while the USER is talking!
+      const targetMouthOpacity = isRomSpeaking && !isSleeping ? 0.95 : 0.0;
+      mouthUniforms.uOpacity.value +=
+        (targetMouthOpacity - mouthUniforms.uOpacity.value) * Math.min(1, dt * 15);
+      mouthShadowMat.opacity = mouthUniforms.uOpacity.value * 0.45;
 
-      // Matte concentric acoustic rings pulse smoothly outward behind Kibo when active
-      const activeRings = smoothAudio > 0.05 || state === "speaking" || state === "thinking" || state === "alert";
-      const ringSpeed = state === "speaking" ? 0.55 + smoothAudio * 0.65 : 0.35;
+      // Capsule is rotated 90° around Z: local X = vertical mouth opening, local Y = horizontal mouth width
+      const mouthOpen = 0.55 + smoothRomSpeech * 1.35;
+      const mouthWide = 0.72 + smoothRomSpeech * 0.68 + Math.sin(t * 11.4) * 0.12 * smoothRomSpeech;
+      voiceMouth.scale.set(mouthOpen, Math.max(0.55, mouthWide), 0.42);
+      mouthShadow.scale.set(0.22 * mouthWide, 0.11 * mouthOpen, 1);
+
+      // Soft radial sage/ceramic aura bloom behind Kibo
+      auraMat.color.copy(pebbleUniforms.uColorHalo.value);
+      const auraBreath = Math.sin(t * 1.8) * 0.035;
+      const auraScale = 2.38 + auraBreath + totalEnergy * 0.16;
+      auraSprite.scale.set(auraScale, auraScale, 1);
+      auraMat.opacity = isSleeping ? 0.36 : Math.min(0.90, 0.68 + totalEnergy * 0.22);
+
+      // Delicate concentric acoustic rings behind Kibo (calm studio rings at idle, expanding ripples when active)
+      const isActiveWave = isRomSpeaking || smoothUserListen > 0.06 || isThinking || state === "alert";
+      const ringSpeed = isRomSpeaking
+        ? 0.52 + smoothRomSpeech * 0.58
+        : smoothUserListen > 0.06
+          ? 0.38 + smoothUserListen * 0.36
+          : 0.12;
       ringClock += dt * ringSpeed;
 
-      for (const ring of waveRings) {
-        const p = (ringClock + ring.phase) % 1.0;
-        const radiusScale = 0.86 + p * (0.36 + smoothAudio * 0.20);
-        ring.mesh.scale.setScalar(radiusScale);
-        ring.mat.color.copy(pebbleUniforms.uColorRim.value);
-        const env = Math.sin(p * Math.PI);
-        const peakOpacity = activeRings ? Math.min(0.42, 0.14 + smoothAudio * 0.34) : 0.05;
-        ring.mat.opacity = env * peakOpacity;
+      for (let i = 0; i < waveRings.length; i++) {
+        const ring = waveRings[i];
+        ring.mat.color.copy(pebbleUniforms.uColorHalo.value);
+
+        if (isActiveWave) {
+          const p = (ringClock + ring.phase) % 1.0;
+          const radiusScale = 0.88 + p * (0.44 + totalEnergy * 0.08);
+          ring.mesh.scale.setScalar(radiusScale);
+          // Smooth bell fade so rings vanish cleanly well before canvas border (zero edge clipping)
+          const env = Math.sin(p * Math.PI);
+          const peak = Math.min(0.52, 0.22 + totalEnergy * 0.32);
+          ring.mat.opacity = env * peak;
+        } else {
+          // Calm concentric studio rings matching Concept B aesthetic
+          const gentleBreath = Math.sin(t * 1.4 - i * 0.9) * 0.018;
+          ring.mesh.scale.setScalar(ring.baseScale + gentleBreath);
+          const idleAlpha = isSleeping ? [0.10, 0.06, 0.03][i] : [0.30, 0.19, 0.10][i];
+          ring.mat.opacity = idleAlpha;
+        }
       }
     },
     dispose() {

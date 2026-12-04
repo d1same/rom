@@ -11,10 +11,10 @@ export interface SkinMeta {
 }
 
 export const ORB_COLOR_PRESETS: { id: OrbColorPreset; name: string; swatch: string }[] = [
-  { id: "cyan", name: "Charcoal Sage", swatch: "#5c776e" },
-  { id: "mint", name: "Soft Moss", swatch: "#679383" },
-  { id: "gold", name: "Warm Clay", swatch: "#8b745a" },
-  { id: "violet", name: "Dusk Stone", swatch: "#6d6584" },
+  { id: "cyan", name: "Studio Stone", swatch: "#5d5851" },
+  { id: "mint", name: "Sage Ceramic", swatch: "#4a6159" },
+  { id: "gold", name: "Warm Clay", swatch: "#705949" },
+  { id: "violet", name: "Dusk Slate", swatch: "#57506b" },
 ];
 
 export const SKIN_REGISTRY: SkinMeta[] = [

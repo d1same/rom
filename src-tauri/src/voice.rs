@@ -577,8 +577,15 @@ fn play_single_sentence(app: &AppHandle, clean: &str, speed: f32, preset: &str) 
             if let Ok(mut slot) = speech_slot().lock() {
                 *slot = Some(child);
             }
+            let started = Instant::now();
             loop {
-                std::thread::sleep(Duration::from_millis(75));
+                let sec = started.elapsed().as_secs_f32();
+                let synth_lvl = (0.28
+                    + 0.34 * (sec * 9.5).sin().abs()
+                    + 0.16 * (sec * 15.2 + 0.8).sin().abs())
+                .clamp(0.0, 1.0);
+                let _ = app.emit("rom://audio-level", synth_lvl);
+                std::thread::sleep(Duration::from_millis(55));
                 let finished = if let Ok(mut slot) = speech_slot().lock() {
                     match slot.as_mut() {
                         Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
@@ -591,6 +598,7 @@ fn play_single_sentence(app: &AppHandle, clean: &str, speed: f32, preset: &str) 
                     if let Ok(mut slot) = speech_slot().lock() {
                         *slot = None;
                     }
+                    let _ = app.emit("rom://audio-level", 0.0_f32);
                     break;
                 }
             }

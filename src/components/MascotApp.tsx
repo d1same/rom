@@ -64,6 +64,7 @@ export const MascotApp: React.FC = () => {
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
   const settingsRef = useRef<RomSettings>(DEFAULT_SETTINGS);
+  const mascotStateRef = useRef<MascotState>("idle");
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const winSpeechRef = useRef<WindowsSpeechController | null>(null);
@@ -83,6 +84,10 @@ export const MascotApp: React.FC = () => {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    mascotStateRef.current = mascotState;
+  }, [mascotState]);
 
   const flashNotice = useCallback((msg: string) => {
     setVoiceNotice(msg);
@@ -162,16 +167,22 @@ export const MascotApp: React.FC = () => {
               { role: "user", text: safeInput },
               { role: "rom", text: result.answer.trim() },
             ];
+            setMascotState("speaking");
             setVoicePhase("speaking");
             void speakText(result.answer.trim());
           }
         } catch (err) {
           setVoiceNotice(null);
+          setMascotState("speaking");
+          setVoicePhase("speaking");
           void speakText(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
-          if (liveSessionRef.current) setVoicePhase("listening");
-          else {
+          if (mascotStateRef.current === "speaking") {
+            setVoicePhase("speaking");
+          } else if (liveSessionRef.current) {
+            setVoicePhase("listening");
+          } else {
             setVoicePhase("off");
             void setBackendMascotState("idle", 0);
           }
@@ -365,6 +376,7 @@ export const MascotApp: React.FC = () => {
           if (ev.requestId === reqId && ev.delta) {
             speechBuf.push(ev.delta);
             if (speechBuf.hasSpoken()) {
+              setMascotState("speaking");
               setVoicePhase("speaking");
             }
           }
@@ -388,6 +400,8 @@ export const MascotApp: React.FC = () => {
             { role: "rom", text: trimmedReply },
           ];
           if (!speechBuf.hasSpoken()) {
+            setMascotState("speaking");
+            setVoicePhase("speaking");
             void speakText(trimmedReply);
           }
         }
@@ -395,12 +409,16 @@ export const MascotApp: React.FC = () => {
         const msg = err instanceof Error ? err.message : String(err);
         flashNotice("Local AI busy or not set up");
         if (msg.toLowerCase().includes("not installed") || msg.toLowerCase().includes("setup")) {
+          setMascotState("speaking");
+          setVoicePhase("speaking");
           void speakText("My local AI is still setting up. Open Settings to check progress.");
         }
       } finally {
         unlistenChunk();
         replyingRef.current = false;
-        if (liveSessionRef.current) {
+        if (mascotStateRef.current === "speaking" || speechBuf.hasSpoken()) {
+          setVoicePhase("speaking");
+        } else if (liveSessionRef.current) {
           setVoicePhase("listening");
         } else {
           setVoicePhase("off");
