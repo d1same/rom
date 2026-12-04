@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -32,6 +32,64 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
 fn unsupported_thinking_models() -> &'static Mutex<HashSet<String>> {
     static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Tracks Google Gemini models that recently returned HTTP 429 so we automatically rotate
+/// to a sibling Gemini model's separate free-tier quota bucket for 35 seconds.
+fn rate_limited_models() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_model_rate_limited(model: &str) {
+    if let Ok(mut map) = rate_limited_models().lock() {
+        map.insert(model.to_string(), Instant::now() + Duration::from_secs(35));
+    }
+}
+
+fn is_model_rate_limited(model: &str) -> bool {
+    if let Ok(mut map) = rate_limited_models().lock() {
+        let now = Instant::now();
+        map.retain(|_, until| *until > now);
+        map.contains_key(model)
+    } else {
+        false
+    }
+}
+
+/// Builds a Google-Gemini-only candidate chain so an HTTP 429 on one model's free-tier bucket
+/// seamlessly rotates to Google's high-quota sibling models (e.g. Flash-Lite 30 RPM / 1500 RPD)
+/// without ever dropping back to Local AI.
+pub fn build_gemini_quota_chain(primary: &str) -> Vec<String> {
+    let siblings = [
+        primary,
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ];
+    let mut active: Vec<String> = Vec::new();
+    let mut cooled: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for m in siblings {
+        let trimmed = m.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        if is_model_rate_limited(trimmed) {
+            cooled.push(trimmed.to_string());
+        } else {
+            active.push(trimmed.to_string());
+        }
+    }
+    if active.is_empty() {
+        cooled
+    } else {
+        active.truncate(4);
+        active
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -325,7 +383,7 @@ pub async fn stream_gemini(
     if key.is_empty() {
         return Err("Google Gemini API key is not set. Add your free key in Settings -> Brain & Safety.".to_string());
     }
-    let model = validate_gemini_model(if model_raw.trim().is_empty() {
+    let primary_model = validate_gemini_model(if model_raw.trim().is_empty() {
         "gemini-3.8-flash"
     } else {
         model_raw
@@ -334,48 +392,26 @@ pub async fn stream_gemini(
     let is_fast_turn = request_id.starts_with("orb-voice-")
         || request_id.starts_with("agent-")
         || request_id.starts_with("locate-");
-    let max_tokens = if is_fast_turn { 512 } else { 960 };
+    let max_tokens = if is_fast_turn { 420 } else { 960 };
 
-    let skip_thinking_cfg = unsupported_thinking_models()
-        .lock()
-        .map(|s| s.contains(&model))
-        .unwrap_or(false);
-    let mut thinking_budget = if skip_thinking_cfg {
-        None
-    } else {
-        recommended_thinking_budget(&model)
-    };
-
-    let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
+    let candidates = build_gemini_quota_chain(&primary_model);
     let client = shared_http_client()?;
+    let mut selected_resp: Option<reqwest::Response> = None;
+    let mut last_err = String::new();
 
-    let mut resp = {
-        let body = build_gemini_body(
-            system_prompt,
-            user_prompt,
-            images_base64.as_deref(),
-            max_tokens,
-            thinking_budget,
-        );
-        client
-            .post(&url)
-            .header("x-goog-api-key", key)
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e))?
-    };
+    for model in candidates {
+        let skip_thinking_cfg = unsupported_thinking_models()
+            .lock()
+            .map(|s| s.contains(&model))
+            .unwrap_or(false);
+        let mut thinking_budget = if skip_thinking_cfg {
+            None
+        } else {
+            recommended_thinking_budget(&model)
+        };
 
-    // Self-healing retry if a specific model version rejects `thinkingConfig` with HTTP 400
-    if resp.status().as_u16() == 400 && thinking_budget.is_some() {
-        let err_body = resp.text().await.unwrap_or_default();
-        let low_err = err_body.to_ascii_lowercase();
-        if low_err.contains("thinking") || low_err.contains("budget") {
-            if let Ok(mut set) = unsupported_thinking_models().lock() {
-                set.insert(model.clone());
-            }
-            thinking_budget = None;
+        let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
+        let mut resp = {
             let body = build_gemini_body(
                 system_prompt,
                 user_prompt,
@@ -383,38 +419,92 @@ pub async fn stream_gemini(
                 max_tokens,
                 thinking_budget,
             );
-            resp = client
+            match client
                 .post(&url)
                 .header("x-goog-api-key", key)
                 .header("content-type", "application/json")
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e))?;
-        } else {
-            return Err(format!(
-                "Google Gemini HTTP 400: {}",
-                err_body.chars().take(180).collect::<String>()
-            ));
-        }
-    }
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
+                    continue;
+                }
+            }
+        };
 
-    let status = resp.status();
-    if !status.is_success() {
+        // Self-healing retry if a specific model version rejects `thinkingConfig` with HTTP 400
+        if resp.status().as_u16() == 400 && thinking_budget.is_some() {
+            let err_body = resp.text().await.unwrap_or_default();
+            let low_err = err_body.to_ascii_lowercase();
+            if low_err.contains("thinking") || low_err.contains("budget") {
+                if let Ok(mut set) = unsupported_thinking_models().lock() {
+                    set.insert(model.clone());
+                }
+                thinking_budget = None;
+                let body = build_gemini_body(
+                    system_prompt,
+                    user_prompt,
+                    images_base64.as_deref(),
+                    max_tokens,
+                    thinking_budget,
+                );
+                resp = match client
+                    .post(&url)
+                    .header("x-goog-api-key", key)
+                    .header("content-type", "application/json")
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
+                        continue;
+                    }
+                };
+            } else {
+                last_err = format!(
+                    "Google Gemini HTTP 400: {}",
+                    err_body.chars().take(180).collect::<String>()
+                );
+                continue;
+            }
+        }
+
+        let status = resp.status();
+        if status.is_success() {
+            selected_resp = Some(resp);
+            break;
+        }
+
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
         if code == 401 || code == 403 {
             return Err("Google Gemini rejected the API key. Double-check your free key in Settings -> Brain & Safety.".to_string());
         }
         if code == 429 {
-            return Err("Google Gemini free-tier rate limit reached for this minute. Wait a few seconds and try again.".to_string());
+            mark_model_rate_limited(&model);
+            last_err = "Google Gemini free-tier per-minute limit reached across all Flash buckets. Wait ~15 seconds or enable pay-as-you-go on your AI Studio key.".to_string();
+            continue;
         }
         if code == 404 {
-            return Err(format!("Gemini model '{}' was not found. Click Refresh Models in Settings -> Brain & Safety to pick an active model.", model));
+            last_err = format!("Gemini model '{}' was not found. Click Refresh Models in Settings -> Brain & Safety.", model);
+            continue;
         }
         let snippet: String = err_body.chars().take(180).collect();
-        return Err(format!("Google Gemini HTTP {}: {}", code, snippet));
+        last_err = format!("Google Gemini HTTP {}: {}", code, snippet);
     }
+
+    let Some(resp) = selected_resp else {
+        return Err(if last_err.is_empty() {
+            "Google Gemini request failed.".to_string()
+        } else {
+            last_err
+        });
+    };
 
     let mut full = String::new();
     let mut line_buf = String::new();
@@ -471,22 +561,21 @@ pub async fn transcribe_audio_with_gemini(
     if key.is_empty() {
         return Err("Gemini API key not configured.".to_string());
     }
-    // Prefer the fastest Flash model for audio transcription when user is on a heavy Pro/Hydrogen model,
-    // falling back cleanly to the user's selected Gemini model if needed.
+    // Always route lightweight voice STT to Google's highest-quota Flash-Lite bucket first
+    // (30 RPM / 1500 RPD!) so voice transcription doesn't burn the main model's per-minute quota!
     let preferred = validate_gemini_model(if model_raw.trim().is_empty() {
         "gemini-3.8-flash"
     } else {
         model_raw
     })?;
-    let candidates: Vec<String> = if preferred.to_ascii_lowercase().contains("flash") {
-        vec![preferred]
-    } else {
-        vec![
-            "gemini-2.5-flash-lite".to_string(),
-            "gemini-2.5-flash".to_string(),
-            preferred,
-        ]
-    };
+    let mut candidates: Vec<String> = vec![
+        "gemini-2.5-flash-lite".to_string(),
+        "gemini-2.0-flash".to_string(),
+        "gemini-2.5-flash".to_string(),
+    ];
+    if !candidates.iter().any(|c| c == &preferred) {
+        candidates.push(preferred);
+    }
 
     let client = shared_http_client()?;
     let clean_wav = wav_base64
@@ -707,5 +796,13 @@ mod tests {
         assert_eq!(recommended_thinking_budget("gemini-2.0-flash"), None);
         assert_eq!(detect_image_mime_and_clean("/9j/4AAQSkZJRg==").0, "image/jpeg");
         assert_eq!(detect_image_mime_and_clean("iVBORw0KGgo=").0, "image/png");
+    }
+
+    #[test]
+    fn builds_gemini_quota_chain_with_primary_first() {
+        let chain = build_gemini_quota_chain("gemini-3.8-flash");
+        assert_eq!(chain[0], "gemini-3.8-flash");
+        assert!(chain.contains(&"gemini-2.5-flash-lite".to_string()));
+        assert!(chain.len() <= 4);
     }
 }

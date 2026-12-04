@@ -542,8 +542,8 @@ pub fn inspect_desktop_awareness(
             if let Ok((rgba, black_frame)) = win32::capture_region_rgba(rx, ry, clamped_w, clamped_h) {
                 if !black_frame {
                     if include_vision {
-                        // Direct ~12ms WIC JPEG (~55KB vs ~1.5MB PNG) — 60x faster & saves ~1,000 OCR tokens!
-                        let max_w = if agent_fast_mode { 960 } else { 1024 };
+                        // Direct ~10ms WIC JPEG (~35KB in agent mode vs ~1.5MB PNG) — minimal vision tokens!
+                        let max_w = if agent_fast_mode { 800 } else { 1024 };
                         screen_image_base64 = win32::encode_rgba_fast_vision_base64(&rgba, max_w).ok();
                     } else if let Some(png_bytes) = encode_rgba_for_ocr_png(&rgba) {
                         if let Ok(txt) = ocr::recognize_png_bytes(&png_bytes) {
