@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { MascotState, OrbColorPreset, SkinId } from "../types/rom";
-import { StealthOrbSvg } from "./StealthOrbSvg";
+import { KiboPebbleSvg } from "./KiboPebbleSvg";
 import { Mascot3DCanvas, type MascotTrick } from "./Mascot3DCanvas";
 
 export type { MascotTrick };
@@ -88,7 +88,7 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
         />
       ) : (
         <div className="w-full h-full flex items-center justify-center">
-          <StealthOrbSvg state={state} alertCount={alertCount} lookX={look.x} lookY={look.y} />
+          <KiboPebbleSvg state={state} orbColor={orbColor} lookX={look.x} lookY={look.y} />
         </div>
       )}
 

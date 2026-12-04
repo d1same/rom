@@ -11,20 +11,20 @@ export interface SkinMeta {
 }
 
 export const ORB_COLOR_PRESETS: { id: OrbColorPreset; name: string; swatch: string }[] = [
-  { id: "cyan", name: "Matte Cyan", swatch: "#5aaeb9" },
-  { id: "mint", name: "Sage Mint", swatch: "#6ab89d" },
-  { id: "gold", name: "Warm Sand", swatch: "#cfa76b" },
-  { id: "violet", name: "Soft Violet", swatch: "#9480bd" },
+  { id: "cyan", name: "Charcoal Sage", swatch: "#5c776e" },
+  { id: "mint", name: "Soft Moss", swatch: "#679383" },
+  { id: "gold", name: "Warm Clay", swatch: "#8b745a" },
+  { id: "violet", name: "Dusk Stone", swatch: "#6d6584" },
 ];
 
 export const SKIN_REGISTRY: SkinMeta[] = [
   {
     id: "jarvis_orb",
-    name: "Rom Orb",
-    subtitle: "Audio-Reactive 3D Energy Orb",
-    vibe: "Holographic plasma orb that ripples as you and Rom speak",
-    accent: "#3ce8ff",
-    secondaryAccent: "#5ef2c0",
+    name: "Kibo Pebble",
+    subtitle: "Matte Ceramic Companion",
+    vibe: "Calm matte ceramic pebble with blinking eyes and soft soundwave rings",
+    accent: "#7da899",
+    secondaryAccent: "#f4eee0",
     packGroup: "core",
   },
 ];

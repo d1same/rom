@@ -119,7 +119,7 @@ export const QuickMenuApp: React.FC = () => {
           className="px-3 py-2 border-t flex items-center justify-between gap-2 shrink-0"
         >
           <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px] truncate">
-            Orb Color
+            Finish
           </span>
           <div className="flex items-center gap-2 shrink-0">
             {ORB_COLOR_PRESETS.map((preset) => {

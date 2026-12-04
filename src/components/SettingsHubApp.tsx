@@ -75,6 +75,7 @@ import {
   updateSettings,
 } from "../lib/tauriApi";
 import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
+import { listWindowsVoices, type WindowsVoiceOption } from "../lib/windowsVoice";
 import { ORB_COLOR_PRESETS } from "../skins/registry";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 import { ShortcutRecorder } from "./ui/ShortcutRecorder";
@@ -90,7 +91,7 @@ const NAV_ITEMS: { id: SimpleTab; label: string; icon: React.ReactNode }[] = [
   { id: "system", label: "System", icon: <Sliders className="w-4 h-4" strokeWidth={1.75} /> },
 ];
 
-const VOICE_OPTIONS: { id: VoicePreset; name: string; desc: string }[] = [
+const PIPER_VOICE_OPTIONS: { id: VoicePreset; name: string; desc: string }[] = [
   { id: "alan", name: "Alan", desc: "Calm British" },
   { id: "ryan", name: "Ryan", desc: "Natural American" },
   { id: "lessac", name: "Lessac", desc: "Warm Studio" },
@@ -113,6 +114,7 @@ export const SettingsHubApp: React.FC = () => {
   const [modelProgress, setModelProgress] = useState<ModelProgressEvent | null>(null);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [voiceProgress, setVoiceProgress] = useState<VoiceProgressEvent | null>(null);
+  const [winVoices, setWinVoices] = useState<WindowsVoiceOption[]>(() => listWindowsVoices());
   const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
   const [sttProgress, setSttProgress] = useState<SttProgressEvent | null>(null);
   const [activeContext, setActiveContext] = useState<ActiveWindowContext | null>(null);
@@ -252,8 +254,18 @@ export const SettingsHubApp: React.FC = () => {
       if (e.key === "Escape") void hideSettingsWindow();
     };
     window.addEventListener("keydown", onKeyDown);
+
+    const refreshWinVoices = () => setWinVoices(listWindowsVoices());
+    refreshWinVoices();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.addEventListener?.("voiceschanged", refreshWinVoices);
+    }
+
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", refreshWinVoices);
+      }
       for (const fn of unlisteners) fn();
     };
   }, [refreshDiagnostics, runUpdateCheck]);
@@ -405,13 +417,13 @@ export const SettingsHubApp: React.FC = () => {
             {tab === "general" && (
               <>
                 <div className="space-y-0.5">
-                  <h1 className="text-base font-semibold tracking-tight">Rom Orb &amp; Voice</h1>
+                  <h1 className="text-base font-semibold tracking-tight">Kibo &amp; Voice</h1>
                   <p style={{ color: "var(--rom-text-muted)" }} className="text-[11px]">
-                    One calm 3D presence with a realistic local neural voice.
+                    Matte ceramic companion with built-in Windows voice and direct click-to-talk.
                   </p>
                 </div>
 
-                {/* Live Audio-Reactive 3D Orb Card */}
+                {/* Live 3D Matte Kibo Pebble Card */}
                 <div className="rom-panel p-3.5 flex items-center gap-4">
                   <div
                     style={{
@@ -434,13 +446,13 @@ export const SettingsHubApp: React.FC = () => {
 
                   <div className="min-w-0 flex-1 space-y-2.5">
                     <div>
-                      <div className="text-xs font-semibold">Rom 3D Energy Orb</div>
+                      <div className="text-xs font-semibold">Kibo Matte Pebble</div>
                       <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        Ripples live as you and Rom talk. Drag to spin.
+                        Blinks, follows your cursor, and pulses matte soundwaves as you talk.
                       </p>
                     </div>
 
-                    {/* Orb Color Dots */}
+                    {/* Matte Ceramic Finish Swatches */}
                     <div className="flex items-center gap-2 flex-wrap">
                       {ORB_COLOR_PRESETS.map((preset) => {
                         const active = (settings.orbColor || "cyan") === preset.id;
@@ -481,12 +493,12 @@ export const SettingsHubApp: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          setPreviewTrick({ trick: "spin360", nonce: Date.now() });
-                          void triggerMascotTrick("spin360");
+                          setPreviewTrick({ trick: "dance", nonce: Date.now() });
+                          void triggerMascotTrick("dance");
                         }}
                         className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
                       >
-                        Pulse
+                        Bounce
                       </button>
                       <button
                         type="button"
@@ -500,7 +512,7 @@ export const SettingsHubApp: React.FC = () => {
                                 y: 0.45,
                                 radius: 48,
                                 label: "Rom HUD",
-                                color: "#3ce8ff",
+                                color: "#90b9aa",
                               },
                             ],
                           })
@@ -513,28 +525,22 @@ export const SettingsHubApp: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Natural Neural Voice Card */}
+                {/* Built-In Windows Voice + Optional Offline Neural Voice */}
                 <div className="rom-panel p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <div className="font-semibold text-xs flex items-center gap-2">
-                        <span>Natural Neural Voice</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
-                            voiceStatus?.neuralInstalled
-                              ? "bg-emerald-500/20 text-emerald-300"
-                              : "bg-amber-500/20 text-amber-300"
-                          }`}
-                        >
-                          {voiceStatus?.neuralInstalled
-                            ? "Neural Ready"
-                            : voiceStatus?.downloading || (voiceProgress && !voiceProgress.done)
-                              ? "Installing..."
-                              : "Auto-Install"}
+                        <span>Voice</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-semibold">
+                          {settings.voiceBackend === "neural_piper"
+                            ? voiceStatus?.neuralInstalled
+                              ? "Offline Neural Ready"
+                              : "Installing Neural..."
+                            : "Windows Built-In"}
                         </span>
                       </div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        Local Piper neural speech synced to the Orb — zero cloud fees.
+                        Uses your built-in Windows voices instantly — or switch to offline Piper neural anytime.
                       </div>
                     </div>
                     <input
@@ -545,35 +551,106 @@ export const SettingsHubApp: React.FC = () => {
                     />
                   </div>
 
-                  {/* 3 Realistic Voices */}
-                  <div className="grid grid-cols-3 gap-2">
-                    {VOICE_OPTIONS.map((v) => {
-                      const active = (settings.voicePreset || "alan") === v.id;
-                      return (
-                        <button
-                          key={v.id}
-                          type="button"
-                          onClick={() => void selectVoicePreset(v.id)}
-                          style={{
-                            backgroundColor: active
-                              ? "var(--rom-accent-soft)"
-                              : "var(--rom-bg-input)",
-                            borderColor: active ? "var(--rom-accent)" : "var(--rom-border)",
-                            color: active ? "var(--rom-accent)" : "var(--rom-text)",
-                          }}
-                          className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer hover:bg-[var(--rom-bg-hover)]"
-                        >
-                          <div className="font-semibold text-[11px]">{v.name}</div>
-                          <div
-                            style={{ color: "var(--rom-text-muted)" }}
-                            className="text-[9px]"
-                          >
-                            {v.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
+                  {/* Engine Selector */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void patch({ voiceBackend: "windows_native", voiceEnabled: true })}
+                      style={{
+                        backgroundColor:
+                          settings.voiceBackend !== "neural_piper"
+                            ? "var(--rom-accent-soft)"
+                            : "var(--rom-bg-input)",
+                        borderColor:
+                          settings.voiceBackend !== "neural_piper"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-border)",
+                        color:
+                          settings.voiceBackend !== "neural_piper"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-text)",
+                      }}
+                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
+                    >
+                      <div className="font-semibold text-[11px]">Windows Built-In</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                        Instant · 0 MB download
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void selectVoicePreset(
+                        settings.voicePreset === "ryan" || settings.voicePreset === "lessac"
+                          ? settings.voicePreset
+                          : "alan"
+                      )}
+                      style={{
+                        backgroundColor:
+                          settings.voiceBackend === "neural_piper"
+                            ? "var(--rom-accent-soft)"
+                            : "var(--rom-bg-input)",
+                        borderColor:
+                          settings.voiceBackend === "neural_piper"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-border)",
+                        color:
+                          settings.voiceBackend === "neural_piper"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-text)",
+                      }}
+                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
+                    >
+                      <div className="font-semibold text-[11px]">Offline Neural (Piper)</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                        Human-like local ONNX (~60 MB)
+                      </div>
+                    </button>
                   </div>
+
+                  {/* Installed Windows Voices Picker OR Piper Voice Picker */}
+                  {settings.voiceBackend !== "neural_piper" ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="font-medium text-[11px]">Windows Voice</span>
+                      <select
+                        value={settings.voicePreset || "auto"}
+                        onChange={(e) => void patch({ voicePreset: e.target.value })}
+                        className="rom-input px-2.5 py-1 text-[11px] max-w-[260px]"
+                      >
+                        <option value="auto">Auto (Best installed Windows voice)</option>
+                        {winVoices.map((v) => (
+                          <option key={v.name} value={v.name}>
+                            {v.label} ({v.lang}){v.isNatural ? " · Natural" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-3 gap-2">
+                      {PIPER_VOICE_OPTIONS.map((v) => {
+                        const active = (settings.voicePreset || "alan") === v.id;
+                        return (
+                          <button
+                            key={v.id}
+                            type="button"
+                            onClick={() => void selectVoicePreset(v.id)}
+                            style={{
+                              backgroundColor: active
+                                ? "var(--rom-accent-soft)"
+                                : "var(--rom-bg-input)",
+                              borderColor: active ? "var(--rom-accent)" : "var(--rom-border)",
+                              color: active ? "var(--rom-accent)" : "var(--rom-text)",
+                            }}
+                            className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer hover:bg-[var(--rom-bg-hover)]"
+                          >
+                            <div className="font-semibold text-[11px]">{v.name}</div>
+                            <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                              {v.desc}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {voiceProgress && !voiceProgress.done && (
                     <div className="space-y-1">
@@ -598,9 +675,9 @@ export const SettingsHubApp: React.FC = () => {
 
                   <label className="flex items-center justify-between gap-3 cursor-pointer pt-1 border-t border-[var(--rom-border)]">
                     <div>
-                      <div className="font-medium text-[11px]">Click Orb to Talk Directly</div>
+                      <div className="font-medium text-[11px]">Click Kibo to Talk Directly</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        Just click the Orb and speak — no chat box or typing required.
+                        Click the pebble and speak right away — no chat box or typing required.
                       </div>
                     </div>
                     <input
@@ -626,7 +703,7 @@ export const SettingsHubApp: React.FC = () => {
                 <div className="rom-panel p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-4">
                     <span className="font-medium text-[11px]">
-                      Orb Size ({settings.mascotSize}px)
+                      Pebble Size ({settings.mascotSize}px)
                     </span>
                     <input
                       type="range"

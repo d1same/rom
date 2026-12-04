@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import * as THREE from "three";
 import type { MascotState, OrbColorPreset } from "../types/rom";
-import { createJarvisOrb } from "./mascot3d/jarvisOrb";
+import { createKiboPebble } from "./mascot3d/kiboPebble";
 
 export type MascotTrick = "spin360" | "flip360" | "stretch" | "peek" | "dance";
 
@@ -72,18 +72,17 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
     renderer.setPixelRatio(dpr);
     renderer.setSize(size, size);
     renderer.setClearColor(0x000000, 0);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.1;
+    renderer.toneMapping = THREE.NoToneMapping;
     container.replaceChildren(renderer.domElement);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 50);
-    camera.position.set(0, 0.08, 4.75);
+    const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
+    camera.position.set(0, 0.04, 4.9);
     camera.lookAt(0, 0, 0);
 
     const pivot = new THREE.Group();
-    const orb = createJarvisOrb();
-    pivot.add(orb.group);
+    const pebble = createKiboPebble();
+    pivot.add(pebble.group);
     scene.add(pivot);
 
     let smoothYaw = 0;
@@ -102,49 +101,45 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       const { state: st, orbColor: colorPreset, lookX: lx, lookY: ly, audioLevel: liveAudio } =
         propsRef.current;
 
-      const targetYaw = (st === "sleeping" ? 0 : lx * 0.78) + userOrbitYawRef.current;
-      const targetPitch = st === "sleeping" ? 0.08 : ly * 0.28;
+      const targetYaw = (st === "sleeping" ? 0 : lx * 0.18) + userOrbitYawRef.current;
+      const targetPitch = st === "sleeping" ? 0.04 : ly * 0.10;
       smoothYaw += (targetYaw - smoothYaw) * 0.12;
       smoothPitch += (targetPitch - smoothPitch) * 0.12;
       smoothEyeX += (lx - smoothEyeX) * 0.16;
       smoothEyeY += (ly - smoothEyeY) * 0.16;
 
-      let posY = Math.sin(t * 2.1) * 0.07;
+      let posY = 0;
       let extraYaw = 0;
       let extraPitch = 0;
       let scale = 1;
 
       if (st === "alert") {
-        posY = Math.abs(Math.sin(t * 5.6)) * 0.18;
+        posY = Math.abs(Math.sin(t * 5.2)) * 0.10;
       } else if (st === "celebrate") {
-        extraYaw = (t * 3.4) % (Math.PI * 2);
-        posY = Math.abs(Math.sin(t * 4.2)) * 0.16;
+        posY = Math.abs(Math.sin(t * 4.5)) * 0.14;
       } else if (st === "sleeping") {
-        posY = -0.06 + Math.sin(t * 1.2) * 0.025;
+        posY = -0.05;
       }
 
       let activeTrick: { trick: MascotTrick; progress: number } | null = null;
       if (trickRef.current) {
         const elapsed = (now - trickRef.current.start) * 0.001;
         const tr = trickRef.current.trick;
-        const dur = tr === "dance" ? 1.5 : 1.1;
+        const dur = tr === "dance" ? 1.4 : 1.05;
         if (elapsed >= dur) {
           trickRef.current = null;
         } else {
           const p = elapsed / dur;
           activeTrick = { trick: tr, progress: p };
           const ease = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
-          if (tr === "spin360") extraYaw += ease * Math.PI * 2;
-          else if (tr === "flip360") extraPitch -= ease * Math.PI * 2;
-          else if (tr === "stretch") scale *= 1 + Math.sin(p * Math.PI) * 0.16;
-          else if (tr === "dance") posY += Math.abs(Math.sin(p * Math.PI * 4)) * 0.18;
+          if (tr === "flip360") extraPitch -= ease * Math.PI * 2;
         }
       }
 
       if (squishStartRef.current > 0) {
         const se = (now - squishStartRef.current) * 0.001;
-        if (se < 0.36) {
-          scale *= 1 + Math.exp(-se * 10) * Math.sin(se * 26) * 0.12;
+        if (se < 0.34) {
+          scale *= 1 + Math.exp(-se * 11) * Math.sin(se * 24) * 0.09;
         } else {
           squishStartRef.current = 0;
         }
@@ -154,7 +149,7 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       pivot.rotation.set(smoothPitch + extraPitch, smoothYaw + extraYaw, 0);
       pivot.scale.setScalar(scale);
 
-      orb.update(dt, t, st, liveAudio, colorPreset, smoothEyeX, smoothEyeY, activeTrick);
+      pebble.update(dt, t, st, liveAudio, colorPreset, smoothEyeX, smoothEyeY, activeTrick);
       renderer.render(scene, camera);
     };
 
@@ -162,7 +157,7 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      orb.dispose();
+      pebble.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

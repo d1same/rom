@@ -14,7 +14,7 @@ export type SkinId = "jarvis_orb";
 
 export type OrbColorPreset = "cyan" | "mint" | "gold" | "violet";
 
-export type VoicePreset = "alan" | "ryan" | "lessac";
+export type VoicePreset = string;
 
 export type ThemeId =
   | "obsidian_sage"

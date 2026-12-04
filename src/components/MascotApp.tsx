@@ -21,6 +21,7 @@ import {
 } from "../lib/tauriApi";
 import { LocalLiveVoiceSession } from "../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../lib/speechStream";
+import { WindowsSpeechController, type WindowsSpeakPayload } from "../lib/windowsVoice";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 
@@ -44,6 +45,7 @@ export const MascotApp: React.FC = () => {
   const settingsRef = useRef<RomSettings>(DEFAULT_SETTINGS);
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
+  const winSpeechRef = useRef<WindowsSpeechController | null>(null);
   const voiceHistoryRef = useRef<VoiceTurn[]>([]);
   const replyingRef = useRef(false);
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
@@ -154,6 +156,7 @@ export const MascotApp: React.FC = () => {
   const stopDirectVoice = useCallback(() => {
     activeSpeechBufRef.current?.cancel();
     activeSpeechBufRef.current = null;
+    winSpeechRef.current?.stop();
     liveSessionRef.current?.stop();
     liveSessionRef.current = null;
     replyingRef.current = false;
@@ -188,6 +191,7 @@ export const MascotApp: React.FC = () => {
       },
       onBargeIn: () => {
         activeSpeechBufRef.current?.cancel();
+        winSpeechRef.current?.stop();
       },
       onUtterance: (transcript) => {
         void handleDirectUtterance(transcript);
@@ -212,10 +216,30 @@ export const MascotApp: React.FC = () => {
     void getSettings().then(setSettings);
     void getActiveAlertCount().then(setAlertCount);
 
+    const winSpeech = new WindowsSpeechController({
+      onSpeakingChange: (speaking) => {
+        if (speaking) {
+          setMascotState("speaking");
+          if (liveSessionRef.current) setVoicePhase("speaking");
+        } else {
+          setMascotState("idle");
+          if (liveSessionRef.current && !replyingRef.current) setVoicePhase("listening");
+        }
+      },
+      onLevelChange: (lvl) => setAudioLevel(lvl),
+    });
+    winSpeechRef.current = winSpeech;
+
     const unlisteners: Array<() => void> = [];
     void onRomEvent<RomSettings>("rom://settings-updated", setSettings).then((u) =>
       unlisteners.push(u)
     );
+    void onRomEvent<WindowsSpeakPayload>("rom://windows-speak", (payload) => {
+      winSpeech.speak(payload);
+    }).then((u) => unlisteners.push(u));
+    void onRomEvent<boolean>("rom://windows-speak-stop", () => {
+      winSpeech.stop();
+    }).then((u) => unlisteners.push(u));
     void onRomEvent<MascotState>("rom://mascot-state", (st) => {
       setMascotState(st);
       if (st === "speaking" && liveSessionRef.current) {
@@ -239,6 +263,8 @@ export const MascotApp: React.FC = () => {
     }).then((u) => unlisteners.push(u));
 
     return () => {
+      winSpeech.stop();
+      winSpeechRef.current = null;
       stopDirectVoice();
       for (const fn of unlisteners) fn();
     };

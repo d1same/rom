@@ -57,6 +57,15 @@ pub struct VoiceStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowsSpeakEvent {
+    pub text: String,
+    pub interrupt: bool,
+    pub voice_name: String,
+    pub speed: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VoiceProgressEvent {
     pub percent: u32,
     pub status: String,
@@ -321,13 +330,13 @@ pub async fn install_neural_voice(app: AppHandle, voice_id: String) -> Result<Vo
 pub fn spawn_neural_voice_bootstrap(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(6)).await;
-        let (enabled, preset) = app
+        let (enabled, backend, preset) = app
             .state::<AppState>()
             .settings
             .lock()
-            .map(|s| (s.voice_enabled, s.voice_preset.clone()))
-            .unwrap_or_else(|_| (true, "alan".to_string()));
-        if enabled && !is_neural_voice_ready(&preset) {
+            .map(|s| (s.voice_enabled, s.voice_backend.clone(), s.voice_preset.clone()))
+            .unwrap_or_else(|_| (true, "windows_native".to_string(), "auto".to_string()));
+        if enabled && backend == "neural_piper" && !is_neural_voice_ready(&preset) {
             let _ = install_neural_voice(app, preset).await;
         }
     });
@@ -338,6 +347,7 @@ pub fn stop_speaking(app: &AppHandle) {
     if let Ok(mut q) = speech_queue().lock() {
         q.clear();
     }
+    let _ = app.emit("rom://windows-speak-stop", true);
     if let Ok(mut guard) = speech_slot().lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -633,10 +643,16 @@ pub fn speak_queued(app: AppHandle, text: String) -> Result<String, String> {
         return Ok("empty".to_string());
     }
 
-    let (enabled, backend, auto_mute) = {
+    let (enabled, backend, auto_mute, preset, speed) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.voice_enabled, s.voice_backend.clone(), s.voice_auto_mute_on_call)
+        (
+            s.voice_enabled,
+            s.voice_backend.clone(),
+            s.voice_auto_mute_on_call,
+            s.voice_preset.clone(),
+            s.voice_speed,
+        )
     };
 
     if !enabled || backend == "off" {
@@ -645,6 +661,20 @@ pub fn speak_queued(app: AppHandle, text: String) -> Result<String, String> {
 
     if auto_mute && win32::is_call_audio_active() {
         return Ok("muted_on_call".to_string());
+    }
+
+    // Default: Windows Built-In Speech (instant ~5ms WebView2 speechSynthesis — zero downloads!)
+    if backend == "windows_native" {
+        let _ = app.emit(
+            "rom://windows-speak",
+            WindowsSpeakEvent {
+                text: clean,
+                interrupt: false,
+                voice_name: preset,
+                speed,
+            },
+        );
+        return Ok("windows_queued".to_string());
     }
 
     if let Ok(mut q) = speech_queue().lock() {
@@ -656,13 +686,45 @@ pub fn speak_queued(app: AppHandle, text: String) -> Result<String, String> {
     Ok("queued".to_string())
 }
 
-/// Speaks concise plain-English text locally on CPU using Piper Neural TTS (interrupting any
-/// prior speech cleanly).
+/// Speaks concise plain-English text (interrupting any prior speech cleanly).
 pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
     let clean = strip_markdown_for_speech(&text);
     if clean.is_empty() {
         return Ok("empty".to_string());
     }
+
+    let (enabled, backend, auto_mute, preset, speed) = {
+        let state = app.state::<AppState>();
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (
+            s.voice_enabled,
+            s.voice_backend.clone(),
+            s.voice_auto_mute_on_call,
+            s.voice_preset.clone(),
+            s.voice_speed,
+        )
+    };
+
+    if !enabled || backend == "off" {
+        return Ok("disabled".to_string());
+    }
+    if auto_mute && win32::is_call_audio_active() {
+        return Ok("muted_on_call".to_string());
+    }
+
+    if backend == "windows_native" {
+        let _ = app.emit(
+            "rom://windows-speak",
+            WindowsSpeakEvent {
+                text: clean,
+                interrupt: true,
+                voice_name: preset,
+                speed,
+            },
+        );
+        return Ok("windows_speaking".to_string());
+    }
+
     stop_speaking(&app);
     speak_queued(app, clean)
 }
