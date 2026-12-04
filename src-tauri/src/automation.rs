@@ -107,7 +107,7 @@ pub fn validate_action_policy(
 ) -> Result<(), String> {
     if !allow_actions {
         return Err(
-            "Desktop actions are OFF by default. Enable 'Allow Desktop Actions' in Settings → Safety & System first."
+            "Desktop actions are OFF by default. Enable 'Allow Click, Type & Scroll' in Settings → Brain & Safety first."
                 .to_string(),
         );
     }
@@ -229,27 +229,39 @@ fn execute_windows_input(
             let rx = req.x.unwrap_or(0.5);
             let ry = req.y.unwrap_or(0.5);
 
+            let (px, py) = resolve_screen_xy(app, rx, ry);
+            let (vx, vy, vw, vh) = win32::get_virtual_screen_bounds();
+            let norm_x = if vw > 0 {
+                ((px - vx) as f64 / vw as f64).clamp(0.01, 0.99)
+            } else {
+                0.5
+            };
+            let norm_y = if vh > 0 {
+                ((py - vy) as f64 / vh as f64).clamp(0.01, 0.99)
+            } else {
+                0.5
+            };
+
             // Flash a brief glowing JARVIS target ring before clicking so the user always sees it!
             let _ = win32::show_screen_overlay(
                 app,
                 win32::OverlayPayload {
                     items: vec![win32::OverlayAnnotation {
                         kind: "ring".to_string(),
-                        x: rx,
-                        y: ry,
+                        x: norm_x,
+                        y: norm_y,
                         x2: None,
                         y2: None,
                         width: None,
                         height: None,
-                        radius: Some(36.0),
+                        radius: Some(34.0),
                         label: req.label.clone().or_else(|| Some("Rom Click".to_string())),
-                        color: Some("#3ce8ff".to_string()),
+                        color: Some("#7ca396".to_string()),
                     }],
-                    duration_ms: Some(1800),
+                    duration_ms: Some(1600),
                 },
             );
 
-            let (px, py) = resolve_screen_xy(app, rx, ry);
             unsafe {
                 let _ = SetCursorPos(px, py);
             }

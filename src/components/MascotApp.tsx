@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { MascotState, RomSettings } from "../types/rom";
+import type { DesktopActionRequest, MascotState, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
   askOllamaStream,
+  executeDesktopAction,
   getActiveAlertCount,
   getSecondBrainContext,
   getSettings,
@@ -14,6 +15,7 @@ import {
   onRomEvent,
   saveMascotPosition,
   setMascotState as setBackendMascotState,
+  showScreenOverlay,
   speakText,
   startRegionSnip,
   stopSpeaking,
@@ -27,7 +29,9 @@ import { WindowsSpeechController, type WindowsSpeakPayload } from "../lib/window
 import {
   analyzeUserQuery,
   buildJarvisVoiceSystemPrompt,
+  detectDesktopCommand,
   formatDesktopAwarenessContext,
+  locateVisualTargetWithAI,
   selectAwarenessImages,
 } from "../lib/jarvisBrain";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
@@ -62,6 +66,11 @@ export const MascotApp: React.FC = () => {
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const winSpeechRef = useRef<WindowsSpeechController | null>(null);
   const voiceHistoryRef = useRef<VoiceTurn[]>([]);
+  const pendingVoiceActionRef = useRef<{
+    req: DesktopActionRequest;
+    thenType?: string;
+    summary: string;
+  } | null>(null);
   const replyingRef = useRef(false);
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
@@ -87,6 +96,147 @@ export const MascotApp: React.FC = () => {
 
       const safeInput = scanAndRedactSecrets(cleaned).redactedText;
       const s = settingsRef.current;
+
+      // 0. Hands-free voice confirmation for a pending desktop action!
+      if (pendingVoiceActionRef.current) {
+        const lowResp = safeInput.toLowerCase();
+        if (/^(?:yes|yeah|yep|do it|go ahead|confirm|click it|proceed|sure)\b/.test(lowResp)) {
+          const pending = pendingVoiceActionRef.current;
+          pendingVoiceActionRef.current = null;
+          try {
+            const res = await executeDesktopAction(pending.req);
+            if (pending.thenType && res.ok) {
+              await executeDesktopAction({
+                kind: "type_text",
+                text: pending.thenType,
+                label: "Type text",
+              });
+            }
+            void speakText(`Done. ${pending.summary}.`);
+          } catch (err) {
+            void speakText(err instanceof Error ? err.message : String(err));
+          } finally {
+            replyingRef.current = false;
+            if (liveSessionRef.current) setVoicePhase("listening");
+          }
+          return;
+        }
+        if (/^(?:no|nope|cancel|stop|never mind|don't)\b/.test(lowResp)) {
+          pendingVoiceActionRef.current = null;
+          void speakText("Cancelled.");
+          replyingRef.current = false;
+          if (liveSessionRef.current) setVoicePhase("listening");
+          return;
+        }
+        pendingVoiceActionRef.current = null;
+      }
+
+      // 1. Desktop UI action or visual highlight ("click X", "show me where X is", "scroll down", "type ...")
+      const desktopCmd = detectDesktopCommand(safeInput);
+      if (desktopCmd) {
+        try {
+          if (desktopCmd.kind === "visual_highlight") {
+            setVoicePhase("looking");
+            setMascotState("scanning");
+            const aw = await inspectDesktopAwareness(null, true);
+            const loc = await locateVisualTargetWithAI(desktopCmd.targetDesc, aw);
+            if (loc?.found) {
+              await showScreenOverlay({
+                durationMs: 5500,
+                items: [
+                  {
+                    kind: "ring",
+                    x: loc.normX,
+                    y: loc.normY,
+                    radius: 38,
+                    label: loc.label,
+                    color: "#7ca396",
+                  },
+                ],
+              });
+              void speakText(`Right there — I highlighted ${loc.label} on your screen.`);
+            } else {
+              void speakText(`I couldn't clearly spot ${desktopCmd.targetDesc} on screen.`);
+            }
+            return;
+          }
+
+          let actionReq: DesktopActionRequest | null = null;
+          let summary = "";
+          let thenType: string | undefined;
+          let overlayPt: { normX: number; normY: number; label: string } | null = null;
+
+          if (desktopCmd.kind === "direct_action") {
+            actionReq = desktopCmd.req;
+            summary = desktopCmd.summary;
+          } else {
+            setVoicePhase("looking");
+            setMascotState("scanning");
+            const aw = await inspectDesktopAwareness(null, true);
+            const loc = await locateVisualTargetWithAI(desktopCmd.targetDesc, aw);
+            if (!loc?.found) {
+              void speakText(`I couldn't clearly see ${desktopCmd.targetDesc} to click it.`);
+              return;
+            }
+            overlayPt = { normX: loc.normX, normY: loc.normY, label: loc.label };
+            actionReq = {
+              kind: desktopCmd.actionType,
+              x: loc.absX,
+              y: loc.absY,
+              label: loc.label,
+            };
+            thenType = desktopCmd.thenType;
+            summary = `${desktopCmd.actionType.replace("_", " ")} ${loc.label}${thenType ? ` and type ${thenType}` : ""}`;
+          }
+
+          if (overlayPt) {
+            void showScreenOverlay({
+              durationMs: 4200,
+              items: [
+                {
+                  kind: "ring",
+                  x: overlayPt.normX,
+                  y: overlayPt.normY,
+                  radius: 36,
+                  label: overlayPt.label,
+                  color: "#7ca396",
+                },
+              ],
+            });
+          }
+
+          if (!s.allowActions) {
+            void speakText(
+              `Desktop actions are off. Turn on Allow Click, Type and Scroll in Settings under Brain and Safety so I can ${summary}.`
+            );
+            return;
+          }
+
+          if (s.askBeforeAction) {
+            pendingVoiceActionRef.current = { req: actionReq, thenType, summary };
+            void speakText(`Ready to ${summary}. Say yes to confirm.`);
+            return;
+          }
+
+          const res = await executeDesktopAction(actionReq);
+          if (thenType && res.ok) {
+            await executeDesktopAction({
+              kind: "type_text",
+              text: thenType,
+              label: "Type text",
+            });
+          }
+          void speakText(`Done.`);
+        } catch (err) {
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          if (liveSessionRef.current) setVoicePhase("listening");
+          else setVoicePhase("off");
+        }
+        return;
+      }
+
       const analysis = analyzeUserQuery(safeInput);
 
       // Quick voice app launcher ("open spotify", "open calculator", "open chrome")

@@ -119,6 +119,7 @@ export interface RomSettings {
   voicePreset: VoicePreset;
   orbColor: OrbColorPreset;
   orbClickToTalk: boolean;
+  autoFollowWorkspace: boolean;
   voiceAutoMuteOnCall: boolean;
   voiceSpeed: number;
   sttBackend: "whisper_builtin" | "windows_native";
@@ -541,6 +542,7 @@ export interface DesktopAwareness {
   openWindows: OpenWindowSummary[];
   monitors: MonitorInfo[];
   inspectedLabel: string;
+  inspectedRect: [number, number, number, number] | null;
   privacyBlocked: boolean;
   pointerOcrText: string;
   windowOcrText: string;

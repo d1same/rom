@@ -95,6 +95,7 @@ pub struct RomSettings {
     pub voice_preset: String,  // "alan" (British JARVIS) | "ryan" (Natural) | "lessac" (Studio)
     pub orb_color: String,     // "cyan" | "mint" | "gold" | "violet"
     pub orb_click_to_talk: bool,
+    pub auto_follow_workspace: bool,
     pub voice_auto_mute_on_call: bool,
     pub voice_speed: f32,
     pub stt_backend: String,      // "whisper_builtin" | "windows_native"
@@ -152,6 +153,7 @@ impl Default for RomSettings {
             voice_preset: "ryan".to_string(),
             orb_color: "cyan".to_string(),
             orb_click_to_talk: true,
+            auto_follow_workspace: true,
             voice_auto_mute_on_call: true,
             voice_speed: 1.0,
             stt_backend: "whisper_builtin".to_string(),

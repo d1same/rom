@@ -6,7 +6,190 @@
  * — with real mouse-pointer vision, multi-window awareness, and live web grounding.
  */
 
-import type { DesktopAwareness } from "../types/rom";
+import type { DesktopActionRequest, DesktopAwareness } from "../types/rom";
+import { askOllamaStream } from "./tauriApi";
+
+export type DesktopCommandIntent =
+  | { kind: "direct_action"; req: DesktopActionRequest; summary: string }
+  | {
+      kind: "visual_action";
+      actionType: "click" | "double_click" | "right_click";
+      targetDesc: string;
+      thenType?: string;
+    }
+  | { kind: "visual_highlight"; targetDesc: string };
+
+/**
+ * Detects spoken/typed desktop interaction commands ("click the play button", "type hello",
+ * "scroll down", "close this tab", "show me where the settings button is").
+ */
+export function detectDesktopCommand(rawText: string): DesktopCommandIntent | null {
+  const text = rawText.trim();
+  const low = text.toLowerCase();
+
+  // 1. Visual highlight / pointing ("show me where X is", "point to X", "highlight X")
+  const highlightMatch = text.match(
+    /^(?:please\s+)?(?:show me where|point to|highlight|circle|find)\s+(?:the\s+)?(.+?)(?:\s+is)?[.?!]?$/i
+  );
+  if (highlightMatch && highlightMatch[1].trim().length >= 2) {
+    return { kind: "visual_highlight", targetDesc: highlightMatch[1].trim() };
+  }
+
+  // 2. Scroll commands (WHEEL_DELTA = 120, so ±480 = 4 smooth scroll notches)
+  if (/^(?:please\s+)?scroll\s+down\b/i.test(low)) {
+    return {
+      kind: "direct_action",
+      req: { kind: "scroll", scrollDelta: -480, label: "Scroll Down" },
+      summary: "scroll down",
+    };
+  }
+  if (/^(?:please\s+)?scroll\s+up\b/i.test(low)) {
+    return {
+      kind: "direct_action",
+      req: { kind: "scroll", scrollDelta: 480, label: "Scroll Up" },
+      summary: "scroll up",
+    };
+  }
+
+  // 3. Direct typing ("type <text>" / "write <text>")
+  const typeMatch = text.match(/^(?:please\s+)?(?:type|enter text)\s+["']?(.+?)["']?$/i);
+  if (typeMatch && typeMatch[1].trim().length > 0) {
+    const val = typeMatch[1].trim();
+    return {
+      kind: "direct_action",
+      req: { kind: "type_text", text: val, label: `Type "${val.slice(0, 24)}"` },
+      summary: `type "${val.slice(0, 32)}"`,
+    };
+  }
+
+  // 4. Natural productivity shortcuts & single keys
+  const shortcutMap: [RegExp, string, string][] = [
+    [/^(?:please\s+)?close\s+(?:this\s+)?tab\b/i, "ctrl+w", "close this tab"],
+    [/^(?:please\s+)?(?:open\s+a\s+)?new\s+tab\b/i, "ctrl+t", "open a new tab"],
+    [/^(?:please\s+)?copy(?:\s+that|\s+this)?\b/i, "ctrl+c", "copy"],
+    [/^(?:please\s+)?paste(?:\s+that|\s+here)?\b/i, "ctrl+v", "paste"],
+    [/^(?:please\s+)?undo(?:\s+that)?\b/i, "ctrl+z", "undo"],
+    [/^(?:please\s+)?save(?:\s+this|\s+file)?\b/i, "ctrl+s", "save"],
+    [/^(?:please\s+)?switch\s+window\b/i, "alt+tab", "switch windows"],
+    [/^(?:please\s+)?press\s+(enter|escape|esc|tab|space|backspace|up|down|left|right|pageup|pagedown|home|end|ctrl\+[a-z]|alt\+tab)\b/i, "$1", "press key"],
+  ];
+  for (const [re, combo, label] of shortcutMap) {
+    const m = text.match(re);
+    if (m) {
+      const resolved = combo === "$1" ? m[1].toLowerCase() : combo;
+      return {
+        kind: "direct_action",
+        req: { kind: "press_key", keyCombo: resolved, label: resolved.toUpperCase() },
+        summary: label === "press key" ? `press ${resolved}` : label,
+      };
+    }
+  }
+
+  // 5. Click / Double-click / Right-click (either at mouse pointer OR a named visual target!)
+  const clickMatch = text.match(
+    /^(?:please\s+)?(double[\s-]?click|right[\s-]?click|click)(?:\s+on)?\s+(.+?)(?:\s+and\s+type\s+["']?(.+?)["']?)?[.?!]?$/i
+  );
+  if (clickMatch) {
+    const verb = clickMatch[1].toLowerCase();
+    const actionType: "click" | "double_click" | "right_click" = verb.startsWith("double")
+      ? "double_click"
+      : verb.startsWith("right")
+        ? "right_click"
+        : "click";
+    const targetDesc = clickMatch[2].trim();
+    const thenType = clickMatch[3]?.trim() || undefined;
+    return { kind: "visual_action", actionType, targetDesc, thenType };
+  }
+
+  return null;
+}
+
+export interface LocatedTarget {
+  found: boolean;
+  absX: number;
+  absY: number;
+  normX: number;
+  normY: number;
+  label: string;
+}
+
+/**
+ * Uses Gemini Vision (or local fallback) to pinpoint the exact (x, y) coordinates of a UI element
+ * on the captured window/screen, converting cleanly into exact multi-monitor desktop pixel coords.
+ */
+export async function locateVisualTargetWithAI(
+  targetDesc: string,
+  awareness: DesktopAwareness
+): Promise<LocatedTarget | null> {
+  const low = targetDesc.toLowerCase();
+  const useCurrentPointer = /^(here|this|that|right here|what i(?:'m| am) pointing at|under my mouse|my cursor)$/i.test(
+    low
+  );
+
+  // Compute virtual desktop bounds from monitors for normalized overlay coordinates
+  const mons = awareness.monitors;
+  const minX = mons.length ? Math.min(...mons.map((m) => m.x)) : 0;
+  const minY = mons.length ? Math.min(...mons.map((m) => m.y)) : 0;
+  const maxX = mons.length ? Math.max(...mons.map((m) => m.x + m.width)) : 1920;
+  const maxY = mons.length ? Math.max(...mons.map((m) => m.y + m.height)) : 1080;
+  const vw = Math.max(1, maxX - minX);
+  const vh = Math.max(1, maxY - minY);
+
+  if (useCurrentPointer && !awareness.cursorOnRom) {
+    return {
+      found: true,
+      absX: awareness.cursorX,
+      absY: awareness.cursorY,
+      normX: Math.max(0.01, Math.min(0.99, (awareness.cursorX - minX) / vw)),
+      normY: Math.max(0.01, Math.min(0.99, (awareness.cursorY - minY) / vh)),
+      label: "Pointer Target",
+    };
+  }
+
+  if (!awareness.screenImageBase64 || !awareness.inspectedRect) {
+    return null;
+  }
+
+  const [rx, ry, rw, rh] = awareness.inspectedRect;
+  const raw = await askOllamaStream({
+    requestId: `locate-${Date.now()}`,
+    systemPrompt:
+      'You are a precise UI element locator. Look at the attached screenshot and locate the center of the requested UI element. Return STRICT JSON ONLY (no markdown, no explanation): {"found": true, "x": 0.45, "y": 0.22, "label": "short element name"} where x and y are normalized 0.0 to 1.0 coordinates of the element center inside the attached image. If not clearly visible, return {"found": false, "x": 0.5, "y": 0.5, "label": ""}.',
+    userPrompt: `Locate the center of: "${targetDesc}"`,
+    imagesBase64: [awareness.screenImageBase64],
+  });
+
+  const cleaned = raw.trim().replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```\s*$/i, "").trim();
+  const s = cleaned.indexOf("{");
+  const e = cleaned.lastIndexOf("}");
+  if (s < 0 || e <= s) return null;
+
+  try {
+    const parsed = JSON.parse(cleaned.slice(s, e + 1)) as {
+      found?: boolean;
+      x?: number;
+      y?: number;
+      label?: string;
+    };
+    if (!parsed.found || typeof parsed.x !== "number" || typeof parsed.y !== "number") {
+      return null;
+    }
+    const nx = Math.max(0.01, Math.min(0.99, parsed.x));
+    const ny = Math.max(0.01, Math.min(0.99, parsed.y));
+    const absX = Math.round(rx + nx * rw);
+    const absY = Math.round(ry + ny * rh);
+    return {
+      found: true,
+      absX,
+      absY,
+      normX: Math.max(0.01, Math.min(0.99, (absX - minX) / vw)),
+      normY: Math.max(0.01, Math.min(0.99, (absY - minY) / vh)),
+      label: (parsed.label || targetDesc).slice(0, 32),
+    };
+  } catch {
+    return null;
+  }
+}
 
 export interface QueryAnalysis {
   needsVision: boolean;

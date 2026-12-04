@@ -746,6 +746,21 @@ export const SettingsHubApp: React.FC = () => {
 
                   <label className="flex items-center justify-between gap-3 cursor-pointer">
                     <div>
+                      <div className="font-medium text-[11px]">Follow Active Window &amp; Monitor</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                        Kibo gently glides next to whichever window or screen you&apos;re working in.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.autoFollowWorkspace !== false}
+                      onChange={(e) => void patch({ autoFollowWorkspace: e.target.checked })}
+                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 cursor-pointer">
+                    <div>
                       <div className="font-medium text-[11px]">Hide on Screen Shares</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
                         Invisible in Teams, Zoom, and OBS screen captures.

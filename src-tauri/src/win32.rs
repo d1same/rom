@@ -223,6 +223,7 @@ pub fn force_dwm_repaint(window: &WebviewWindow) {
 /// Saves the mascot's position as a normalized (x_ratio, y_ratio) anchored to its current monitor name,
 /// so docking/undocking or changing DPI across 3-5 monitors never loses Rom off-screen.
 pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
+    mark_manual_mascot_drag();
     let mascot = app
         .get_webview_window("mascot")
         .ok_or_else(|| "Mascot window missing".to_string())?;
@@ -1246,6 +1247,223 @@ pub fn spawn_global_cursor_gaze(app: AppHandle) {
     });
 }
 
+static LAST_MANUAL_DRAG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn mark_manual_mascot_drag() {
+    LAST_MANUAL_DRAG_MS.store(now_epoch_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Computes a calm, non-intrusive companion perch beside the active work window inside its monitor,
+/// avoiding the taskbar and dodging the user's current cursor position.
+pub fn compute_companion_perch(
+    win_rect: (i32, i32, i32, i32), // (left, top, right, bottom)
+    mon_rect: (i32, i32, i32, i32), // (mx, my, mr, mb)
+    mascot_w: i32,
+    mascot_h: i32,
+    cursor_xy: (i32, i32),
+) -> (i32, i32) {
+    let (wl, wt, wr, wb) = win_rect;
+    let (mx, my, mr, mb) = mon_rect;
+
+    let min_x = mx + 16;
+    let max_x = (mr - mascot_w - 18).max(min_x);
+    let min_y = my + 16;
+    let max_y = (mb - mascot_h - 68).max(min_y);
+
+    // Primary perch: tucked cleanly at the bottom-right corner of the active window
+    let pref_x = (wr - mascot_w - 14).clamp(min_x, max_x);
+    let pref_y = (wb - mascot_h - 18).clamp(min_y, max_y);
+
+    // If the user's mouse cursor is sitting right on that corner, politely perch on bottom-left instead
+    let dist_sq = |x: i32, y: i32| -> i64 {
+        let dx = (x + mascot_w / 2 - cursor_xy.0) as i64;
+        let dy = (y + mascot_h / 2 - cursor_xy.1) as i64;
+        dx * dx + dy * dy
+    };
+
+    if dist_sq(pref_x, pref_y) < 150 * 150 {
+        let alt_x = (wl + 14).clamp(min_x, max_x);
+        if dist_sq(alt_x, pref_y) >= 150 * 150 {
+            return (alt_x, pref_y);
+        }
+        let top_y = (wt + 44).clamp(min_y, max_y);
+        return (pref_x, top_y);
+    }
+
+    (pref_x, pref_y)
+}
+
+/// Smoothly glides Kibo next to whichever window/monitor you're actively working in.
+/// Calmly waits ~1.4s after a window switch (so rapid Alt+Tab never feels jumpy),
+/// pauses while HUD/Quick Menu are open, and pauses 25s after any manual drag.
+pub fn spawn_workspace_auto_follower(app: AppHandle) {
+    thread::spawn(move || {
+        let mut last_hwnd_id: isize = 0;
+        let mut hwnd_stable_since = Instant::now();
+        let mut last_glided_hwnd: isize = 0;
+
+        loop {
+            thread::sleep(Duration::from_millis(650));
+
+            let enabled = app
+                .state::<AppState>()
+                .settings
+                .lock()
+                .map(|s| s.auto_follow_workspace)
+                .unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+
+            // Respect recent manual drag (25s grace window)
+            let since_drag = now_epoch_ms().saturating_sub(
+                LAST_MANUAL_DRAG_MS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            if since_drag < 25_000 {
+                continue;
+            }
+
+            let Some(mascot) = app.get_webview_window("mascot") else {
+                continue;
+            };
+            if !mascot.is_visible().unwrap_or(false) {
+                continue;
+            }
+            // Don't glide away while HUD or Quick Menu is open beside Kibo
+            let hud_open = app
+                .get_webview_window("hud")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let menu_open = app
+                .get_webview_window("quickmenu")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if hud_open || menu_open {
+                continue;
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                use windows::Win32::Foundation::{POINT, RECT};
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+                    GetWindowTextW, IsIconic, IsWindowVisible,
+                };
+
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0.is_null() {
+                    continue;
+                }
+                let raw_id = fg.0 as isize;
+                if unsafe { !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() } {
+                    continue;
+                }
+
+                // Ignore Rom's own windows or shell chrome
+                let title = unsafe {
+                    let len = GetWindowTextLengthW(fg);
+                    if len <= 0 {
+                        String::new()
+                    } else {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        let n = GetWindowTextW(fg, &mut buf);
+                        String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+                    }
+                };
+                let t_low = title.to_lowercase();
+                if title.is_empty()
+                    || t_low.starts_with("rom")
+                    || t_low == "program manager"
+                    || t_low == "task switching"
+                    || t_low == "windows input experience"
+                {
+                    continue;
+                }
+
+                if raw_id != last_hwnd_id {
+                    last_hwnd_id = raw_id;
+                    hwnd_stable_since = Instant::now();
+                    continue;
+                }
+
+                // Wait until user actually settles on this window (~1.3s) and don't repeat for same window
+                if raw_id == last_glided_hwnd || hwnd_stable_since.elapsed() < Duration::from_millis(1300) {
+                    continue;
+                }
+
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(fg, &mut wr).is_err() } {
+                    continue;
+                }
+                let w_width = wr.right - wr.left;
+                let w_height = wr.bottom - wr.top;
+                if w_width < 260 || w_height < 180 {
+                    continue;
+                }
+
+                let monitors = list_monitors_with_context(&app);
+                let wcx = (wr.left + wr.right) / 2;
+                let wcy = (wr.top + wr.bottom) / 2;
+                let Some(target_mon) = monitors
+                    .iter()
+                    .find(|m| {
+                        wcx >= m.x
+                            && wcx < m.x + (m.width as i32)
+                            && wcy >= m.y
+                            && wcy < m.y + (m.height as i32)
+                    })
+                    .or_else(|| monitors.first())
+                else {
+                    continue;
+                };
+
+                let Ok(cur_pos) = mascot.outer_position() else {
+                    continue;
+                };
+                let m_size = mascot.outer_size().unwrap_or(PhysicalSize::new(156, 156));
+
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+
+                let (tx, ty) = compute_companion_perch(
+                    (wr.left, wr.top, wr.right, wr.bottom),
+                    (
+                        target_mon.x,
+                        target_mon.y,
+                        target_mon.x + target_mon.width as i32,
+                        target_mon.y + target_mon.height as i32,
+                    ),
+                    m_size.width as i32,
+                    m_size.height as i32,
+                    (pt.x, pt.y),
+                );
+
+                last_glided_hwnd = raw_id;
+
+                let dx = tx - cur_pos.x;
+                let dy = ty - cur_pos.y;
+                if (dx * dx + dy * dy) < (95 * 95) {
+                    continue;
+                }
+
+                // Smooth 20-step cubic ease-out glide (~300ms) across workspace/monitors
+                let steps = 20;
+                for step in 1..=steps {
+                    let p = step as f64 / steps as f64;
+                    let ease = 1.0 - (1.0 - p).powi(3);
+                    let nx = cur_pos.x + (dx as f64 * ease).round() as i32;
+                    let ny = cur_pos.y + (dy as f64 * ease).round() as i32;
+                    let _ = mascot.set_position(PhysicalPosition::new(nx, ny));
+                    thread::sleep(Duration::from_millis(15));
+                }
+                force_dwm_repaint(&mascot);
+            }
+        }
+    });
+}
+
 /// Finds the topmost visible non-Rom application window sitting inside a given monitor rectangle.
 fn find_top_window_on_rect(mx: i32, my: i32, mw: i32, mh: i32) -> Option<String> {
     #[cfg(target_os = "windows")]
@@ -1854,4 +2072,23 @@ pub fn clear_screen_overlay(app: &AppHandle) -> Result<(), String> {
         let _ = overlay.hide();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_perch_stays_in_monitor_and_dodges_cursor() {
+        let mon = (0, 0, 1920, 1080);
+        let win = (100, 80, 1600, 980);
+        // Cursor far away -> docks cleanly at bottom-right of window
+        let (x1, y1) = compute_companion_perch(win, mon, 156, 156, (400, 400));
+        assert_eq!(x1, 1600 - 156 - 14);
+        assert!(y1 <= 1080 - 156 - 68);
+
+        // Cursor right on bottom-right corner -> politely perches at bottom-left instead
+        let (x2, _y2) = compute_companion_perch(win, mon, 156, 156, (x1 + 78, y1 + 78));
+        assert_eq!(x2, 100 + 14);
+    }
 }

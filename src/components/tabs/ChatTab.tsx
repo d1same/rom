@@ -100,7 +100,9 @@ import { StreamingSpeechBuffer } from "../../lib/speechStream";
 import {
   analyzeUserQuery,
   buildJarvisChatSystemPrompt,
+  detectDesktopCommand,
   formatDesktopAwarenessContext,
+  locateVisualTargetWithAI,
   selectAwarenessImages,
 } from "../../lib/jarvisBrain";
 
@@ -1217,7 +1219,7 @@ export const ChatTab: React.FC<Props> = ({
           if (desktopAct) {
             if (!settings.allowActions) {
               pushRom({
-                text: "Desktop actions are currently **OFF** for safety. Turn on **Allow Desktop Actions** in **Settings → Safety & System** to let Rom click, type, or scroll for you.",
+                text: "Desktop actions are currently **OFF** for safety. Turn on **Allow Click, Type & Scroll** in **Settings → Brain & Safety** to let Rom click, type, or scroll for you.",
               });
               return;
             }
@@ -1231,7 +1233,7 @@ export const ChatTab: React.FC<Props> = ({
                     y: desktopAct.y,
                     radius: 40,
                     label: desktopAct.label || "Target",
-                    color: "#ffb84d",
+                    color: "#7ca396",
                   },
                 ],
               });
@@ -1257,6 +1259,126 @@ export const ChatTab: React.FC<Props> = ({
               pushRom({ text: res.message });
             } catch (err) {
               pushRom({ text: `Blocked: ${String(err)}` });
+            }
+            return;
+          }
+
+          // Vision-guided desktop actions & screen highlights ("click the play button", "show me where X is")
+          const visualCmd = detectDesktopCommand(text);
+          if (visualCmd && (visualCmd.kind === "visual_highlight" || visualCmd.kind === "visual_action")) {
+            const romId = pushRom({
+              text: "",
+              statusNote: `Locating "${visualCmd.targetDesc}" on screen...`,
+            });
+            try {
+              const aw = await inspectDesktopAwareness(null, true);
+              const loc = await locateVisualTargetWithAI(visualCmd.targetDesc, aw);
+              if (!loc?.found) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === romId
+                      ? {
+                          ...m,
+                          statusNote: undefined,
+                          text: `I couldn't clearly spot **${visualCmd.targetDesc}** on the visible screen.`,
+                        }
+                      : m
+                  )
+                );
+                return;
+              }
+
+              await showScreenOverlay({
+                durationMs: 5000,
+                items: [
+                  {
+                    kind: "ring",
+                    x: loc.normX,
+                    y: loc.normY,
+                    radius: 38,
+                    label: loc.label,
+                    color: "#7ca396",
+                  },
+                ],
+              });
+
+              if (visualCmd.kind === "visual_highlight") {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === romId
+                      ? {
+                          ...m,
+                          statusNote: `Highlighted ${loc.label}`,
+                          text: `Highlighted **${loc.label}** on your screen.`,
+                        }
+                      : m
+                  )
+                );
+                return;
+              }
+
+              const actReq: DesktopActionRequest = {
+                kind: visualCmd.actionType,
+                x: loc.absX,
+                y: loc.absY,
+                label: loc.label,
+              };
+
+              if (!settings.allowActions) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === romId
+                      ? {
+                          ...m,
+                          statusNote: `Spotted ${loc.label}`,
+                          text: `I spotted **${loc.label}** and highlighted it. Enable **Allow Click, Type & Scroll** in **Settings → Brain & Safety** so I can click it for you.`,
+                        }
+                      : m
+                  )
+                );
+                return;
+              }
+
+              if (settings.askBeforeAction) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === romId
+                      ? {
+                          ...m,
+                          statusNote: `Ready on ${loc.label}`,
+                          text: `Confirm desktop action: **${visualCmd.actionType.replace("_", " ")} ${loc.label}**`,
+                          pendingAction: actReq,
+                          actionStatus: "pending",
+                        }
+                      : m
+                  )
+                );
+                return;
+              }
+
+              const res = await executeDesktopAction(actReq);
+              if (visualCmd.thenType && res.ok) {
+                await executeDesktopAction({
+                  kind: "type_text",
+                  text: visualCmd.thenType,
+                  label: "Type text",
+                });
+              }
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === romId
+                    ? { ...m, statusNote: undefined, text: res.message }
+                    : m
+                )
+              );
+            } catch (err) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === romId
+                    ? { ...m, statusNote: undefined, text: `Could not complete action: ${String(err)}` }
+                    : m
+                )
+              );
             }
             return;
           }

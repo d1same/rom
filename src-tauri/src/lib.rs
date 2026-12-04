@@ -1570,6 +1570,7 @@ pub fn run() {
             register_global_hotkeys(&handle);
             win32::spawn_double_copy_watcher(handle.clone());
             win32::spawn_global_cursor_gaze(handle.clone());
+            win32::spawn_workspace_auto_follower(handle.clone());
             observer::spawn_background_observer(handle.clone());
             ocr::spawn_pinned_ocr_watcher(handle.clone());
             engine::spawn_builtin_bootstrap_and_idle_watchdog(handle.clone());
