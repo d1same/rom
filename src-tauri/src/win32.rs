@@ -1159,66 +1159,78 @@ pub fn focus_window_by_process(exe_name: &str, title_hint: Option<&str>) -> bool
 }
 
 /// Global Multi-Monitor Cursor Gaze Tracker + Pixel-Tight Click-Through Hit-Testing:
-/// Watches your mouse pointer across all monitors, tracks smooth gaze vectors (-1..+1),
-/// and toggles `WS_EX_TRANSPARENT` (`set_ignore_cursor_events`) so any transparent area
-/// around Kibo's pebble silhouette passes clicks straight through to the apps behind it!
+/// Uses direct, non-blocking Win32 HWND APIs (`IsWindowVisible`, `GetWindowRect`,
+/// `SetWindowLongPtrW(WS_EX_TRANSPARENT)`) so it NEVER dispatches onto or blocks Tauri's
+/// main UI thread while keeping transparent areas around Kibo 100% click-through!
 pub fn spawn_global_cursor_gaze(app: AppHandle) {
     thread::spawn(move || {
         let mut last_cursor = (0i32, 0i32);
         let mut last_emitted = (0.0f64, 0.0f64);
         let mut ignoring_cursor: Option<bool> = None;
+        let mut cached_hwnd_raw: isize = 0;
 
         loop {
-            thread::sleep(Duration::from_millis(30)); // ~33fps responsive click-through & gaze
-
-            let Some(mascot) = app.get_webview_window("mascot") else {
-                continue;
-            };
-            if !mascot.is_visible().unwrap_or(false) {
-                thread::sleep(Duration::from_millis(220));
-                continue;
-            }
+            thread::sleep(Duration::from_millis(45));
 
             #[cfg(target_os = "windows")]
-            let (cursor, mouse_down) = {
-                use windows::Win32::Foundation::POINT;
+            {
+                use windows::Win32::Foundation::{HWND, POINT, RECT};
                 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-                use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-                let mut pt = POINT::default();
-                let pos = unsafe {
-                    if GetCursorPos(&mut pt).is_ok() {
-                        Some((pt.x, pt.y))
-                    } else {
-                        None
-                    }
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
+                    SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
                 };
-                let down = unsafe {
+
+                if cached_hwnd_raw == 0 {
+                    if let Some(mascot) = app.get_webview_window("mascot") {
+                        if let Ok(h) = mascot.hwnd() {
+                            cached_hwnd_raw = h.0 as isize;
+                        }
+                    }
+                    if cached_hwnd_raw == 0 {
+                        thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                }
+
+                let hwnd = HWND(cached_hwnd_raw as *mut std::ffi::c_void);
+                if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+                    thread::sleep(Duration::from_millis(220));
+                    continue;
+                }
+
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_err() } {
+                    continue;
+                }
+                let (cx, cy) = (pt.x, pt.y);
+
+                let mouse_down = unsafe {
                     (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
                         || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
                 };
-                (pos, down)
-            };
-            #[cfg(not(target_os = "windows"))]
-            let (cursor, mouse_down): (Option<(i32, i32)>, bool) = (None, false);
 
-            let Some((cx, cy)) = cursor else {
-                continue;
-            };
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect).is_err() } {
+                    continue;
+                }
+                let mw = (rect.right - rect.left) as f64;
+                let mh = (rect.bottom - rect.top) as f64;
+                if mw < 16.0 || mh < 16.0 {
+                    continue;
+                }
 
-            if let (Ok(m_pos), Ok(m_size)) = (mascot.outer_position(), mascot.outer_size()) {
-                let center_x = m_pos.x as f64 + (m_size.width as f64) * 0.5;
-                let center_y = m_pos.y as f64 + (m_size.height as f64) * 0.5;
+                let center_x = (rect.left as f64) + mw * 0.5;
+                let center_y = (rect.top as f64) + mh * 0.5;
                 let dx = (cx as f64) - center_x;
                 let dy = (cy as f64) - center_y;
 
                 // Tight elliptical hit-test matching Kibo's matte ceramic pebble body only
-                let rx = (m_size.width as f64) * 0.31;
-                let ry = (m_size.height as f64) * 0.26;
-                let inside_pebble = rx > 4.0
-                    && ry > 4.0
-                    && ((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry)) <= 1.0;
+                let rx = mw * 0.32;
+                let ry = mh * 0.27;
+                let inside_pebble = ((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry)) <= 1.0;
 
-                // Keep capture active while actively dragging Kibo; otherwise click-through outside body
+                // Keep capture active while dragging; click-through everywhere outside pebble body
                 let want_ignore = if mouse_down && ignoring_cursor == Some(false) {
                     false
                 } else {
@@ -1226,22 +1238,36 @@ pub fn spawn_global_cursor_gaze(app: AppHandle) {
                 };
                 if ignoring_cursor != Some(want_ignore) {
                     ignoring_cursor = Some(want_ignore);
-                    let _ = mascot.set_ignore_cursor_events(want_ignore);
+                    unsafe {
+                        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        let next_ex = if want_ignore {
+                            ex | (WS_EX_TRANSPARENT.0 as isize)
+                        } else {
+                            ex & !(WS_EX_TRANSPARENT.0 as isize)
+                        };
+                        if next_ex != ex {
+                            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                        }
+                    }
                 }
 
-                if (cx - last_cursor.0).abs() < 4 && (cy - last_cursor.1).abs() < 4 {
+                if (cx - last_cursor.0).abs() < 6 && (cy - last_cursor.1).abs() < 6 {
                     continue;
                 }
                 last_cursor = (cx, cy);
 
-                // Soft tanh falloff so eyes track smoothly both near Rom and across 3-5 monitors
                 let gx = (dx / 520.0).tanh().clamp(-1.0, 1.0);
                 let gy = (dy / 360.0).tanh().clamp(-1.0, 1.0);
 
-                if (gx - last_emitted.0).abs() > 0.03 || (gy - last_emitted.1).abs() > 0.03 {
+                if (gx - last_emitted.0).abs() > 0.04 || (gy - last_emitted.1).abs() > 0.04 {
                     last_emitted = (gx, gy);
                     let _ = app.emit("rom://cursor-gaze", CursorGazeEvent { x: gx, y: gy });
                 }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (&app, &mut last_cursor, &mut last_emitted, &mut ignoring_cursor, &mut cached_hwnd_raw);
+                thread::sleep(Duration::from_millis(500));
             }
         }
     });
@@ -1293,29 +1319,40 @@ pub fn compute_companion_perch(
     (pref_x, pref_y)
 }
 
-/// Smoothly glides Kibo next to whichever window/monitor you're actively working in.
-/// Calmly waits ~1.4s after a window switch (so rapid Alt+Tab never feels jumpy),
-/// pauses while HUD/Quick Menu are open, and pauses 25s after any manual drag.
+/// Smoothly glides Kibo next to whichever window/monitor you're actively working in using
+/// 100% non-blocking Win32 `SWP_ASYNCWINDOWPOS` (never blocks Tauri's main UI thread!).
+/// Pauses while speaking/thinking, while HUD/Quick Menu are open, and for 25s after manual drags.
 pub fn spawn_workspace_auto_follower(app: AppHandle) {
     thread::spawn(move || {
         let mut last_hwnd_id: isize = 0;
         let mut hwnd_stable_since = Instant::now();
         let mut last_glided_hwnd: isize = 0;
+        let mut mascot_hwnd_raw: isize = 0;
+        let mut hud_hwnd_raw: isize = 0;
+        let mut menu_hwnd_raw: isize = 0;
 
         loop {
-            thread::sleep(Duration::from_millis(650));
+            thread::sleep(Duration::from_millis(750));
 
-            let enabled = app
-                .state::<AppState>()
-                .settings
-                .lock()
-                .map(|s| s.auto_follow_workspace)
-                .unwrap_or(true);
-            if !enabled {
+            let (enabled, busy_talking) = {
+                let st = app.state::<AppState>();
+                let en = st
+                    .settings
+                    .lock()
+                    .map(|s| s.auto_follow_workspace)
+                    .unwrap_or(true);
+                let busy = st.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
+                    || st
+                        .mascot_state
+                        .lock()
+                        .map(|m| *m != "idle")
+                        .unwrap_or(false);
+                (en, busy)
+            };
+            if !enabled || busy_talking {
                 continue;
             }
 
-            // Respect recent manual drag (25s grace window)
             let since_drag = now_epoch_ms().saturating_sub(
                 LAST_MANUAL_DRAG_MS.load(std::sync::atomic::Ordering::Relaxed),
             );
@@ -1323,32 +1360,57 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
                 continue;
             }
 
-            let Some(mascot) = app.get_webview_window("mascot") else {
-                continue;
-            };
-            if !mascot.is_visible().unwrap_or(false) {
-                continue;
-            }
-            // Don't glide away while HUD or Quick Menu is open beside Kibo
-            let hud_open = app
-                .get_webview_window("hud")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
-            let menu_open = app
-                .get_webview_window("quickmenu")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
-            if hud_open || menu_open {
-                continue;
-            }
-
             #[cfg(target_os = "windows")]
             {
-                use windows::Win32::Foundation::{POINT, RECT};
+                use windows::Win32::Foundation::{HWND, POINT, RECT};
+                use windows::Win32::Graphics::Gdi::{
+                    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                };
                 use windows::Win32::UI::WindowsAndMessaging::{
                     GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-                    GetWindowTextW, IsIconic, IsWindowVisible,
+                    GetWindowTextW, IsIconic, IsWindowVisible, SetWindowPos, SWP_ASYNCWINDOWPOS,
+                    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
                 };
+
+                if mascot_hwnd_raw == 0 {
+                    mascot_hwnd_raw = app
+                        .get_webview_window("mascot")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        .unwrap_or(0);
+                    hud_hwnd_raw = app
+                        .get_webview_window("hud")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        .unwrap_or(0);
+                    menu_hwnd_raw = app
+                        .get_webview_window("quickmenu")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        .unwrap_or(0);
+                    if mascot_hwnd_raw == 0 {
+                        continue;
+                    }
+                }
+
+                let mascot_hwnd = HWND(mascot_hwnd_raw as *mut std::ffi::c_void);
+                if unsafe { !IsWindowVisible(mascot_hwnd).as_bool() } {
+                    continue;
+                }
+                if hud_hwnd_raw != 0
+                    && unsafe {
+                        IsWindowVisible(HWND(hud_hwnd_raw as *mut std::ffi::c_void)).as_bool()
+                    }
+                {
+                    continue;
+                }
+                if menu_hwnd_raw != 0
+                    && unsafe {
+                        IsWindowVisible(HWND(menu_hwnd_raw as *mut std::ffi::c_void)).as_bool()
+                    }
+                {
+                    continue;
+                }
 
                 let fg = unsafe { GetForegroundWindow() };
                 if fg.0.is_null() {
@@ -1359,7 +1421,6 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
                     continue;
                 }
 
-                // Ignore Rom's own windows or shell chrome
                 let title = unsafe {
                     let len = GetWindowTextLengthW(fg);
                     if len <= 0 {
@@ -1386,8 +1447,9 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
                     continue;
                 }
 
-                // Wait until user actually settles on this window (~1.3s) and don't repeat for same window
-                if raw_id == last_glided_hwnd || hwnd_stable_since.elapsed() < Duration::from_millis(1300) {
+                if raw_id == last_glided_hwnd
+                    || hwnd_stable_since.elapsed() < Duration::from_millis(1400)
+                {
                     continue;
                 }
 
@@ -1395,32 +1457,25 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
                 if unsafe { GetWindowRect(fg, &mut wr).is_err() } {
                     continue;
                 }
-                let w_width = wr.right - wr.left;
-                let w_height = wr.bottom - wr.top;
-                if w_width < 260 || w_height < 180 {
+                if (wr.right - wr.left) < 260 || (wr.bottom - wr.top) < 180 {
                     continue;
                 }
 
-                let monitors = list_monitors_with_context(&app);
-                let wcx = (wr.left + wr.right) / 2;
-                let wcy = (wr.top + wr.bottom) / 2;
-                let Some(target_mon) = monitors
-                    .iter()
-                    .find(|m| {
-                        wcx >= m.x
-                            && wcx < m.x + (m.width as i32)
-                            && wcy >= m.y
-                            && wcy < m.y + (m.height as i32)
-                    })
-                    .or_else(|| monitors.first())
-                else {
-                    continue;
+                let hmon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
                 };
+                if unsafe { !GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                    continue;
+                }
 
-                let Ok(cur_pos) = mascot.outer_position() else {
+                let mut cur_r = RECT::default();
+                if unsafe { GetWindowRect(mascot_hwnd, &mut cur_r).is_err() } {
                     continue;
-                };
-                let m_size = mascot.outer_size().unwrap_or(PhysicalSize::new(156, 156));
+                }
+                let mw = (cur_r.right - cur_r.left).max(96);
+                let mh = (cur_r.bottom - cur_r.top).max(96);
 
                 let mut pt = POINT::default();
                 unsafe {
@@ -1429,36 +1484,51 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
 
                 let (tx, ty) = compute_companion_perch(
                     (wr.left, wr.top, wr.right, wr.bottom),
-                    (
-                        target_mon.x,
-                        target_mon.y,
-                        target_mon.x + target_mon.width as i32,
-                        target_mon.y + target_mon.height as i32,
-                    ),
-                    m_size.width as i32,
-                    m_size.height as i32,
+                    (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
+                    mw,
+                    mh,
                     (pt.x, pt.y),
                 );
 
                 last_glided_hwnd = raw_id;
 
-                let dx = tx - cur_pos.x;
-                let dy = ty - cur_pos.y;
+                let dx = tx - cur_r.left;
+                let dy = ty - cur_r.top;
                 if (dx * dx + dy * dy) < (95 * 95) {
                     continue;
                 }
 
-                // Smooth 20-step cubic ease-out glide (~300ms) across workspace/monitors
-                let steps = 20;
+                // Non-blocking 14-step cubic ease-out glide (~220ms) — zero main-thread stalls!
+                let steps = 14;
                 for step in 1..=steps {
                     let p = step as f64 / steps as f64;
                     let ease = 1.0 - (1.0 - p).powi(3);
-                    let nx = cur_pos.x + (dx as f64 * ease).round() as i32;
-                    let ny = cur_pos.y + (dy as f64 * ease).round() as i32;
-                    let _ = mascot.set_position(PhysicalPosition::new(nx, ny));
-                    thread::sleep(Duration::from_millis(15));
+                    let nx = cur_r.left + (dx as f64 * ease).round() as i32;
+                    let ny = cur_r.top + (dy as f64 * ease).round() as i32;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            mascot_hwnd,
+                            None,
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(16));
                 }
-                force_dwm_repaint(&mascot);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (
+                    &mut last_hwnd_id,
+                    &mut hwnd_stable_since,
+                    &mut last_glided_hwnd,
+                    &mut mascot_hwnd_raw,
+                    &mut hud_hwnd_raw,
+                    &mut menu_hwnd_raw,
+                );
             }
         }
     });

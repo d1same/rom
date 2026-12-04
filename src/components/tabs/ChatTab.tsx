@@ -315,7 +315,11 @@ export const ChatTab: React.FC<Props> = ({
   }, [messages.length, attachedImage, blackFrameWarning, listening, onExpandedChange]);
 
   useEffect(() => {
+    const unlisten = onRomEvent<string>("rom://mascot-state", (st) => {
+      liveSessionRef.current?.setAssistantSpeaking(st === "speaking");
+    });
     return () => {
+      void unlisten.then((u) => u());
       liveSessionRef.current?.stop();
       liveSessionRef.current = null;
     };
@@ -333,8 +337,7 @@ export const ChatTab: React.FC<Props> = ({
     const session = new LocalLiveVoiceSession({
       onStatusChange: (st) => {
         setLiveVoiceStatus(st);
-        if (st === "capturing") void setMascotState("speaking");
-        else if (st === "transcribing") void setMascotState("thinking");
+        if (st === "transcribing") void setMascotState("thinking");
         else if (st === "listening") void setMascotState("idle");
       },
       onBargeIn: () => {

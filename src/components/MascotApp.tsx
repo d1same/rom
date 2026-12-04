@@ -72,6 +72,9 @@ export const MascotApp: React.FC = () => {
     summary: string;
   } | null>(null);
   const replyingRef = useRef(false);
+  const lastToggleAtRef = useRef(0);
+  const toggleDirectVoiceRef = useRef<() => Promise<void>>(async () => {});
+  const stopDirectVoiceRef = useRef<() => void>(() => {});
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   useEffect(() => {
@@ -377,6 +380,10 @@ export const MascotApp: React.FC = () => {
   }, []);
 
   const toggleDirectVoice = useCallback(async () => {
+    const now = Date.now();
+    if (now - lastToggleAtRef.current < 450) return;
+    lastToggleAtRef.current = now;
+
     if (liveSessionRef.current) {
       stopDirectVoice();
       return;
@@ -386,7 +393,6 @@ export const MascotApp: React.FC = () => {
       onStatusChange: (st) => {
         if (st === "capturing") {
           setVoicePhase("capturing");
-          setMascotState("speaking");
         } else if (st === "transcribing") {
           setVoicePhase("transcribing");
           setMascotState("thinking");
@@ -423,11 +429,17 @@ export const MascotApp: React.FC = () => {
   }, [flashNotice, handleDirectUtterance, stopDirectVoice]);
 
   useEffect(() => {
+    toggleDirectVoiceRef.current = toggleDirectVoice;
+    stopDirectVoiceRef.current = stopDirectVoice;
+  }, [toggleDirectVoice, stopDirectVoice]);
+
+  useEffect(() => {
     void getSettings().then(setSettings);
     void getActiveAlertCount().then(setAlertCount);
 
     const winSpeech = new WindowsSpeechController({
       onSpeakingChange: (speaking) => {
+        liveSessionRef.current?.setAssistantSpeaking(speaking);
         if (speaking) {
           setMascotState("speaking");
           if (liveSessionRef.current) setVoicePhase("speaking");
@@ -452,6 +464,7 @@ export const MascotApp: React.FC = () => {
     }).then((u) => unlisteners.push(u));
     void onRomEvent<MascotState>("rom://mascot-state", (st) => {
       setMascotState(st);
+      liveSessionRef.current?.setAssistantSpeaking(st === "speaking");
       if (st === "speaking" && liveSessionRef.current) {
         setVoicePhase("speaking");
       } else if (st === "idle" && liveSessionRef.current && !replyingRef.current) {
@@ -469,16 +482,16 @@ export const MascotApp: React.FC = () => {
     }).then((u) => unlisteners.push(u));
     void onRomEvent<number>("rom://audio-level", setAudioLevel).then((u) => unlisteners.push(u));
     void onRomEvent<boolean>("rom://toggle-direct-voice", () => {
-      void toggleDirectVoice();
+      void toggleDirectVoiceRef.current();
     }).then((u) => unlisteners.push(u));
 
     return () => {
       winSpeech.stop();
       winSpeechRef.current = null;
-      stopDirectVoice();
+      stopDirectVoiceRef.current();
       for (const fn of unlisteners) fn();
     };
-  }, [stopDirectVoice, toggleDirectVoice]);
+  }, []);
 
   const handleMouseDown = async (e: React.MouseEvent) => {
     if (e.button === 2) {

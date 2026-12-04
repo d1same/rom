@@ -88,18 +88,37 @@ export class LocalLiveVoiceSession {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
   private processor: ScriptProcessorNode | null = null;
+  private silentGain: GainNode | null = null;
   private running = false;
   private transcribing = false;
+  private assistantSpeaking = false;
+  private speakingEndedAtMs = 0;
+  private loudBargeFrames = 0;
   private speechActive = false;
   private speechStartMs = 0;
   private lastVoiceMs = 0;
   private chunks: Float32Array[] = [];
   private preRoll: Float32Array[] = [];
   private lastEmitMs = 0;
+  private lastEmittedLevel = 0;
   private cb: LiveVoiceCallbacks;
 
   constructor(callbacks: LiveVoiceCallbacks) {
     this.cb = callbacks;
+  }
+
+  /** Prevents Rom's own external TTS speaker output from triggering false self-barge-in. */
+  setAssistantSpeaking(speaking: boolean): void {
+    if (this.assistantSpeaking && !speaking) {
+      this.speakingEndedAtMs = performance.now();
+    }
+    this.assistantSpeaking = speaking;
+    this.loudBargeFrames = 0;
+    if (speaking) {
+      // Discard any partial echo fragments captured just as Rom began talking
+      this.speechActive = false;
+      this.chunks = [];
+    }
   }
 
   async start(): Promise<void> {
@@ -117,22 +136,32 @@ export class LocalLiveVoiceSession {
     });
 
     const ctx = new AudioContext();
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(2048, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
 
     this.stream = stream;
     this.ctx = ctx;
     this.processor = proc;
+    this.silentGain = silentGain;
     this.running = true;
     this.speechActive = false;
+    this.loudBargeFrames = 0;
     this.chunks = [];
     this.preRoll = [];
     this.cb.onStatusChange("listening");
 
-    const VOICE_THRESH = 0.030;
-    const SILENCE_END_MS = 720;
-    const MAX_UTTERANCE_MS = 9500;
-    const MIN_SPEECH_MS = 260;
+    const VOICE_THRESH = 0.032;
+    const BARGE_IN_THRESH = 0.115;
+    const BARGE_IN_FRAMES = 5; // ~215ms sustained louder speech to intentionally interrupt Rom
+    const POST_SPEAK_COOLDOWN_MS = 450;
+    const SILENCE_END_MS = 760;
+    const MAX_UTTERANCE_MS = 10000;
+    const MIN_SPEECH_MS = 280;
 
     proc.onaudioprocess = (ev) => {
       if (!this.running) return;
@@ -140,19 +169,48 @@ export class LocalLiveVoiceSession {
       const copy = new Float32Array(input.length);
       copy.set(input);
 
-      // Compute RMS amplitude for JARVIS Orb ripples & VAD
+      // Compute RMS amplitude for Kibo ripples & VAD
       let sumSq = 0;
       for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i];
       const rms = Math.sqrt(sumSq / copy.length);
-      const normLevel = Math.min(1, rms * 6.5);
+      const normLevel = rms < 0.008 ? 0 : Math.min(1, rms * 6.5);
 
       const now = performance.now();
-      if (now - this.lastEmitMs > 65) {
+      // Only emit over Tauri IPC when amplitude meaningfully changes (stops silent IPC flood!)
+      if (
+        !this.assistantSpeaking &&
+        now - this.lastEmitMs > 75 &&
+        (Math.abs(normLevel - this.lastEmittedLevel) > 0.04 ||
+          (normLevel === 0 && this.lastEmittedLevel > 0))
+      ) {
         this.lastEmitMs = now;
+        this.lastEmittedLevel = normLevel;
         void emitAudioLevel(normLevel);
       }
 
       if (this.transcribing) return;
+
+      // While Rom is speaking (or during brief speaker echo tail), require sustained loud voice to barge in
+      if (this.assistantSpeaking || now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS) {
+        if (rms >= BARGE_IN_THRESH) {
+          this.loudBargeFrames += 1;
+          if (this.loudBargeFrames >= BARGE_IN_FRAMES) {
+            this.assistantSpeaking = false;
+            this.speakingEndedAtMs = 0;
+            this.loudBargeFrames = 0;
+            this.speechActive = true;
+            this.speechStartMs = now;
+            this.lastVoiceMs = now;
+            this.chunks = [...this.preRoll, copy];
+            this.cb.onStatusChange("capturing");
+            this.cb.onBargeIn?.();
+            void stopSpeaking();
+          }
+        } else {
+          this.loudBargeFrames = 0;
+        }
+        return;
+      }
 
       if (rms >= VOICE_THRESH) {
         this.lastVoiceMs = now;
@@ -161,9 +219,6 @@ export class LocalLiveVoiceSession {
           this.speechStartMs = now;
           this.chunks = [...this.preRoll, copy];
           this.cb.onStatusChange("capturing");
-          // Instant mid-sentence barge-in: stop Rom's TTS immediately when user speaks!
-          this.cb.onBargeIn?.();
-          void stopSpeaking();
         } else {
           this.chunks.push(copy);
         }
@@ -189,7 +244,8 @@ export class LocalLiveVoiceSession {
     };
 
     src.connect(proc);
-    proc.connect(ctx.destination);
+    proc.connect(silentGain);
+    silentGain.connect(ctx.destination);
   }
 
   private async flushUtterance(chunks: Float32Array[], sampleRate: number) {
@@ -235,6 +291,11 @@ export class LocalLiveVoiceSession {
       // ignore
     }
     try {
+      this.silentGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
       void this.ctx?.close();
     } catch {
       // ignore
@@ -245,8 +306,10 @@ export class LocalLiveVoiceSession {
       // ignore
     }
     this.processor = null;
+    this.silentGain = null;
     this.ctx = null;
     this.stream = null;
+    this.lastEmittedLevel = 0;
     void emitAudioLevel(0);
     this.cb.onStatusChange("off");
   }
