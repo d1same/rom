@@ -159,7 +159,7 @@ export function createKiboPebble(): KiboPebbleHandle {
       blending: THREE.NormalBlending,
       depthWrite: false,
     });
-    const mesh = new THREE.Mesh(new THREE.TorusGeometry(0.92, 0.015, 8, 72), mat);
+    const mesh = new THREE.Mesh(new THREE.TorusGeometry(0.84, 0.014, 8, 72), mat);
     mesh.position.set(0, 0.02, -0.34 - i * 0.05);
     group.add(mesh);
     waveRings.push({ mesh, mat, phase: i / 3 });
@@ -384,7 +384,7 @@ export function createKiboPebble(): KiboPebbleHandle {
 
       for (const ring of waveRings) {
         const p = (ringClock + ring.phase) % 1.0;
-        const radiusScale = 0.88 + p * (0.48 + smoothAudio * 0.34);
+        const radiusScale = 0.86 + p * (0.36 + smoothAudio * 0.20);
         ring.mesh.scale.setScalar(radiusScale);
         ring.mat.color.copy(pebbleUniforms.uColorRim.value);
         const env = Math.sin(p * Math.PI);

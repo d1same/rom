@@ -86,7 +86,7 @@ fn update_settings(
 
     if let Some(mascot) = app.get_webview_window("mascot") {
         // Use LogicalSize so 125%/150%/175% Windows DPI scaling never clips the mascot frame!
-        let pad_size = (clamped_size + 48) as f64;
+        let pad_size = (clamped_size + 20) as f64;
         let _ = mascot.set_size(LogicalSize::new(pad_size, pad_size));
         win32::apply_stealth_affinity(&mascot, updated.stealth_on_screen_share);
         if updated.visibility_mode == "hidden" {
@@ -1422,7 +1422,7 @@ pub fn run() {
             };
 
             if let Some(mascot) = handle.get_webview_window("mascot") {
-                let pad_size = (mascot_size + 48) as f64;
+                let pad_size = (mascot_size + 20) as f64;
                 let _ = mascot.set_size(LogicalSize::new(pad_size, pad_size));
                 win32::apply_mascot_window_styles(&mascot);
                 win32::apply_stealth_affinity(&mascot, stealth);

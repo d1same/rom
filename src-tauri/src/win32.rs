@@ -1157,55 +1157,81 @@ pub fn focus_window_by_process(exe_name: &str, title_hint: Option<&str>) -> bool
     }
 }
 
-/// Global Multi-Monitor Cursor Gaze Tracker (~0% CPU):
-/// Watches your mouse pointer across ALL 3-5 monitors (up/down/left/right) and emits smooth
-/// normalized gaze vectors (-1..+1) relative to Rom's current position so Rom's eyes follow you!
+/// Global Multi-Monitor Cursor Gaze Tracker + Pixel-Tight Click-Through Hit-Testing:
+/// Watches your mouse pointer across all monitors, tracks smooth gaze vectors (-1..+1),
+/// and toggles `WS_EX_TRANSPARENT` (`set_ignore_cursor_events`) so any transparent area
+/// around Kibo's pebble silhouette passes clicks straight through to the apps behind it!
 pub fn spawn_global_cursor_gaze(app: AppHandle) {
     thread::spawn(move || {
         let mut last_cursor = (0i32, 0i32);
         let mut last_emitted = (0.0f64, 0.0f64);
+        let mut ignoring_cursor: Option<bool> = None;
 
         loop {
-            thread::sleep(Duration::from_millis(55)); // ~18fps smooth low-CPU eye tracking
+            thread::sleep(Duration::from_millis(30)); // ~33fps responsive click-through & gaze
 
             let Some(mascot) = app.get_webview_window("mascot") else {
                 continue;
             };
             if !mascot.is_visible().unwrap_or(false) {
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(220));
                 continue;
             }
 
             #[cfg(target_os = "windows")]
-            let cursor = {
+            let (cursor, mouse_down) = {
                 use windows::Win32::Foundation::POINT;
+                use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
                 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
                 let mut pt = POINT::default();
-                unsafe {
+                let pos = unsafe {
                     if GetCursorPos(&mut pt).is_ok() {
                         Some((pt.x, pt.y))
                     } else {
                         None
                     }
-                }
+                };
+                let down = unsafe {
+                    (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
+                };
+                (pos, down)
             };
             #[cfg(not(target_os = "windows"))]
-            let cursor: Option<(i32, i32)> = None;
+            let (cursor, mouse_down): (Option<(i32, i32)>, bool) = (None, false);
 
             let Some((cx, cy)) = cursor else {
                 continue;
             };
-
-            if (cx - last_cursor.0).abs() < 4 && (cy - last_cursor.1).abs() < 4 {
-                continue;
-            }
-            last_cursor = (cx, cy);
 
             if let (Ok(m_pos), Ok(m_size)) = (mascot.outer_position(), mascot.outer_size()) {
                 let center_x = m_pos.x as f64 + (m_size.width as f64) * 0.5;
                 let center_y = m_pos.y as f64 + (m_size.height as f64) * 0.5;
                 let dx = (cx as f64) - center_x;
                 let dy = (cy as f64) - center_y;
+
+                // Tight elliptical hit-test matching Kibo's matte ceramic pebble body only
+                let rx = (m_size.width as f64) * 0.31;
+                let ry = (m_size.height as f64) * 0.26;
+                let inside_pebble = rx > 4.0
+                    && ry > 4.0
+                    && ((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry)) <= 1.0;
+
+                // Keep capture active while actively dragging Kibo; otherwise click-through outside body
+                let want_ignore = if mouse_down && ignoring_cursor == Some(false) {
+                    false
+                } else {
+                    !inside_pebble
+                };
+                if ignoring_cursor != Some(want_ignore) {
+                    ignoring_cursor = Some(want_ignore);
+                    let _ = mascot.set_ignore_cursor_events(want_ignore);
+                }
+
+                if (cx - last_cursor.0).abs() < 4 && (cy - last_cursor.1).abs() < 4 {
+                    continue;
+                }
+                last_cursor = (cx, cy);
 
                 // Soft tanh falloff so eyes track smoothly both near Rom and across 3-5 monitors
                 let gx = (dx / 520.0).tanh().clamp(-1.0, 1.0);

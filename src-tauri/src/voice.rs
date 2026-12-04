@@ -75,28 +75,28 @@ pub struct VoiceProgressEvent {
 
 fn normalize_voice_id(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "ryan" => "ryan",
         "lessac" => "lessac",
-        _ => "alan",
+        "cori" | "alan" => "cori",
+        _ => "ryan",
     }
 }
 
 fn voice_spec(voice_id: &str) -> (&'static str, &'static str, &'static str) {
     match normalize_voice_id(voice_id) {
-        "ryan" => (
-            "en_US-ryan-medium",
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx",
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json",
-        ),
         "lessac" => (
-            "en_US-lessac-medium",
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+            "en_US-lessac-high",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high/en_US-lessac-high.onnx",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high/en_US-lessac-high.onnx.json",
+        ),
+        "cori" => (
+            "en_GB-cori-high",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/cori/high/en_GB-cori-high.onnx",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/cori/high/en_GB-cori-high.onnx.json",
         ),
         _ => (
-            "en_GB-alan-medium",
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx",
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json",
+            "en_US-ryan-high",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high.onnx",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high.onnx.json",
         ),
     }
 }
@@ -432,6 +432,7 @@ fn speak_with_piper_synced(
     app: &AppHandle,
     piper_exe: &Path,
     onnx_model: &Path,
+    cfg_path: &Path,
     text: &str,
     speed: f32,
 ) -> Result<(), String> {
@@ -444,20 +445,40 @@ fn speak_with_piper_synced(
         chrono::Utc::now().timestamp_millis()
     ));
 
-    // Piper length_scale is inverse speed (faster speech -> smaller length_scale)
-    let length_scale = (1.0 / speed.clamp(0.75, 1.4)).clamp(0.72, 1.35);
-    let mut synth = Command::new(piper_exe)
+    let exe_dir = piper_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(piper_dir);
+    let espeak_dir = [
+        exe_dir.join("espeak-ng-data"),
+        piper_dir().join("espeak-ng-data"),
+        piper_dir().join("piper").join("espeak-ng-data"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir());
+
+    // Piper length_scale is inverse speed (1.0 = natural studio cadence)
+    let length_scale = (1.0 / speed.clamp(0.8, 1.35)).clamp(0.74, 1.25);
+    let mut cmd = Command::new(piper_exe);
+    cmd.current_dir(&exe_dir)
         .args([
             "--model",
             &onnx_model.to_string_lossy(),
+            "--config",
+            &cfg_path.to_string_lossy(),
             "--output_file",
             &wav_path.to_string_lossy(),
             "--length_scale",
             &format!("{:.2}", length_scale),
-        ])
+        ]);
+    if let Some(ref ed) = espeak_dir {
+        cmd.args(["--espeak_data", &ed.to_string_lossy()]);
+    }
+
+    let mut synth = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed launching Piper: {}", e))?;
@@ -466,10 +487,12 @@ fn speak_with_piper_synced(
         let _ = stdin.write_all(text.as_bytes());
         let _ = stdin.write_all(b"\n");
     }
-    let status = synth.wait().map_err(|e| e.to_string())?;
-    if !status.success() || !wav_path.is_file() {
+    let output = synth.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() || !wav_path.is_file() {
+        let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        log::warn!("Piper TTS synthesis failed: {}", err_txt);
         let _ = fs::remove_file(&wav_path);
-        return Err("Piper synthesis failed".to_string());
+        return Err(format!("Piper synthesis failed: {}", err_txt));
     }
 
     // Compute exact 25 FPS RMS energy envelope for real-time JARVIS Orb ripples!
@@ -529,7 +552,7 @@ fn play_single_sentence(app: &AppHandle, clean: &str, speed: f32, preset: &str) 
         if let Some(piper_exe) = find_piper_exe() {
             let (onnx_path, cfg_path) = neural_voice_paths(preset);
             if onnx_path.is_file() && cfg_path.is_file() {
-                if speak_with_piper_synced(app, &piper_exe, &onnx_path, clean, speed).is_ok() {
+                if speak_with_piper_synced(app, &piper_exe, &onnx_path, &cfg_path, clean, speed).is_ok() {
                     return;
                 }
             }

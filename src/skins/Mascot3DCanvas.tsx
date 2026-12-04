@@ -77,7 +77,7 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
-    camera.position.set(0, 0.04, 4.9);
+    camera.position.set(0, 0.02, 4.25);
     camera.lookAt(0, 0, 0);
 
     const pivot = new THREE.Group();

@@ -395,7 +395,7 @@ export const MascotApp: React.FC = () => {
           ? "Click: Talk to Rom (sees your mouse & screens) · Right-Click: Menu & Chat · Drag: Move"
           : "Click: Ask Rom · Right-Click: Menu · Drag: Move"
       }
-      className="relative w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-3 overflow-visible"
+      className="relative w-full h-full flex items-center justify-center bg-transparent cursor-grab active:cursor-grabbing group p-1 overflow-visible"
     >
       <div className="transition-transform duration-150 group-hover:scale-[1.03]">
         <MascotRenderer

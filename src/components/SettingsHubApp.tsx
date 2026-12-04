@@ -92,9 +92,9 @@ const NAV_ITEMS: { id: SimpleTab; label: string; icon: React.ReactNode }[] = [
 ];
 
 const PIPER_VOICE_OPTIONS: { id: VoicePreset; name: string; desc: string }[] = [
-  { id: "alan", name: "Alan", desc: "Calm British" },
-  { id: "ryan", name: "Ryan", desc: "Natural American" },
-  { id: "lessac", name: "Lessac", desc: "Warm Studio" },
+  { id: "ryan", name: "Ryan (High)", desc: "Natural American" },
+  { id: "lessac", name: "Lessac (High)", desc: "Warm Studio" },
+  { id: "cori", name: "Cori (High)", desc: "Crisp British" },
 ];
 
 const POPUP_STYLES: { id: PopupStyle; name: string }[] = [
@@ -555,6 +555,34 @@ export const SettingsHubApp: React.FC = () => {
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
+                      onClick={() => void selectVoicePreset(
+                        settings.voicePreset === "lessac" || settings.voicePreset === "cori"
+                          ? settings.voicePreset
+                          : "ryan"
+                      )}
+                      style={{
+                        backgroundColor:
+                          settings.voiceBackend === "neural_piper"
+                            ? "var(--rom-accent-soft)"
+                            : "var(--rom-bg-input)",
+                        borderColor:
+                          settings.voiceBackend === "neural_piper"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-border)",
+                        color:
+                          settings.voiceBackend === "neural_piper"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-text)",
+                      }}
+                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
+                    >
+                      <div className="font-semibold text-[11px]">Studio Neural (Recommended)</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                        Human-sounding local HD voice
+                      </div>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void patch({ voiceBackend: "windows_native", voiceEnabled: true })}
                       style={{
                         backgroundColor:
@@ -574,35 +602,7 @@ export const SettingsHubApp: React.FC = () => {
                     >
                       <div className="font-semibold text-[11px]">Windows Built-In</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
-                        Instant · 0 MB download
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void selectVoicePreset(
-                        settings.voicePreset === "ryan" || settings.voicePreset === "lessac"
-                          ? settings.voicePreset
-                          : "alan"
-                      )}
-                      style={{
-                        backgroundColor:
-                          settings.voiceBackend === "neural_piper"
-                            ? "var(--rom-accent-soft)"
-                            : "var(--rom-bg-input)",
-                        borderColor:
-                          settings.voiceBackend === "neural_piper"
-                            ? "var(--rom-accent)"
-                            : "var(--rom-border)",
-                        color:
-                          settings.voiceBackend === "neural_piper"
-                            ? "var(--rom-accent)"
-                            : "var(--rom-text)",
-                      }}
-                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
-                    >
-                      <div className="font-semibold text-[11px]">Offline Neural (Piper)</div>
-                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
-                        Human-like local ONNX (~60 MB)
+                        0 MB download (classic SAPI)
                       </div>
                     </button>
                   </div>
@@ -627,7 +627,7 @@ export const SettingsHubApp: React.FC = () => {
                   ) : (
                     <div className="grid grid-cols-3 gap-2">
                       {PIPER_VOICE_OPTIONS.map((v) => {
-                        const active = (settings.voicePreset || "alan") === v.id;
+                        const active = (settings.voicePreset || "ryan") === v.id;
                         return (
                           <button
                             key={v.id}

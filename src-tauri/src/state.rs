@@ -142,12 +142,12 @@ impl Default for RomSettings {
             ollama_num_ctx: 4096,
             ram_guardrail_min_free_gb: 1.0,
             voice_enabled: true,
-            voice_backend: "windows_native".to_string(),
-            voice_preset: "auto".to_string(),
+            voice_backend: "neural_piper".to_string(),
+            voice_preset: "ryan".to_string(),
             orb_color: "cyan".to_string(),
             orb_click_to_talk: true,
             voice_auto_mute_on_call: true,
-            voice_speed: 1.05,
+            voice_speed: 1.0,
             stt_backend: "whisper_builtin".to_string(),
             stt_whisper_model: "small-q5_1".to_string(),
             stt_language: "auto".to_string(),
@@ -255,9 +255,16 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
         settings.ram_guardrail_min_free_gb = 1.0;
         migrated = true;
     }
-    // Migrate to the single unified JARVIS 3D Energy Orb presence
+    // Migrate to the single unified presence
     if settings.skin != "jarvis_orb" {
         settings.skin = "jarvis_orb".to_string();
+        migrated = true;
+    }
+    // Upgrade legacy default robotic windows_native/auto to high-quality local Piper Neural voice
+    if settings.voice_backend == "windows_native" && settings.voice_preset == "auto" {
+        settings.voice_backend = "neural_piper".to_string();
+        settings.voice_preset = "ryan".to_string();
+        settings.voice_speed = 1.0;
         migrated = true;
     }
     if migrated {
