@@ -1,9 +1,9 @@
-# Bundled 3D Mascot Models
+# Bundled 3D Mascot Models (CC0 1.0 Public Domain)
 
-The bundled `.glb` figurines in `public/models/` are community-shared 3D models sourced from [MakeIt3D](https://makeit3d.app) (attributed under CC BY-NC 4.0 / CC BY 4.0 per [MakeIt3D Terms of Service](https://makeit3d.app/terms-of-service)):
+All 5 bundled fully rigged `.vrm` characters in `public/models/` are released under the **CC0 1.0 Universal (Public Domain)** license from the [Open Source Avatars](https://github.com/ToxSam/open-source-avatars) (`100Avatars`) registry by Polygonal Mind / ToxSam:
 
-- `rom_classic.glb` — *Robot toy* (MakeIt3D Community) — https://makeit3d.app/m/asxowiar
-- `cyber_rover.glb` — *Fluffy cream-colored cartoon puppy character* (MakeIt3D Community) — https://makeit3d.app/m/lI8RIJgWVkO2
-- `cyber_wizard.glb` — *Halloween Witch Owl Figurine* (MakeIt3D Community, mesh-quantized for fast local loading) — https://makeit3d.app/m/4O7fBkX02J8b
-- `stealth_orb.glb` — *Cute green alien figurine with antenna* (MakeIt3D Community) — https://makeit3d.app/m/T3JB0Nzbpz2Y
-- `rack_mate.glb` — *Small red and blue robot character* (MakeIt3D Community) — https://makeit3d.app/m/Cs0IW04L6VMu
+- `rom_classic.vrm` — **Polybot** (`100Avatars`, CC0 1.0, 31 humanoid bones + blink & lip-sync blendshapes)
+- `cyber_rover.vrm` — **CuteSaurus** (`100Avatars R3`, CC0 1.0, 40 humanoid bones + SpringBone physics + full expressions)
+- `stealth_orb.vrm` — **BotBunny** (`100Avatars R3`, CC0 1.0, 52 humanoid bones + SpringBone ears + full expressions)
+- `cyber_wizard.vrm` — **Two-Tails** (`100Avatars R3`, CC0 1.0, 22 humanoid bones + 2 SpringBone groups + full expressions)
+- `rack_mate.vrm` — **SportTV** (`100Avatars R3`, CC0 1.0, 52 humanoid bones + SpringBone hoodie strings + full expressions)

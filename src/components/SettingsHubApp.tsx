@@ -692,7 +692,7 @@ export const SettingsHubApp: React.FC = () => {
                           </span>
                         </div>
                         <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                          Move your mouse left/right to turn the full 3D character, drag horizontally to spin 360° (double-click to reset), or load any custom `.glb` 3D character.
+                          Move your mouse left/right to turn the character&apos;s head &amp; body, drag to spin 360° (double-click to reset), or import any custom `.vrm` or `.glb` avatar.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -719,10 +719,10 @@ export const SettingsHubApp: React.FC = () => {
                         ))}
                         <label className="rom-btn px-2 py-1 text-[10px] font-medium inline-flex items-center gap-1 hover:text-[var(--rom-accent)] cursor-pointer">
                           <Upload className="w-3 h-3" />
-                          Import .glb
+                          Import .vrm / .glb
                           <input
                             type="file"
-                            accept=".glb,model/gltf-binary"
+                            accept=".vrm,.glb,model/gltf-binary"
                             className="hidden"
                             onChange={async (e) => {
                               const file = e.target.files?.[0];
