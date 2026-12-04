@@ -123,7 +123,7 @@ function buildControllerFromGltf(gltf: GLTF, targetHeight = 2.22): LoadedGlbChar
   const model = gltf.scene;
   const wrapper = new THREE.Group();
 
-  // Enhance materials so studio PMREM softbox reflections give rich depth without glare
+  // Enhance materials so embedded painted textures receive full 3D studio lighting & glossy highlights!
   model.traverse((obj) => {
     if (obj instanceof THREE.Mesh) {
       obj.castShadow = false;
@@ -131,8 +131,20 @@ function buildControllerFromGltf(gltf: GLTF, targetHeight = 2.22): LoadedGlbChar
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
         if (m instanceof THREE.MeshStandardMaterial || m instanceof THREE.MeshPhysicalMaterial) {
+          // MakeIt3D models often store their painted color texture in `emissiveMap` with black `color`;
+          // promote it to `map` + gentle emissive fill so real 3D studio light & glossy reflections pop!
+          if (m.emissiveMap && !m.map) {
+            m.map = m.emissiveMap;
+            m.color.setHex(0xffffff);
+            m.emissive.setHex(0xffffff);
+            m.emissiveIntensity = 0.24;
+            m.roughness = 0.38;
+            m.metalness = 0.12;
+          } else {
+            if (m.roughness > 0.78) m.roughness = 0.44;
+            if (m.metalness < 0.05) m.metalness = 0.10;
+          }
           m.envMapIntensity = 1.05;
-          if (m.roughness > 0.85) m.roughness = 0.72;
           m.needsUpdate = true;
         }
       }
