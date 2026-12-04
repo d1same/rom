@@ -8,8 +8,6 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
-  Pin,
-  PinOff,
   RotateCcw,
   Settings,
   Volume2,
@@ -45,7 +43,6 @@ import {
   openSettingsWindow,
   resizeHudWindow,
   setHudFullView,
-  setHudPinned,
   speakText,
 } from "../lib/tauriApi";
 import { getThemeMeta, themeCssVars } from "../lib/themes";
@@ -54,7 +51,6 @@ import { SecretBanner } from "./ui/SecretBanner";
 
 export const HudApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
-  const [hudPinned, setHudPinnedState] = useState(false);
   const [fullView, setFullView] = useState(false);
 
   const [ollama, setOllama] = useState<OllamaStatus | null>(null);
@@ -420,49 +416,32 @@ export const HudApp: React.FC = () => {
                 <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => void toggleFullView()}
-              title={
-                fullView
-                  ? "Return to compact bar beside Rom (Esc)"
-                  : "Expand to spacious Full View for comfortable reading"
-              }
-              style={{
-                color: fullView ? "var(--rom-accent)" : "var(--rom-text-muted)",
-                backgroundColor: fullView ? "var(--rom-accent-soft)" : "transparent",
-              }}
-              className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
-            >
-              {fullView ? (
-                <Minimize2 className="w-3 h-3" strokeWidth={1.75} />
-              ) : (
-                <Maximize2 className="w-3 h-3" strokeWidth={1.75} />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                const next = !hudPinned;
-                setHudPinnedState(next);
-                await setHudPinned(next);
-              }}
-              title={hudPinned ? "Pinned open — click to auto-hide on click away" : "Pin open"}
-              style={{
-                color: hudPinned ? "var(--rom-accent)" : "var(--rom-text-muted)",
-              }}
-              className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
-            >
-              {hudPinned ? (
-                <Pin className="w-3 h-3" strokeWidth={1.75} />
-              ) : (
-                <PinOff className="w-3 h-3" strokeWidth={1.75} />
-              )}
-            </button>
+            {(messageCount > 0 || fullView) && (
+              <button
+                type="button"
+                onClick={() => void toggleFullView()}
+                title={
+                  fullView
+                    ? "Compact view (Esc)"
+                    : "Expand full view"
+                }
+                style={{
+                  color: fullView ? "var(--rom-accent)" : "var(--rom-text-muted)",
+                  backgroundColor: fullView ? "var(--rom-accent-soft)" : "transparent",
+                }}
+                className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
+              >
+                {fullView ? (
+                  <Minimize2 className="w-3 h-3" strokeWidth={1.75} />
+                ) : (
+                  <Maximize2 className="w-3 h-3" strokeWidth={1.75} />
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void openSettingsWindow("appearance")}
-              title="Open Rom Settings & Hub (separate window)"
+              title="Settings"
               style={{ color: "var(--rom-text-muted)" }}
               className="rounded-[4px] p-1 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-text)] transition cursor-pointer"
             >

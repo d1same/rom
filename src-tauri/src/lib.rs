@@ -795,6 +795,11 @@ fn get_voice_status(app: AppHandle) -> voice::VoiceStatus {
 }
 
 #[tauri::command]
+async fn install_neural_voice(app: AppHandle, voice_id: String) -> Result<voice::VoiceStatus, String> {
+    voice::install_neural_voice(app, voice_id).await
+}
+
+#[tauri::command]
 fn speak_text(app: AppHandle, text: String) -> Result<String, String> {
     voice::speak(app, text)
 }
@@ -1461,6 +1466,7 @@ pub fn run() {
             observer::spawn_background_observer(handle.clone());
             ocr::spawn_pinned_ocr_watcher(handle.clone());
             engine::spawn_builtin_bootstrap_and_idle_watchdog(handle.clone());
+            voice::spawn_neural_voice_bootstrap(handle.clone());
 
             if auto_updates {
                 updater::spawn_background_update_checker(handle);
@@ -1519,6 +1525,7 @@ pub fn run() {
             start_manual_call_thread,
             set_call_thread_status,
             get_voice_status,
+            install_neural_voice,
             speak_text,
             stop_speaking,
             set_ram_call_monitor,

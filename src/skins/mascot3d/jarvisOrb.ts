@@ -2,6 +2,8 @@ import * as THREE from "three";
 import type { MascotState } from "../../types/rom";
 import type { MascotTrick } from "../Mascot3DCanvas";
 
+export type OrbColorPreset = "cyan" | "mint" | "gold" | "violet";
+
 export interface JarvisOrbHandle {
   group: THREE.Group;
   update: (
@@ -9,6 +11,7 @@ export interface JarvisOrbHandle {
     timeSec: number,
     state: MascotState,
     audioLevel: number,
+    orbColor: OrbColorPreset,
     lookX: number,
     lookY: number,
     activeTrick: { trick: MascotTrick; progress: number } | null
@@ -252,14 +255,14 @@ export function createJarvisOrb(): JarvisOrbHandle {
 
   return {
     group,
-    update(dt, t, state, audioLevel, lookX, lookY, activeTrick) {
-      // Synthesize a lively organic speech ripple when speaking/on_call if live audioLevel is 0
+    update(dt, t, state, audioLevel, orbColor, lookX, lookY, activeTrick) {
+      // Synthesize a subtle organic speech cadence only if real WAV/mic RMS hasn't arrived yet
       let effectiveAudio = Math.max(0, Math.min(1, audioLevel));
-      if (effectiveAudio < 0.04 && (state === "speaking" || state === "on_call")) {
+      if (effectiveAudio < 0.03 && (state === "speaking" || state === "on_call")) {
         effectiveAudio =
-          0.32 +
-          0.34 * Math.abs(Math.sin(t * 9.5)) +
-          0.22 * Math.abs(Math.sin(t * 16.3 + 1.1));
+          0.26 +
+          0.30 * Math.abs(Math.sin(t * 9.5)) +
+          0.18 * Math.abs(Math.sin(t * 16.3 + 1.1));
       } else if (state === "alert") {
         effectiveAudio = Math.max(effectiveAudio, 0.45 + 0.35 * Math.abs(Math.sin(t * 7.0)));
       } else if (state === "celebrate") {
@@ -270,7 +273,16 @@ export function createJarvisOrb(): JarvisOrbHandle {
         effectiveAudio = 0.02;
       }
 
-      smoothAudio += (effectiveAudio - smoothAudio) * Math.min(1, dt * 12);
+      smoothAudio += (effectiveAudio - smoothAudio) * Math.min(1, dt * 14);
+
+      // Base palette from chosen Orb color preset
+      const presetPalettes: Record<OrbColorPreset, [number, number, number]> = {
+        cyan: [0xd8ffff, 0x1fd8f5, 0x5ef2c0],
+        mint: [0xe6fff7, 0x3ef0b8, 0x76ffd8],
+        gold: [0xfff6d6, 0xffb84d, 0xffe08a],
+        violet: [0xf2e8ff, 0x9b6bff, 0x56d8ff],
+      };
+      const [pCore, pMid, pRim] = presetPalettes[orbColor] ?? presetPalettes.cyan;
 
       // State color palette choreography
       if (state === "alert" || state === "on_hold") {
@@ -285,18 +297,14 @@ export function createJarvisOrb(): JarvisOrbHandle {
         targetCore.setHex(0xffffff);
         targetMid.setHex(0x5ef2c0);
         targetRim.setHex(0xffd466);
-      } else if (state === "speaking" || state === "on_call") {
-        targetCore.setHex(0xf4ffff);
-        targetMid.setHex(0x38f2d8);
-        targetRim.setHex(0x66e0ff);
       } else if (state === "sleeping") {
         targetCore.setHex(0x6ea8b0);
         targetMid.setHex(0x164a56);
         targetRim.setHex(0x286e78);
       } else {
-        targetCore.setHex(0xd4ffff);
-        targetMid.setHex(0x1fd8f5);
-        targetRim.setHex(0x5ef2c0);
+        targetCore.setHex(pCore);
+        targetMid.setHex(pMid);
+        targetRim.setHex(pRim);
       }
 
       const colorLerp = Math.min(1, dt * 5.5);

@@ -646,7 +646,7 @@ pub fn show_quick_menu_anchored(app: &AppHandle) -> Result<(), String> {
         .get_webview_window("quickmenu")
         .ok_or_else(|| "Quick menu window missing".to_string())?;
 
-    place_window_snug_near_mascot(&mascot, &menu, 236.0, 292.0, false);
+    place_window_snug_near_mascot(&mascot, &menu, 224.0, 218.0, false);
 
     let stealth = app
         .state::<AppState>()

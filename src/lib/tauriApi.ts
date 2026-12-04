@@ -42,7 +42,7 @@ import type {
 } from "../types/rom";
 
 export const DEFAULT_SETTINGS: RomSettings = {
-  skin: "rom_classic",
+  skin: "jarvis_orb",
   theme: "obsidian_sage",
   popupStyle: "spotlight",
   mascotSize: 136,
@@ -61,7 +61,9 @@ export const DEFAULT_SETTINGS: RomSettings = {
   ollamaNumCtx: 4096,
   ramGuardrailMinFreeGb: 1.0,
   voiceEnabled: true,
-  voiceBackend: "windows_native",
+  voiceBackend: "neural_piper",
+  voicePreset: "alan",
+  orbColor: "cyan",
   voiceAutoMuteOnCall: true,
   voiceSpeed: 1.05,
   sttBackend: "whisper_builtin",
@@ -590,14 +592,22 @@ export async function setCallThreadStatus(params: {
 export async function getVoiceStatus(): Promise<VoiceStatus> {
   if (!isTauriRuntime()) {
     return {
-      backend: "windows_native",
+      backend: "neural_piper",
+      neuralInstalled: false,
+      activeVoice: "alan",
+      downloading: false,
       kokoroModelInstalled: false,
-      kokoroModelDir: "%APPDATA%\\Rom\\models\\kokoro-en-v0_19",
+      kokoroModelDir: "%APPDATA%\\Rom\\piper",
       callAudioActive: false,
       isSpeaking: false,
     };
   }
   return invoke<VoiceStatus>("get_voice_status");
+}
+
+export async function installNeuralVoice(voiceId: string): Promise<VoiceStatus> {
+  if (!isTauriRuntime()) return getVoiceStatus();
+  return invoke<VoiceStatus>("install_neural_voice", { voiceId });
 }
 
 export async function speakText(text: string): Promise<string> {

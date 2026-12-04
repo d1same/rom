@@ -1,56 +1,320 @@
+use futures_util::StreamExt;
 use serde::Serialize;
-use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::sync::atomic::Ordering;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::{app_data_dir, AppState};
-use crate::{tray, win32};
+use crate::{security, tray, win32};
+
+const PIPER_WIN_ZIP_URL: &str =
+    "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip";
 
 static ACTIVE_SPEECH_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static VOICE_DL_LOCK: OnceLock<AtomicBool> = OnceLock::new();
 
 fn speech_slot() -> &'static Mutex<Option<Child>> {
     ACTIVE_SPEECH_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn voice_dl_lock() -> &'static AtomicBool {
+    VOICE_DL_LOCK.get_or_init(|| AtomicBool::new(false))
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceStatus {
     pub backend: String,
+    pub neural_installed: bool,
+    pub active_voice: String,
+    pub downloading: bool,
     pub kokoro_model_installed: bool,
     pub kokoro_model_dir: String,
     pub call_audio_active: bool,
     pub is_speaking: bool,
 }
 
-pub fn kokoro_model_dir() -> PathBuf {
-    app_data_dir().join("models").join("kokoro-en-v0_19")
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceProgressEvent {
+    pub percent: u32,
+    pub status: String,
+    pub done: bool,
+    pub error: Option<String>,
 }
 
-pub fn is_kokoro_installed() -> bool {
-    let dir = kokoro_model_dir();
-    dir.join("model.onnx").exists()
-        && dir.join("voices.bin").exists()
-        && dir.join("tokens.txt").exists()
+fn normalize_voice_id(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ryan" => "ryan",
+        "lessac" => "lessac",
+        _ => "alan",
+    }
+}
+
+fn voice_spec(voice_id: &str) -> (&'static str, &'static str, &'static str) {
+    match normalize_voice_id(voice_id) {
+        "ryan" => (
+            "en_US-ryan-medium",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json",
+        ),
+        "lessac" => (
+            "en_US-lessac-medium",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+        ),
+        _ => (
+            "en_GB-alan-medium",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx",
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json",
+        ),
+    }
+}
+
+pub fn piper_dir() -> PathBuf {
+    let dir = app_data_dir().join("piper");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn find_piper_exe() -> Option<PathBuf> {
+    let root = piper_dir();
+    for cand in [root.join("piper.exe"), root.join("piper").join("piper.exe")] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn neural_voice_paths(voice_id: &str) -> (PathBuf, PathBuf) {
+    let (stem, _, _) = voice_spec(voice_id);
+    let voices_dir = piper_dir().join("voices");
+    let _ = fs::create_dir_all(&voices_dir);
+    (
+        voices_dir.join(format!("{}.onnx", stem)),
+        voices_dir.join(format!("{}.onnx.json", stem)),
+    )
+}
+
+pub fn is_neural_voice_ready(voice_id: &str) -> bool {
+    let Some(_) = find_piper_exe() else {
+        return false;
+    };
+    let (onnx, cfg) = neural_voice_paths(voice_id);
+    onnx.is_file() && cfg.is_file()
 }
 
 pub fn get_status(app: &AppHandle) -> VoiceStatus {
     let state = app.state::<AppState>();
-    let backend = state
+    let (backend, preset) = state
         .settings
         .lock()
-        .map(|s| s.voice_backend.clone())
-        .unwrap_or_else(|_| "windows_native".to_string());
+        .map(|s| (s.voice_backend.clone(), s.voice_preset.clone()))
+        .unwrap_or_else(|_| ("neural_piper".to_string(), "alan".to_string()));
     let is_speaking = state.is_speaking.load(Ordering::Relaxed);
+    let neural_ready = is_neural_voice_ready(&preset);
 
     VoiceStatus {
-        backend,
-        kokoro_model_installed: is_kokoro_installed(),
-        kokoro_model_dir: kokoro_model_dir().to_string_lossy().to_string(),
+        backend: if neural_ready {
+            "neural_piper".to_string()
+        } else {
+            backend
+        },
+        neural_installed: neural_ready,
+        active_voice: normalize_voice_id(&preset).to_string(),
+        downloading: voice_dl_lock().load(Ordering::Relaxed),
+        kokoro_model_installed: neural_ready,
+        kokoro_model_dir: piper_dir().to_string_lossy().to_string(),
         call_audio_active: win32::is_call_audio_active(),
         is_speaking,
     }
+}
+
+fn emit_voice_progress(app: &AppHandle, percent: u32, status: &str, done: bool, error: Option<String>) {
+    let _ = app.emit(
+        "rom://voice-progress",
+        VoiceProgressEvent {
+            percent,
+            status: status.to_string(),
+            done,
+            error,
+        },
+    );
+}
+
+async fn download_file_progress(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    label: &str,
+    pct_start: u32,
+    pct_span: u32,
+) -> Result<(), String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed ({}): {}", label, e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} downloading {}", resp.status(), label));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let tmp = dest.with_extension("part");
+    let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct = pct_start;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        downloaded += bytes.len() as u64;
+        if total > 0 {
+            let pct = pct_start + ((downloaded * pct_span as u64) / total) as u32;
+            if pct >= last_pct + 3 || pct == pct_start + pct_span {
+                last_pct = pct;
+                emit_voice_progress(app, pct.min(99), label, false, None);
+            }
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    let _ = fs::remove_file(dest);
+    fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Downloads local Piper Neural TTS binary + the selected natural voice ONNX model (100% offline once cached).
+pub async fn install_neural_voice(app: AppHandle, voice_id: String) -> Result<VoiceStatus, String> {
+    let key = normalize_voice_id(&voice_id).to_string();
+    if is_neural_voice_ready(&key) {
+        emit_voice_progress(&app, 100, "Natural neural voice ready", true, None);
+        return Ok(get_status(&app));
+    }
+
+    if voice_dl_lock()
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(get_status(&app));
+    }
+
+    let result: Result<(), String> = async {
+        let client = reqwest::Client::builder()
+            .user_agent("RomDesktopAssistant/1.0")
+            .timeout(Duration::from_secs(240))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        // 1. Download & extract piper_windows_amd64.zip if not installed
+        if find_piper_exe().is_none() {
+            let zip_path = piper_dir().join("piper_windows_amd64.zip");
+            emit_voice_progress(&app, 4, "Downloading local neural voice engine...", false, None);
+            download_file_progress(
+                &app,
+                &client,
+                PIPER_WIN_ZIP_URL,
+                &zip_path,
+                "Downloading neural voice engine...",
+                5,
+                30,
+            )
+            .await?;
+
+            emit_voice_progress(&app, 38, "Extracting neural voice engine...", false, None);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let dest_dir = piper_dir();
+                let out = Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Expand-Archive -LiteralPath $env:ROM_PIPER_ZIP -DestinationPath $env:ROM_PIPER_DIR -Force",
+                    ])
+                    .env("ROM_PIPER_ZIP", zip_path.to_string_lossy().to_string())
+                    .env("ROM_PIPER_DIR", dest_dir.to_string_lossy().to_string())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("Failed extracting Piper: {}", e))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "Failed extracting Piper: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            }
+            let _ = fs::remove_file(&zip_path);
+        }
+
+        // 2. Download selected ONNX neural voice model + config JSON
+        let (stem, onnx_url, json_url) = voice_spec(&key);
+        let (onnx_path, json_path) = neural_voice_paths(&key);
+        if !json_path.is_file() {
+            emit_voice_progress(&app, 44, &format!("Downloading {} voice config...", stem), false, None);
+            download_file_progress(
+                &app,
+                &client,
+                json_url,
+                &json_path,
+                "Downloading voice config...",
+                44,
+                5,
+            )
+            .await?;
+        }
+        if !onnx_path.is_file() {
+            emit_voice_progress(&app, 50, &format!("Downloading natural voice ({})...", key), false, None);
+            download_file_progress(
+                &app,
+                &client,
+                onnx_url,
+                &onnx_path,
+                &format!("Downloading natural voice ({})...", key),
+                50,
+                48,
+            )
+            .await?;
+        }
+
+        emit_voice_progress(&app, 100, "Natural neural voice ready!", true, None);
+        Ok(())
+    }
+    .await;
+
+    voice_dl_lock().store(false, Ordering::SeqCst);
+
+    if let Err(err) = result {
+        emit_voice_progress(&app, 0, "Neural voice download paused", true, Some(err.clone()));
+        return Err(err);
+    }
+
+    Ok(get_status(&app))
+}
+
+/// Quietly installs the default natural neural voice in the background on first launch.
+pub fn spawn_neural_voice_bootstrap(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let (enabled, preset) = app
+            .state::<AppState>()
+            .settings
+            .lock()
+            .map(|s| (s.voice_enabled, s.voice_preset.clone()))
+            .unwrap_or_else(|_| (true, "alan".to_string()));
+        if enabled && !is_neural_voice_ready(&preset) {
+            let _ = install_neural_voice(app, preset).await;
+        }
+    });
 }
 
 pub fn stop_speaking(app: &AppHandle) {
@@ -67,19 +331,176 @@ pub fn stop_speaking(app: &AppHandle) {
             *m = "idle".to_string();
         }
     }
+    let _ = app.emit("rom://audio-level", 0.0_f32);
     let _ = app.emit("rom://mascot-state", "idle");
     tray::update_tray_visuals(app);
 }
 
-/// Speaks concise plain-English text locally on CPU.
-/// Automatically respects WASAPI call-active auto-mute so Rom never talks over a client call.
+/// Reads 16-bit mono/stereo PCM WAV bytes and returns a 25 FPS normalized RMS envelope (0..1)
+/// so the JARVIS 3D Energy Orb ripples in exact syllable-for-syllable sync with Rom's speech!
+fn compute_wav_rms_envelope(wav_bytes: &[u8]) -> Vec<f32> {
+    if wav_bytes.len() < 44 {
+        return Vec::new();
+    }
+    let sample_rate = u32::from_le_bytes([
+        wav_bytes[24],
+        wav_bytes[25],
+        wav_bytes[26],
+        wav_bytes[27],
+    ])
+    .max(8000);
+    let channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]).max(1) as usize;
+
+    // Locate "data" chunk cleanly (some WAV headers include extra metadata before data)
+    let mut pos = 12usize;
+    let mut data_start = 44usize;
+    let mut data_len = wav_bytes.len().saturating_sub(44);
+    while pos + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[pos..pos + 4];
+        let chunk_sz = u32::from_le_bytes([
+            wav_bytes[pos + 4],
+            wav_bytes[pos + 5],
+            wav_bytes[pos + 6],
+            wav_bytes[pos + 7],
+        ]) as usize;
+        if chunk_id == b"data" {
+            data_start = pos + 8;
+            data_len = chunk_sz.min(wav_bytes.len().saturating_sub(data_start));
+            break;
+        }
+        pos = pos.saturating_add(8).saturating_add(chunk_sz);
+    }
+
+    let pcm = &wav_bytes[data_start..data_start + data_len];
+    let bytes_per_frame = (sample_rate as usize / 25).max(1) * channels * 2;
+    let mut env = Vec::new();
+    let mut off = 0usize;
+    while off + 2 <= pcm.len() {
+        let end = (off + bytes_per_frame).min(pcm.len());
+        let mut sum_sq = 0.0_f64;
+        let mut count = 0usize;
+        let mut i = off;
+        while i + 1 < end {
+            let s = i16::from_le_bytes([pcm[i], pcm[i + 1]]) as f64 / 32768.0;
+            sum_sq += s * s;
+            count += 1;
+            i += 2;
+        }
+        let rms = if count > 0 {
+            (sum_sq / count as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        env.push((rms * 4.2).clamp(0.0, 1.0));
+        off = end;
+    }
+    env
+}
+
+#[cfg(target_os = "windows")]
+fn speak_with_piper_synced(
+    app: &AppHandle,
+    piper_exe: &Path,
+    onnx_model: &Path,
+    text: &str,
+    speed: f32,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let wav_path = security::private_cache_dir().join(format!(
+        "rom_tts_{}_{}.wav",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+
+    // Piper length_scale is inverse speed (faster speech -> smaller length_scale)
+    let length_scale = (1.0 / speed.clamp(0.75, 1.4)).clamp(0.72, 1.35);
+    let mut synth = Command::new(piper_exe)
+        .args([
+            "--model",
+            &onnx_model.to_string_lossy(),
+            "--output_file",
+            &wav_path.to_string_lossy(),
+            "--length_scale",
+            &format!("{:.2}", length_scale),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed launching Piper: {}", e))?;
+
+    if let Some(mut stdin) = synth.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let status = synth.wait().map_err(|e| e.to_string())?;
+    if !status.success() || !wav_path.is_file() {
+        let _ = fs::remove_file(&wav_path);
+        return Err("Piper synthesis failed".to_string());
+    }
+
+    // Compute exact 25 FPS RMS energy envelope for real-time JARVIS Orb ripples!
+    let envelope = fs::read(&wav_path)
+        .map(|b| compute_wav_rms_envelope(&b))
+        .unwrap_or_default();
+
+    // Play the synthesized WAV interruptibly via Media.SoundPlayer
+    let play_cmd = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$p = New-Object System.Media.SoundPlayer $env:ROM_TTS_WAV; $p.PlaySync();",
+        ])
+        .env("ROM_TTS_WAV", wav_path.to_string_lossy().to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Audio playback failed: {}", e))?;
+
+    if let Ok(mut slot) = speech_slot().lock() {
+        *slot = Some(play_cmd);
+    }
+
+    let started = Instant::now();
+    loop {
+        let frame_idx = (started.elapsed().as_millis() / 40) as usize;
+        if let Some(&lvl) = envelope.get(frame_idx) {
+            let _ = app.emit("rom://audio-level", lvl);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        let finished = if let Ok(mut slot) = speech_slot().lock() {
+            match slot.as_mut() {
+                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                None => true,
+            }
+        } else {
+            true
+        };
+        if finished {
+            if let Ok(mut slot) = speech_slot().lock() {
+                *slot = None;
+            }
+            break;
+        }
+    }
+
+    let _ = fs::remove_file(&wav_path);
+    Ok(())
+}
+
+/// Speaks concise plain-English text locally on CPU using Piper Neural TTS (with automatic
+/// modern Windows voice fallback if Piper is still downloading on first run).
 pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
     let clean = strip_markdown_for_speech(&text);
     if clean.is_empty() {
         return Ok("empty".to_string());
     }
 
-    let (enabled, backend, auto_mute, speed) = {
+    let (enabled, backend, auto_mute, speed, preset) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
@@ -87,6 +508,7 @@ pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
             s.voice_backend.clone(),
             s.voice_auto_mute_on_call,
             s.voice_speed,
+            s.voice_preset.clone(),
         )
     };
 
@@ -112,22 +534,22 @@ pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
 
     let app_clone = app.clone();
     std::thread::spawn(move || {
-        // Optional native Kokoro-82M via sherpa-onnx when feature + model weights are present
-        #[cfg(feature = "sherpa-tts")]
-        if backend == "kokoro_sherpa" && is_kokoro_installed() {
-            if speak_kokoro_sherpa(&clean, speed).is_ok() {
-                finish_speaking(&app_clone);
-                return;
-            }
-        }
-
-        // Instant zero-download local Windows TTS (passes text via env var — zero injection risk)
         #[cfg(target_os = "windows")]
         {
+            // 1. Primary: Studio-quality local Piper Neural Voice with syllable-synced Orb ripples!
+            if let Some(piper_exe) = find_piper_exe() {
+                let (onnx_path, cfg_path) = neural_voice_paths(&preset);
+                if onnx_path.is_file() && cfg_path.is_file() {
+                    if speak_with_piper_synced(&app_clone, &piper_exe, &onnx_path, &clean, speed).is_ok() {
+                        finish_speaking(&app_clone);
+                        return;
+                    }
+                }
+            }
+
+            // 2. Instant zero-download fallback while Piper downloads on first launch
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-            // System.Speech Rate is -10..10 (map 0.8..1.3 -> -2..3)
             let rate = ((speed - 1.0) * 10.0).round().clamp(-3.0, 4.0) as i32;
             let script = format!(
                 "Add-Type -AssemblyName System.Speech; \
@@ -136,19 +558,17 @@ pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
                  $s.Speak($env:ROM_SPEAK_TEXT);",
                 rate
             );
-
-            let child_res = Command::new("powershell.exe")
+            if let Ok(child) = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .env("ROM_SPEAK_TEXT", &clean)
                 .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-
-            if let Ok(child) = child_res {
+                .spawn()
+            {
                 if let Ok(mut slot) = speech_slot().lock() {
                     *slot = Some(child);
                 }
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(80));
                     let finished = if let Ok(mut slot) = speech_slot().lock() {
                         match slot.as_mut() {
                             Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
@@ -167,7 +587,7 @@ pub fn speak(app: AppHandle, text: String) -> Result<String, String> {
             }
         }
 
-        let _ = speed;
+        let _ = (speed, preset);
         finish_speaking(&app_clone);
     });
 
@@ -182,15 +602,9 @@ fn finish_speaking(app: &AppHandle) {
             *m = "idle".to_string();
         }
     }
+    let _ = app.emit("rom://audio-level", 0.0_f32);
     let _ = app.emit("rom://mascot-state", "idle");
     tray::update_tray_visuals(app);
-}
-
-#[cfg(feature = "sherpa-tts")]
-fn speak_kokoro_sherpa(_text: &str, _speed: f32) -> Result<(), String> {
-    // Hook ready for sherpa-onnx OfflineTtsKokoroModelConfig once kokoro-en-v0_19 ONNX weights
-    // are downloaded into %APPDATA%\Rom\models\kokoro-en-v0_19.
-    Err("Kokoro runtime playback delegated".to_string())
 }
 
 fn strip_markdown_for_speech(input: &str) -> String {

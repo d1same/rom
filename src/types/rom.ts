@@ -10,14 +10,11 @@ export type MascotState =
   | "celebrate"
   | "sleeping";
 
-export type SkinId =
-  | "jarvis_orb"
-  | "rom_classic"
-  | "cyber_wizard"
-  | "neo_clip"
-  | "cyber_rover"
-  | "stealth_orb"
-  | "rack_mate";
+export type SkinId = "jarvis_orb";
+
+export type OrbColorPreset = "cyan" | "mint" | "gold" | "violet";
+
+export type VoicePreset = "alan" | "ryan" | "lessac";
 
 export type ThemeId =
   | "obsidian_sage"
@@ -115,7 +112,9 @@ export interface RomSettings {
   ollamaNumCtx: number;
   ramGuardrailMinFreeGb: number;
   voiceEnabled: boolean;
-  voiceBackend: "kokoro_sherpa" | "windows_native" | "off";
+  voiceBackend: "neural_piper" | "kokoro_sherpa" | "windows_native" | "off";
+  voicePreset: VoicePreset;
+  orbColor: OrbColorPreset;
   voiceAutoMuteOnCall: boolean;
   voiceSpeed: number;
   sttBackend: "whisper_builtin" | "windows_native";
@@ -218,10 +217,20 @@ export interface ModelProgressEvent {
 
 export interface VoiceStatus {
   backend: string;
+  neuralInstalled?: boolean;
+  activeVoice?: string;
+  downloading?: boolean;
   kokoroModelInstalled: boolean;
   kokoroModelDir: string;
   callAudioActive: boolean;
   isSpeaking: boolean;
+}
+
+export interface VoiceProgressEvent {
+  percent: number;
+  status: string;
+  done: boolean;
+  error?: string | null;
 }
 
 export interface SecretDetection {

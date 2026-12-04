@@ -97,7 +97,8 @@ export const MascotApp: React.FC = () => {
     >
       <div className="transition-transform duration-150 group-hover:scale-[1.03]">
         <MascotRenderer
-          skin={settings.skin}
+          skin="jarvis_orb"
+          orbColor={settings.orbColor}
           state={mascotState}
           alertCount={alertCount}
           size={settings.mascotSize}

@@ -88,7 +88,9 @@ pub struct RomSettings {
     pub ollama_num_ctx: u32,
     pub ram_guardrail_min_free_gb: f64,
     pub voice_enabled: bool,
-    pub voice_backend: String, // "kokoro_sherpa" | "windows_native" | "off"
+    pub voice_backend: String, // "neural_piper" | "windows_native" | "off"
+    pub voice_preset: String,  // "alan" (British JARVIS) | "ryan" (Natural) | "lessac" (Studio)
+    pub orb_color: String,     // "cyan" | "mint" | "gold" | "violet"
     pub voice_auto_mute_on_call: bool,
     pub voice_speed: f32,
     pub stt_backend: String,      // "whisper_builtin" | "windows_native"
@@ -120,7 +122,7 @@ pub struct RomSettings {
 impl Default for RomSettings {
     fn default() -> Self {
         Self {
-            skin: "rom_classic".to_string(),
+            skin: "jarvis_orb".to_string(),
             theme: "obsidian_sage".to_string(),
             popup_style: "spotlight".to_string(),
             mascot_size: 136,
@@ -139,7 +141,9 @@ impl Default for RomSettings {
             ollama_num_ctx: 4096,
             ram_guardrail_min_free_gb: 1.0,
             voice_enabled: true,
-            voice_backend: "windows_native".to_string(),
+            voice_backend: "neural_piper".to_string(),
+            voice_preset: "alan".to_string(),
+            orb_color: "cyan".to_string(),
             voice_auto_mute_on_call: true,
             voice_speed: 1.05,
             stt_backend: "whisper_builtin".to_string(),
@@ -247,6 +251,11 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
     // Migrate overly strict legacy 3.5 GB RAM guardrail default -> 1.0 GB for 16 GB Win11 workstations
     if (settings.ram_guardrail_min_free_gb - 3.5).abs() < 0.05 {
         settings.ram_guardrail_min_free_gb = 1.0;
+        migrated = true;
+    }
+    // Migrate to the single unified JARVIS 3D Energy Orb presence
+    if settings.skin != "jarvis_orb" {
+        settings.skin = "jarvis_orb".to_string();
         migrated = true;
     }
     if migrated {

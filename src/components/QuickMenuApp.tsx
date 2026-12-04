@@ -1,13 +1,6 @@
 import React, { useEffect, useState } from "react";
-import {
-  Brain,
-  Camera,
-  Compass,
-  EyeOff,
-  MessageSquare,
-  Settings,
-} from "lucide-react";
-import type { RomSettings, ThemeId } from "../types/rom";
+import { Camera, EyeOff, MessageSquare, Settings } from "lucide-react";
+import type { OrbColorPreset, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
   getSettings,
@@ -19,7 +12,8 @@ import {
   toggleHud,
   updateSettings,
 } from "../lib/tauriApi";
-import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
+import { getThemeMeta, themeCssVars } from "../lib/themes";
+import { ORB_COLOR_PRESETS } from "../skins/registry";
 
 export const QuickMenuApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
@@ -45,16 +39,16 @@ export const QuickMenuApp: React.FC = () => {
   const theme = getThemeMeta(settings.theme);
   const vars = themeCssVars(theme) as React.CSSProperties;
   const frostedBg = theme.isLight
-    ? "rgba(247, 248, 250, 0.92)"
-    : "rgba(15, 19, 24, 0.90)";
+    ? "rgba(247, 248, 250, 0.93)"
+    : "rgba(15, 19, 24, 0.92)";
 
   const runAction = async (fn: () => Promise<unknown>) => {
     await hideQuickMenu();
     await fn();
   };
 
-  const pickTheme = async (id: ThemeId) => {
-    const saved = await updateSettings({ ...settings, theme: id });
+  const pickOrbColor = async (orbColor: OrbColorPreset) => {
+    const saved = await updateSettings({ ...settings, orbColor });
     setSettings(saved);
   };
 
@@ -65,22 +59,12 @@ export const QuickMenuApp: React.FC = () => {
       onClick: () => runAction(() => toggleHud("chat")),
     },
     {
-      label: "Snip Screen Area",
+      label: "Snip Screen",
       icon: <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />,
       onClick: () => runAction(() => startRegionSnip("vision")),
     },
     {
-      label: "Memory & Fix Vault",
-      icon: <Brain className="w-3.5 h-3.5" strokeWidth={1.75} />,
-      onClick: () => runAction(() => openSettingsWindow("memory")),
-    },
-    {
-      label: "Today & Calls",
-      icon: <Compass className="w-3.5 h-3.5" strokeWidth={1.75} />,
-      onClick: () => runAction(() => openSettingsWindow("today")),
-    },
-    {
-      label: "Settings & Appearance",
+      label: "Settings",
       icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} />,
       onClick: () => runAction(() => openSettingsWindow("appearance")),
     },
@@ -123,29 +107,29 @@ export const QuickMenuApp: React.FC = () => {
           </button>
         </div>
 
-        {/* Minimal Theme Swatch Footer */}
+        {/* Clean Orb Color Swatch Footer */}
         <div
           style={{ borderColor: "var(--rom-border)" }}
           className="px-3 py-2 border-t flex items-center justify-between gap-2 shrink-0"
         >
           <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px] truncate">
-            {theme.name}
+            Orb Color
           </span>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {ROM_THEMES.map((t) => {
-              const active = theme.id === t.id;
+          <div className="flex items-center gap-2 shrink-0">
+            {ORB_COLOR_PRESETS.map((preset) => {
+              const active = (settings.orbColor || "cyan") === preset.id;
               return (
                 <button
-                  key={t.id}
+                  key={preset.id}
                   type="button"
-                  onClick={() => void pickTheme(t.id)}
-                  title={t.name}
+                  onClick={() => void pickOrbColor(preset.id)}
+                  title={preset.name}
                   style={{
-                    backgroundColor: t.swatch,
+                    backgroundColor: preset.swatch,
                     outline: active ? "2px solid var(--rom-text)" : "none",
-                    outlineOffset: "1px",
+                    outlineOffset: "1.5px",
                   }}
-                  className="w-3 h-3 rounded-[3px] cursor-pointer transition-transform hover:scale-110"
+                  className="w-3.5 h-3.5 rounded-full cursor-pointer transition-transform hover:scale-110"
                 />
               );
             })}

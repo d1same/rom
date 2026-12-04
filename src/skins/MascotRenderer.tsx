@@ -1,19 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { MascotState, SkinId } from "../types/rom";
-import { RomClassicSvg } from "./RomClassicSvg";
-import { CyberWizardSvg } from "./CyberWizardSvg";
-import { NeoClipSvg } from "./NeoClipSvg";
+import type { MascotState, OrbColorPreset, SkinId } from "../types/rom";
 import { StealthOrbSvg } from "./StealthOrbSvg";
-import { CyberRoverSvg } from "./CyberRoverSvg";
-import { RackMateSvg } from "./RackMateSvg";
 import { Mascot3DCanvas, type MascotTrick } from "./Mascot3DCanvas";
 
 export type { MascotTrick };
 
-const IDLE_TRICKS: MascotTrick[] = ["spin360", "peek", "stretch", "dance", "flip360"];
-
 interface MascotRendererProps {
-  skin: SkinId;
+  skin?: SkinId;
+  orbColor?: OrbColorPreset;
   state: MascotState;
   alertCount?: number;
   size?: number;
@@ -28,7 +22,7 @@ interface MascotRendererProps {
 }
 
 export const MascotRenderer: React.FC<MascotRendererProps> = ({
-  skin,
+  orbColor = "cyan",
   state,
   alertCount = 0,
   size = 136,
@@ -44,60 +38,11 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [localLook, setLocalLook] = useState({ x: 0, y: 0 });
   const [squishKey, setSquishKey] = useState(0);
-  const [hovering, setHovering] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
-  const [internalTrick, setInternalTrick] = useState<{ trick: MascotTrick; nonce: number } | null>(null);
-  const trickIdxRef = useRef(0);
 
   const handleWebGlError = useCallback(() => {
     setWebglFailed(true);
   }, []);
-
-  // Forward external trick signals cleanly
-  useEffect(() => {
-    if (trickSignal) {
-      setInternalTrick(trickSignal);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trickSignal?.nonce]);
-
-  // Spontaneous playful 3D idle tricks every ~16s when happily idle on the desktop
-  useEffect(() => {
-    if (!enableIdleTricks || state !== "idle") return;
-    const interval = window.setInterval(() => {
-      const next = IDLE_TRICKS[trickIdxRef.current % IDLE_TRICKS.length];
-      trickIdxRef.current += 1;
-      setInternalTrick({ trick: next, nonce: Date.now() });
-    }, 16000);
-    return () => window.clearInterval(interval);
-  }, [enableIdleTricks, state]);
-
-  // Subtle ambient glances when no global cursor gaze is supplied
-  useEffect(() => {
-    if (externalGaze) return;
-    if (!interactive || hovering || state !== "idle") {
-      if (state === "thinking") setLocalLook({ x: 0.55, y: -0.35 });
-      else if (state === "scanning") setLocalLook({ x: 0.5, y: 0 });
-      else if (!hovering) setLocalLook({ x: 0, y: 0 });
-      return;
-    }
-
-    const glancePoints = [
-      { x: 0, y: 0 },
-      { x: 0.55, y: -0.15 },
-      { x: 0, y: 0 },
-      { x: -0.55, y: 0.1 },
-      { x: 0.25, y: -0.25 },
-      { x: 0, y: 0 },
-    ];
-    let idx = 0;
-    const timer = setInterval(() => {
-      idx = (idx + 1) % glancePoints.length;
-      setLocalLook(glancePoints[idx]);
-    }, 3000);
-
-    return () => clearInterval(timer);
-  }, [externalGaze, interactive, hovering, state]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!interactive || !containerRef.current) return;
@@ -110,77 +55,43 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
     });
   };
 
-  const handleClickFeedback = () => {
-    if (!interactive) return;
-    setSquishKey((k) => k + 1);
-  };
+  useEffect(() => {
+    if (!interactive) setLocalLook({ x: 0, y: 0 });
+  }, [interactive]);
 
-  const look =
-    state === "sleeping"
-      ? { x: 0, y: 0.25 }
-      : externalGaze ?? localLook;
-
+  const look = state === "sleeping" ? { x: 0, y: 0.2 } : externalGaze ?? localLook;
   const use3D = render3d && !webglFailed;
-
-  const renderFallbackSvg = () => {
-    const sharedProps = {
-      state,
-      alertCount,
-      lookX: look.x,
-      lookY: look.y,
-    };
-    switch (skin) {
-      case "cyber_wizard":
-        return <CyberWizardSvg {...sharedProps} />;
-      case "neo_clip":
-        return <NeoClipSvg {...sharedProps} />;
-      case "jarvis_orb":
-      case "stealth_orb":
-        return <StealthOrbSvg {...sharedProps} />;
-      case "cyber_rover":
-        return <CyberRoverSvg {...sharedProps} />;
-      case "rack_mate":
-        return <RackMateSvg {...sharedProps} />;
-      case "rom_classic":
-      default:
-        return <RomClassicSvg {...sharedProps} />;
-    }
-  };
 
   return (
     <div
       ref={containerRef}
       style={{ width: size, height: size }}
-      onMouseEnter={() => setHovering(true)}
-      onMouseLeave={() => {
-        setHovering(false);
-        setLocalLook({ x: 0, y: 0 });
-      }}
+      onMouseLeave={() => setLocalLook({ x: 0, y: 0 })}
       onMouseMove={handleMouseMove}
-      onMouseDown={handleClickFeedback}
+      onMouseDown={() => {
+        if (interactive) setSquishKey((k) => k + 1);
+      }}
       className={`relative flex items-center justify-center ${className}`}
     >
       {use3D ? (
         <Mascot3DCanvas
-          skin={skin}
           state={state}
-          alertCount={alertCount}
+          orbColor={orbColor}
           size={size}
           lookX={look.x}
           lookY={look.y}
           audioLevel={audioLevel}
-          trickSignal={internalTrick}
+          trickSignal={trickSignal}
           squishNonce={squishKey}
           orbitDrag={orbitDrag}
           onWebGlError={handleWebGlError}
         />
       ) : (
         <div className="w-full h-full flex items-center justify-center">
-          {renderFallbackSvg()}
+          <StealthOrbSvg state={state} alertCount={alertCount} lookX={look.x} lookY={look.y} />
         </div>
       )}
 
-      {/* Clean floating alert badge pill on top of 3D mascot when unread alerts exist */}
       {use3D && alertCount > 0 && (state === "alert" || enableIdleTricks) && (
         <span
           style={{
