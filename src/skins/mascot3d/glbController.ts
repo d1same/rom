@@ -119,7 +119,7 @@ function pickClipForTrick(
   }
 }
 
-function buildControllerFromGltf(gltf: GLTF, targetHeight = 2.08): LoadedGlbCharacter {
+function buildControllerFromGltf(gltf: GLTF, targetHeight = 2.22): LoadedGlbCharacter {
   const model = gltf.scene;
   const wrapper = new THREE.Group();
 
@@ -131,7 +131,7 @@ function buildControllerFromGltf(gltf: GLTF, targetHeight = 2.08): LoadedGlbChar
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
         if (m instanceof THREE.MeshStandardMaterial || m instanceof THREE.MeshPhysicalMaterial) {
-          m.envMapIntensity = 0.95;
+          m.envMapIntensity = 1.05;
           if (m.roughness > 0.85) m.roughness = 0.72;
           m.needsUpdate = true;
         }
