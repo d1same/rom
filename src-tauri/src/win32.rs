@@ -1266,6 +1266,7 @@ pub fn focus_window_by_process(exe_name: &str, title_hint: Option<&str>) -> bool
 pub fn spawn_global_cursor_gaze(app: AppHandle) {
     thread::spawn(move || {
         let mut last_cursor = (0i32, 0i32);
+        let mut last_mascot_pos = (i32::MIN, i32::MIN);
         let mut last_emitted = (0.0f64, 0.0f64);
         let mut ignoring_cursor: Option<bool> = None;
         let mut cached_hwnd_raw: isize = 0;
@@ -1352,22 +1353,33 @@ pub fn spawn_global_cursor_gaze(app: AppHandle) {
                     }
                 }
 
-                if (cx - last_cursor.0).abs() < 6 && (cy - last_cursor.1).abs() < 6 {
+                let cursor_moved = (cx - last_cursor.0).abs() >= 6 || (cy - last_cursor.1).abs() >= 6;
+                let mascot_moved =
+                    (rect.left - last_mascot_pos.0).abs() >= 6 || (rect.top - last_mascot_pos.1).abs() >= 6;
+                if !cursor_moved && !mascot_moved {
                     continue;
                 }
                 last_cursor = (cx, cy);
+                last_mascot_pos = (rect.left, rect.top);
 
                 let gx = (dx / 520.0).tanh().clamp(-1.0, 1.0);
                 let gy = (dy / 360.0).tanh().clamp(-1.0, 1.0);
 
-                if (gx - last_emitted.0).abs() > 0.04 || (gy - last_emitted.1).abs() > 0.04 {
+                if mascot_moved || (gx - last_emitted.0).abs() > 0.04 || (gy - last_emitted.1).abs() > 0.04 {
                     last_emitted = (gx, gy);
                     let _ = app.emit("rom://cursor-gaze", CursorGazeEvent { x: gx, y: gy });
                 }
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = (&app, &mut last_cursor, &mut last_emitted, &mut ignoring_cursor, &mut cached_hwnd_raw);
+                let _ = (
+                    &app,
+                    &mut last_cursor,
+                    &mut last_mascot_pos,
+                    &mut last_emitted,
+                    &mut ignoring_cursor,
+                    &mut cached_hwnd_raw,
+                );
                 thread::sleep(Duration::from_millis(500));
             }
         }
@@ -1619,6 +1631,28 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
                     }
                     thread::sleep(Duration::from_millis(16));
                 }
+
+                // Let the 45ms gaze thread record Kibo's settled window position, then immediately turn
+                // Kibo's head & eyes toward the active work window (or cursor on that monitor) without
+                // waiting for any mouse movement!
+                thread::sleep(Duration::from_millis(65));
+                let perch_cx = (tx as f64) + (mw as f64) * 0.5;
+                let perch_cy = (ty as f64) + (mh as f64) * 0.5;
+                let cursor_on_target_mon = pt.x >= mi.rcMonitor.left
+                    && pt.x < mi.rcMonitor.right
+                    && pt.y >= mi.rcMonitor.top
+                    && pt.y < mi.rcMonitor.bottom;
+                let (look_tx, look_ty) = if cursor_on_target_mon {
+                    (pt.x as f64, pt.y as f64)
+                } else {
+                    (
+                        ((wr.left + wr.right) as f64) * 0.5,
+                        ((wr.top + wr.bottom) as f64) * 0.5,
+                    )
+                };
+                let gx = ((look_tx - perch_cx) / 520.0).tanh().clamp(-1.0, 1.0);
+                let gy = ((look_ty - perch_cy) / 360.0).tanh().clamp(-1.0, 1.0);
+                let _ = app.emit("rom://cursor-gaze", CursorGazeEvent { x: gx, y: gy });
             }
             #[cfg(not(target_os = "windows"))]
             {
