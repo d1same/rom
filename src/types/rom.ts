@@ -106,6 +106,9 @@ export interface RomSettings {
   doubleCopyEnabled: boolean;
   clipboardSecretAutoClearSec: number;
   aiBackend: "builtin_llama" | "external_ollama";
+  cloudProvider: "local" | "gemini";
+  geminiModel: string;
+  geminiApiKey: string;
   ollamaUrl: string;
   ollamaModel: string;
   ollamaKeepAlive: string;
@@ -519,6 +522,13 @@ export interface OpenWindowSummary {
   y: number;
   width: number;
   height: number;
+}
+
+export interface GeminiTestResult {
+  ok: boolean;
+  model: string;
+  latencyMs: number;
+  reply: string;
 }
 
 export interface DesktopAwareness {

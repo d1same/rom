@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Clock,
   Download,
+  ExternalLink,
   FolderOpen,
   Minus,
   Plus,
@@ -70,6 +71,7 @@ import {
   showScreenOverlay,
   snoozeReminder,
   speakText,
+  testGeminiConnection,
   triggerMascotTrick,
   unloadOllamaModel,
   updateSettings,
@@ -143,6 +145,9 @@ export const SettingsHubApp: React.FC = () => {
   const [updProgress, setUpdProgress] = useState<UpdateProgressEvent | null>(null);
   const [unloading, setUnloading] = useState(false);
   const [tokenDraft, setTokenDraft] = useState("");
+  const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
+  const [geminiTesting, setGeminiTesting] = useState(false);
+  const [geminiMsg, setGeminiMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const refreshDiagnostics = useCallback(async () => {
     const [hw, ol, ctx, voice, stt, rStats, rems, bStat] = await Promise.all([
@@ -183,6 +188,7 @@ export const SettingsHubApp: React.FC = () => {
     void getSettings().then((s) => {
       setSettings(s);
       setTokenDraft(s.githubUpdateToken || "");
+      setGeminiKeyDraft(s.geminiApiKey || "");
     });
     void getAppVersion().then(setAppVersion);
     void refreshDiagnostics();
@@ -194,6 +200,7 @@ export const SettingsHubApp: React.FC = () => {
     void onRomEvent<RomSettings>("rom://settings-updated", (s) => {
       setSettings(s);
       setTokenDraft(s.githubUpdateToken || "");
+      setGeminiKeyDraft(s.geminiApiKey || "");
     }).then((u) => unlisteners.push(u));
     void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
       unlisteners.push(u)
@@ -761,42 +768,211 @@ export const SettingsHubApp: React.FC = () => {
                 <div className="space-y-0.5">
                   <h1 className="text-base font-semibold tracking-tight">Brain &amp; Safety</h1>
                   <p style={{ color: "var(--rom-text-muted)" }} className="text-[11px]">
-                    Built-in local AI, your folder-based memory, and desktop action guardrails.
+                    Fast free Google Gemini AI (with local offline fallback), folder memory, and safety guardrails.
                   </p>
                 </div>
 
-                {/* Built-In Local AI */}
+                {/* AI Brain Card: Google Gemini (Free) vs Built-In Local */}
                 <div className="rom-panel p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <div className="font-semibold text-xs flex items-center gap-2">
-                        <span>Built-In AI ({settings.ollamaModel})</span>
+                        <span>AI Brain</span>
                         <span
                           className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
-                            ollama?.activeModelInstalled
+                            settings.cloudProvider === "gemini" && settings.geminiApiKey
                               ? "bg-emerald-500/20 text-emerald-300"
-                              : "bg-amber-500/20 text-amber-300"
+                              : ollama?.activeModelInstalled
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : "bg-amber-500/20 text-amber-300"
                           }`}
                         >
-                          {ollama?.activeModelInstalled ? "Ready" : "Setup Needed"}
+                          {settings.cloudProvider === "gemini" && settings.geminiApiKey
+                            ? `Google ${settings.geminiModel || "gemini-2.5-flash"}`
+                            : settings.cloudProvider === "gemini"
+                              ? "Paste Free Key"
+                              : ollama?.activeModelInstalled
+                                ? "Local Ready"
+                                : "Setup Needed"}
                         </span>
                       </div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        {hardware
-                          ? `${hardware.totalRamGb.toFixed(0)} GB RAM · Runs locally · Free`
-                          : "100% local engine"}
+                        {settings.cloudProvider === "gemini"
+                          ? "Free Google AI Studio tier (no credit card) · Fast, smart, native Vision"
+                          : hardware
+                            ? `${hardware.totalRamGb.toFixed(0)} GB RAM · Offline local fallback`
+                            : "Offline local engine"}
                       </div>
                     </div>
-                    {!ollama?.activeModelInstalled && (
-                      <button
-                        type="button"
-                        onClick={() => void autoSetupLocalAi()}
-                        className="rom-btn-primary px-3 py-1.5 text-[11px] font-semibold cursor-pointer"
-                      >
-                        1-Click Setup
-                      </button>
-                    )}
                   </div>
+
+                  {/* 2-Option AI Switcher */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void patch({ cloudProvider: "gemini" })}
+                      style={{
+                        backgroundColor:
+                          settings.cloudProvider === "gemini"
+                            ? "var(--rom-accent-soft)"
+                            : "var(--rom-bg-input)",
+                        borderColor:
+                          settings.cloudProvider === "gemini"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-border)",
+                        color:
+                          settings.cloudProvider === "gemini"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-text)",
+                      }}
+                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
+                    >
+                      <div className="font-semibold text-[11px]">Google Gemini (Free)</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                        Fast · Smart · Native Vision
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void patch({ cloudProvider: "local" })}
+                      style={{
+                        backgroundColor:
+                          settings.cloudProvider !== "gemini"
+                            ? "var(--rom-accent-soft)"
+                            : "var(--rom-bg-input)",
+                        borderColor:
+                          settings.cloudProvider !== "gemini"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-border)",
+                        color:
+                          settings.cloudProvider !== "gemini"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-text)",
+                      }}
+                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
+                    >
+                      <div className="font-semibold text-[11px]">Built-In Local</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                        100% offline ({settings.ollamaModel})
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* Google Gemini Key + Model Controls */}
+                  {settings.cloudProvider === "gemini" ? (
+                    <div className="space-y-2.5 pt-1 border-t border-[var(--rom-border)]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[11px]">Google AI Studio API Key</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openExternalUrl("https://aistudio.google.com/apikey")
+                          }
+                          style={{ color: "var(--rom-accent)" }}
+                          className="inline-flex items-center gap-1 text-[10px] font-medium hover:underline cursor-pointer"
+                        >
+                          Get Free Key <ExternalLink className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          value={geminiKeyDraft}
+                          onChange={(e) => setGeminiKeyDraft(e.target.value)}
+                          placeholder="Paste your free Google AI Studio key (encrypted locally)"
+                          className="rom-input flex-1 px-2.5 py-1 text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={geminiTesting}
+                          onClick={async () => {
+                            setGeminiMsg(null);
+                            setGeminiTesting(true);
+                            try {
+                              const keyTrim = geminiKeyDraft.trim();
+                              await patch({
+                                cloudProvider: "gemini",
+                                geminiApiKey: keyTrim,
+                              });
+                              const res = await testGeminiConnection(
+                                keyTrim,
+                                settings.geminiModel || "gemini-2.5-flash"
+                              );
+                              setGeminiMsg({
+                                ok: true,
+                                text: `Connected (${res.latencyMs}ms) · ${res.reply}`,
+                              });
+                              void refreshDiagnostics();
+                            } catch (e) {
+                              setGeminiMsg({ ok: false, text: String(e) });
+                            } finally {
+                              setGeminiTesting(false);
+                            }
+                          }}
+                          className="rom-btn-primary px-2.5 py-1 text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {geminiTesting ? "Testing..." : "Save & Test"}
+                        </button>
+                      </div>
+
+                      {geminiMsg && (
+                        <div
+                          className={`text-[10px] ${
+                            geminiMsg.ok ? "text-emerald-300" : "text-rose-400"
+                          }`}
+                        >
+                          {geminiMsg.text}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="font-medium text-[11px]">Gemini Model</span>
+                        <div className="flex items-center gap-1">
+                          {(
+                            [
+                              { id: "gemini-2.5-flash", label: "2.5 Flash (Best)" },
+                              { id: "gemini-2.5-flash-lite", label: "2.5 Flash-Lite (Fastest)" },
+                            ] as const
+                          ).map((m) => {
+                            const active = (settings.geminiModel || "gemini-2.5-flash") === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => void patch({ geminiModel: m.id })}
+                                style={{
+                                  backgroundColor: active
+                                    ? "var(--rom-accent-soft)"
+                                    : "var(--rom-bg-input)",
+                                  borderColor: active ? "var(--rom-accent)" : "var(--rom-border)",
+                                  color: active ? "var(--rom-accent)" : "var(--rom-text-sec)",
+                                }}
+                                className="rounded-[5px] border px-2 py-0.5 text-[10px] cursor-pointer"
+                              >
+                                {m.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    !ollama?.activeModelInstalled && (
+                      <div className="flex items-center justify-between gap-3 pt-1 border-t border-[var(--rom-border)]">
+                        <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                          Download built-in offline model (~2.7 GB)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void autoSetupLocalAi()}
+                          className="rom-btn-primary px-3 py-1 text-[10px] font-semibold cursor-pointer"
+                        >
+                          1-Click Setup
+                        </button>
+                      </div>
+                    )
+                  )}
 
                   {modelProgress && !modelProgress.done && (
                     <div className="space-y-1">
@@ -820,7 +996,7 @@ export const SettingsHubApp: React.FC = () => {
                     <div>
                       <div className="font-medium text-[11px]">Auto Live Web Search</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        Looks up fresh docs, outages, and error codes when needed.
+                        Looks up fresh docs, news, prices, and error codes when needed.
                       </div>
                     </div>
                     <input

@@ -81,7 +81,10 @@ pub struct RomSettings {
     pub brain_dump_hotkey: String,
     pub double_copy_enabled: bool,
     pub clipboard_secret_auto_clear_sec: u32,
-    pub ai_backend: String, // "builtin_llama" (default, zero Ollama!) | "external_ollama"
+    pub ai_backend: String, // "builtin_llama" | "external_ollama"
+    pub cloud_provider: String, // "local" | "gemini"
+    pub gemini_model: String,   // "gemini-2.5-flash" | "gemini-2.5-flash-lite"
+    pub gemini_api_key: String, // DPAPI-encrypted on disk, masked in frontend
     pub ollama_url: String,
     pub ollama_model: String,
     pub ollama_keep_alive: String,
@@ -136,6 +139,9 @@ impl Default for RomSettings {
             double_copy_enabled: true,
             clipboard_secret_auto_clear_sec: 30,
             ai_backend: "builtin_llama".to_string(),
+            cloud_provider: "local".to_string(),
+            gemini_model: "gemini-2.5-flash".to_string(),
+            gemini_api_key: String::new(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             ollama_model: "qwen3.5:4b".to_string(),
             ollama_keep_alive: "3m".to_string(),
@@ -239,8 +245,9 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
         }
     }
     let mut settings: RomSettings = serde_json::from_value(def).ok()?;
-    // Decrypt DPAPI-protected GitHub token in Rust memory only
+    // Decrypt DPAPI-protected tokens in Rust memory only
     settings.github_update_token = security::unprotect_secret(&settings.github_update_token);
+    settings.gemini_api_key = security::unprotect_secret(&settings.gemini_api_key);
     // Enforce local loopback-only Ollama URL even if settings.json was externally modified
     settings.ollama_url = security::validate_loopback_url(&settings.ollama_url)
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
@@ -276,8 +283,9 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
 pub fn save_settings_to_disk(settings: &RomSettings) -> Result<(), String> {
     let path = settings_file_path();
     let mut to_disk = settings.clone();
-    // Protect GitHub PAT at rest using Windows DPAPI (bound to current user profile)
+    // Protect sensitive API tokens at rest using Windows DPAPI (bound to current user profile)
     to_disk.github_update_token = security::protect_secret(&to_disk.github_update_token);
+    to_disk.gemini_api_key = security::protect_secret(&to_disk.gemini_api_key);
     let json = serde_json::to_string_pretty(&to_disk).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
 }
@@ -288,6 +296,9 @@ impl RomSettings {
         let mut copy = self.clone();
         if !copy.github_update_token.trim().is_empty() {
             copy.github_update_token = security::TOKEN_MASK_SENTINEL.to_string();
+        }
+        if !copy.gemini_api_key.trim().is_empty() {
+            copy.gemini_api_key = security::TOKEN_MASK_SENTINEL.to_string();
         }
         copy
     }

@@ -3,6 +3,7 @@ mod audio;
 mod automation;
 mod awareness;
 mod brain;
+mod cloud_ai;
 mod db;
 mod engine;
 mod observer;
@@ -68,9 +69,12 @@ fn update_settings(
 
     let hotkeys_changed = {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
-        // If frontend echoes the masked sentinel, preserve the real decrypted token in Rust state
+        // If frontend echoes the masked sentinel, preserve the real decrypted tokens in Rust state
         if updated.github_update_token == security::TOKEN_MASK_SENTINEL {
             updated.github_update_token = guard.github_update_token.clone();
+        }
+        if updated.gemini_api_key == security::TOKEN_MASK_SENTINEL {
+            updated.gemini_api_key = guard.gemini_api_key.clone();
         }
         let changed = guard.toggle_hotkey != updated.toggle_hotkey
             || guard.ask_hotkey != updated.ask_hotkey
@@ -395,10 +399,32 @@ fn get_hardware_profile(state: tauri::State<'_, AppState>) -> win32::HardwarePro
 async fn check_ollama_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<ollama::OllamaStatus, String> {
-    let (backend, url, model) = {
+    let (backend, url, model, cloud_provider, gemini_model, has_gemini_key) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.ai_backend.clone(), s.ollama_url.clone(), s.ollama_model.clone())
+        (
+            s.ai_backend.clone(),
+            s.ollama_url.clone(),
+            s.ollama_model.clone(),
+            s.cloud_provider.clone(),
+            s.gemini_model.clone(),
+            !s.gemini_api_key.trim().is_empty(),
+        )
     };
+    if cloud_provider == "gemini" && has_gemini_key {
+        let gm = if gemini_model.trim().is_empty() {
+            "gemini-2.5-flash".to_string()
+        } else {
+            gemini_model
+        };
+        return Ok(ollama::OllamaStatus {
+            reachable: true,
+            installed_locally: true,
+            installed_models: vec![gm.clone()],
+            active_model: format!("Google {}", gm),
+            active_model_installed: true,
+            error: None,
+        });
+    }
     if backend == "builtin_llama" {
         let es = engine::get_engine_status(&model, &backend);
         let last_err = engine::get_last_progress().and_then(|p| p.error);
@@ -428,6 +454,28 @@ fn get_model_progress() -> Option<ollama::ModelProgressEvent> {
 }
 
 #[tauri::command]
+async fn test_gemini_connection(
+    state: tauri::State<'_, AppState>,
+    api_key_override: Option<String>,
+    model_override: Option<String>,
+) -> Result<cloud_ai::GeminiTestResult, String> {
+    let (saved_key, saved_model) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.gemini_api_key.clone(), s.gemini_model.clone())
+    };
+    let raw_key = api_key_override.unwrap_or_default();
+    let key = if raw_key.trim().is_empty() || raw_key.trim() == security::TOKEN_MASK_SENTINEL {
+        saved_key
+    } else {
+        raw_key
+    };
+    let model = model_override
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(saved_model);
+    cloud_ai::test_gemini_connection(&key, &model).await
+}
+
+#[tauri::command]
 async fn ask_ollama_stream(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
@@ -437,7 +485,7 @@ async fn ask_ollama_stream(
     images_base64: Option<Vec<String>>,
     force_bypass_ram_guard: Option<bool>,
 ) -> Result<String, String> {
-    let (backend, url, model, keep_alive, num_ctx, min_free) = {
+    let (backend, url, model, keep_alive, num_ctx, min_free, cloud_provider, gemini_model, gemini_key) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
             s.ai_backend.clone(),
@@ -446,16 +494,11 @@ async fn ask_ollama_stream(
             s.ollama_keep_alive.clone(),
             s.ollama_num_ctx,
             s.ram_guardrail_min_free_gb,
+            s.cloud_provider.clone(),
+            s.gemini_model.clone(),
+            s.gemini_api_key.clone(),
         )
     };
-
-    let already_loaded = backend == "builtin_llama" && engine::is_server_running_for(&model);
-    if !already_loaded && min_free > 0.0 && !force_bypass_ram_guard.unwrap_or(false) {
-        let hw = win32::get_hardware_profile(min_free);
-        if let Some(warn) = hw.ram_guardrail_warning {
-            return Err(warn);
-        }
-    }
 
     let active_anim = if images_base64.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
         "scanning"
@@ -463,6 +506,45 @@ async fn ask_ollama_stream(
         "thinking"
     };
     let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
+
+    // Primary fast path: Google Gemini (free AI Studio key, native Vision, sub-second streaming!)
+    if cloud_provider == "gemini" && !gemini_key.trim().is_empty() {
+        match cloud_ai::stream_gemini(
+            &app,
+            &gemini_key,
+            &gemini_model,
+            &system_prompt,
+            &user_prompt,
+            images_base64.clone(),
+            &request_id,
+        )
+        .await
+        {
+            Ok(reply) => {
+                let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+                return Ok(reply);
+            }
+            Err(err) => {
+                // Only fall back to local built-in AI on offline network errors if local model exists
+                let is_offline = err.starts_with("NETWORK_ERROR:");
+                let local_ready = backend == "builtin_llama"
+                    && engine::get_engine_status(&model, &backend).active_model_installed;
+                if !(is_offline && local_ready) {
+                    let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+                    return Err(err.trim_start_matches("NETWORK_ERROR: ").to_string());
+                }
+            }
+        }
+    }
+
+    let already_loaded = backend == "builtin_llama" && engine::is_server_running_for(&model);
+    if !already_loaded && min_free > 0.0 && !force_bypass_ram_guard.unwrap_or(false) {
+        let hw = win32::get_hardware_profile(min_free);
+        if let Some(warn) = hw.ram_guardrail_warning {
+            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+            return Err(warn);
+        }
+    }
 
     let result = if backend == "builtin_llama" {
         engine::stream_chat_builtin(
@@ -1528,6 +1610,7 @@ pub fn run() {
             inspect_target_window,
             get_hardware_profile,
             check_ollama_status,
+            test_gemini_connection,
             get_model_progress,
             ask_ollama_stream,
             unload_ollama_model,

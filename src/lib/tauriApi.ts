@@ -15,6 +15,7 @@ import type {
   DownloadedFileExcerpt,
   FixVaultEntry,
   FocusRadarItem,
+  GeminiTestResult,
   HardwareProfile,
   LaunchResult,
   MascotState,
@@ -56,6 +57,9 @@ export const DEFAULT_SETTINGS: RomSettings = {
   doubleCopyEnabled: true,
   clipboardSecretAutoClearSec: 30,
   aiBackend: "builtin_llama",
+  cloudProvider: "local",
+  geminiModel: "gemini-2.5-flash",
+  geminiApiKey: "",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "qwen3.5:4b",
   ollamaKeepAlive: "3m",
@@ -417,6 +421,16 @@ export async function checkOllamaStatus(): Promise<OllamaStatus> {
     };
   }
   return invoke<OllamaStatus>("check_ollama_status");
+}
+
+export async function testGeminiConnection(
+  apiKeyOverride?: string,
+  modelOverride?: string
+): Promise<GeminiTestResult> {
+  return invoke<GeminiTestResult>("test_gemini_connection", {
+    apiKeyOverride: apiKeyOverride ?? null,
+    modelOverride: modelOverride ?? null,
+  });
 }
 
 export async function getModelProgress(): Promise<ModelProgressEvent | null> {
