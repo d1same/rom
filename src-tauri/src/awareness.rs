@@ -458,6 +458,7 @@ pub fn inspect_desktop_awareness(
     let mut privacy_blocked = false;
     let mut inspected_label = String::new();
     let mut target_rect: Option<(i32, i32, i32, i32)> = None;
+    let mut target_app_name: Option<String> = None;
 
     // 1. Check explicit monitor target ("monitor 2", "left screen", etc.)
     if let Some(mon_idx) = parse_monitor_hint(&hint_str, &monitors) {
@@ -474,11 +475,43 @@ pub fn inspect_desktop_awareness(
         }
     }
 
-    // 2. Check explicit named app / window ("check chrome", "check discord", etc.)
+    // 2. Check explicit named app / window ("check chrome", "check discord", "amazon", etc.)
     if target_rect.is_none() && !hint_str.trim().is_empty() {
-        if let Some(win) = match_window_by_hint(&hint_str, &open_windows) {
+        let mut matched_win = match_window_by_hint(&hint_str, &open_windows);
+        // If user named a website not open in a tab title yet (e.g. "amazon"), target their browser window!
+        if matched_win.is_none() {
+            let low_hint = hint_str.trim().to_lowercase();
+            let looks_like_web = matches!(
+                low_hint.as_str(),
+                "amazon"
+                    | "youtube"
+                    | "google"
+                    | "ebay"
+                    | "walmart"
+                    | "bestbuy"
+                    | "best buy"
+                    | "target"
+                    | "costco"
+                    | "newegg"
+                    | "reddit"
+                    | "github"
+                    | "wikipedia"
+                    | "netflix"
+                    | "spotify"
+                    | "gmail"
+                    | "linkedin"
+                    | "halopsa"
+                    | "halo"
+                    | "jira"
+            );
+            if looks_like_web {
+                matched_win = match_window_by_hint("browser", &open_windows);
+            }
+        }
+        if let Some(win) = matched_win {
             inspected_label = format!("{} — {} (M{})", win.app_name, win.title, win.monitor_index);
             target_rect = Some((win.x, win.y, win.width, win.height));
+            target_app_name = Some(win.app_name.clone());
         }
     }
 
@@ -501,6 +534,7 @@ pub fn inspect_desktop_awareness(
                 inspected_label =
                     format!("{} — {} (M{})", win.app_name, win.title, win.monitor_index);
                 target_rect = Some((win.x, win.y, win.width, win.height));
+                target_app_name = Some(win.app_name.clone());
             }
         } else if let Some(m) = monitors.iter().find(|m| m.index == cursor_monitor_index) {
             inspected_label = m.label.clone();
@@ -553,7 +587,13 @@ pub fn inspect_desktop_awareness(
                 if !black_frame {
                     if include_vision {
                         if agent_fast_mode {
-                            ui_elements = uia::collect_window_ui_elements(rx, ry, clamped_w, clamped_h);
+                            ui_elements = uia::collect_window_ui_elements(
+                                rx,
+                                ry,
+                                clamped_w,
+                                clamped_h,
+                                target_app_name.as_deref(),
+                            );
                             if !ui_elements.is_empty() {
                                 uia::annotate_set_of_mark_rgba(&mut rgba, &ui_elements, rx, ry);
                             }

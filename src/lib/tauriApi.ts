@@ -42,6 +42,7 @@ import type {
   ScreenRecallEntry,
   ScreenRecallStats,
   SecondBrainStatus,
+  SiteSearchTarget,
   SttStatus,
   UpdateInfo,
   VoiceStatus,
@@ -512,6 +513,13 @@ export async function askJarvisTurn(params: {
 
 export async function evaluateMath(expression: string): Promise<string> {
   return invoke<string>("evaluate_math", { expression });
+}
+
+export async function buildSiteSearchUrl(
+  site: string,
+  query: string
+): Promise<SiteSearchTarget> {
+  return invoke<SiteSearchTarget>("build_site_search_url", { site, query });
 }
 
 export async function appendConversationTurn(

@@ -74,6 +74,7 @@ import {
   searchClassicOutlookEmails,
   searchFixVault,
   searchScreenRecall,
+  buildSiteSearchUrl,
   setFocusSprintActive,
   setMascotState,
   showScreenOverlay,
@@ -105,6 +106,7 @@ import {
   extractRunTaskDirective,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
+  parseDirectSiteSearch,
   runDesktopAgentTask,
   selectAwarenessImages,
 } from "../../lib/jarvisBrain";
@@ -452,6 +454,26 @@ export const ChatTab: React.FC<Props> = ({
         .join("\n");
 
       try {
+        // === INSTANT API/URL-FIRST DIRECT WEBSITE SEARCH ("search for mac mini on amazon") ===
+        const directSearch = !opts?.followUp && !useForceWeb && !img ? parseDirectSiteSearch(text) : null;
+        if (directSearch && !directSearch.hasFollowUp) {
+          try {
+            const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
+            await openExternalUrl(target.url);
+            const reply = `Searching **${target.siteName}** for **${target.query}**.`;
+            pushRom({
+              text: reply,
+              statusNote: `Opened ${target.siteName} search`,
+            });
+            if (liveAutoSpeakRef.current) {
+              void speakText(`Searching ${target.siteName} for ${target.query}.`);
+            }
+            return;
+          } catch {
+            // Fall through cleanly to desktop agent if not a built-in direct site
+          }
+        }
+
         // === MULTI-STEP AUTONOMOUS VISUAL DESKTOP AGENT (SCROLL & READ TICKETS/PAGES, CLICK & TYPE REPLIES) ===
         if (!opts?.followUp && !useForceWeb && !img && detectMultiStepTask(text)) {
           cancelAgentRef.current = false;

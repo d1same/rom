@@ -833,6 +833,11 @@ fn evaluate_math(expression: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn build_site_search_url(site: String, query: String) -> Result<jarvis_tools::SiteSearchTarget, String> {
+    jarvis_tools::build_site_search_url(&site, &query)
+}
+
+#[tauri::command]
 fn append_conversation_turn(channel: String, role: String, content: String) -> Result<(), String> {
     db::append_conversation_turn(&channel, &role, &content)
 }
@@ -2020,6 +2025,7 @@ pub fn run() {
             ask_ollama_stream,
             ask_jarvis_turn,
             evaluate_math,
+            build_site_search_url,
             append_conversation_turn,
             load_recent_conversation_turns,
             get_core_memory_block,

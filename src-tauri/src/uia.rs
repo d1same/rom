@@ -1,11 +1,14 @@
 //! Hybrid Windows UI Automation (`IUIAutomation`) + Set-of-Mark (`[1..N]`) Grounding.
 //!
 //! Inspired by Microsoft UFO 2 & OmniParser V2:
-//! - Queries visible, enabled interactive controls (`Edit`, `Button`, `Hyperlink`, `TabItem`,
-//!   `MenuItem`, `ComboBox`, `CheckBox`) inside the target window via native Windows COM UIA
-//!   under a strict latency budget (~25-120ms, max 36 controls, Edit/Search boxes prioritized).
-//! - Stamps crisp numbered `[1]`..`[36]` Set-of-Mark pills directly onto the screenshot RGBA
-//!   buffer so Vision AI picks exact element IDs (`elementId: 1`) instead of guessing pixels.
+//! - For web browsers (Chrome, Edge, Brave, Firefox, Opera, Arc, Vivaldi), locates the active
+//!   web page `UIA_DocumentControlTypeId` content root FIRST so browser tabs, address bar,
+//!   extensions, and Bookmarks/Favorites bars NEVER pollute Set-of-Mark badges!
+//! - Runs a direct `FindAll` pass for `Edit`/`ComboBox` inputs inside the page document (reaching
+//!   search bars at any DOM depth, e.g. Amazon/YouTube/HaloPSA) followed by a budgeted BFS for
+//!   visible buttons & links (~30-160ms, max 36 controls, search boxes always prioritized at `[1]`).
+//! - Draws crisp 1px amber outlines on text inputs + numbered `[1]`..`[36]` Set-of-Mark pills
+//!   directly onto the captured RGBA buffer so Vision models click exact element IDs.
 
 use serde::Serialize;
 
@@ -24,31 +27,188 @@ pub struct UiElementMark {
     pub focused: bool,
 }
 
+/// Returns true if the process name belongs to a Chromium/Gecko web browser.
+pub fn is_browser_process(app_name: &str) -> bool {
+    let low = app_name.trim().to_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    matches!(
+        stem,
+        "chrome"
+            | "msedge"
+            | "brave"
+            | "firefox"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "waterfox"
+            | "floorp"
+            | "zen"
+            | "chromium"
+    )
+}
+
+/// Filters out browser-chrome controls (bookmarks/favorites bar, tab controls, window buttons,
+/// address bar, extensions) so the agent NEVER clicks a favorite icon instead of webpage content.
+pub fn is_browser_chrome_control(role: &str, name: &str, inside_document: bool) -> bool {
+    let low = name.trim().to_lowercase();
+    if !inside_document {
+        if role == "Tab" {
+            return true;
+        }
+        const CHROME_EXACT: &[&str] = &[
+            "back",
+            "forward",
+            "reload",
+            "refresh",
+            "home",
+            "new tab",
+            "close",
+            "minimize",
+            "maximize",
+            "restore",
+            "extensions",
+            "downloads",
+            "favorites",
+            "bookmarks",
+            "all bookmarks",
+            "other bookmarks",
+            "reading list",
+            "side panel",
+            "sidebar",
+            "tab search",
+            "search tabs",
+            "profile",
+            "you",
+            "chrome",
+            "edge",
+            "menu",
+        ];
+        if CHROME_EXACT.iter().any(|k| low == *k) {
+            return true;
+        }
+        const CHROME_SUBSTRINGS: &[&str] = &[
+            "address and search bar",
+            "bookmark",
+            "favorite",
+            "favourite",
+            "customize and control",
+            "settings and more",
+            "view site information",
+            "add this tab to",
+            "show side panel",
+            "tab actions",
+            "google chrome",
+            "microsoft edge",
+        ];
+        if CHROME_SUBSTRINGS.iter().any(|k| low.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes sort priority (lower = more important, shown as `[1]`, `[2]`, ...):
+/// 0 = search/filter Edit or prominent upper-page Edit box
+/// 1 = other Edit / ComboBox input
+/// 2 = Button
+/// 3 = Link
+/// 4 = CheckBox / Radio / MenuItem / Tab
+pub fn score_element_priority(
+    role: &str,
+    name: &str,
+    width: i32,
+    rel_y_in_viewport: f64,
+) -> u8 {
+    let low = name.trim().to_lowercase();
+    match role {
+        "Edit" | "ComboBox" => {
+            let is_search_named = low.contains("search")
+                || low.contains("find")
+                || low.contains("query")
+                || low.contains("filter")
+                || low.contains("look up");
+            if is_search_named || (role == "Edit" && width >= 160 && rel_y_in_viewport <= 0.35) {
+                0
+            } else {
+                1
+            }
+        }
+        "Button" => 2,
+        "Link" => 3,
+        _ => 4,
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[allow(non_upper_case_globals)]
-fn role_label_and_priority(ctrl_id: i32) -> Option<(&'static str, u8)> {
+fn role_label(ctrl_id: i32) -> Option<&'static str> {
     use windows::Win32::UI::Accessibility::*;
     match UIA_CONTROLTYPE_ID(ctrl_id) {
-        UIA_EditControlTypeId => Some(("Edit", 0)),
-        UIA_ComboBoxControlTypeId => Some(("ComboBox", 1)),
-        UIA_ButtonControlTypeId => Some(("Button", 2)),
-        UIA_HyperlinkControlTypeId => Some(("Link", 3)),
-        UIA_TabItemControlTypeId => Some(("Tab", 4)),
-        UIA_MenuItemControlTypeId => Some(("MenuItem", 5)),
-        UIA_CheckBoxControlTypeId => Some(("CheckBox", 6)),
-        UIA_RadioButtonControlTypeId => Some(("Radio", 7)),
+        UIA_EditControlTypeId => Some("Edit"),
+        UIA_ComboBoxControlTypeId => Some("ComboBox"),
+        UIA_ButtonControlTypeId => Some("Button"),
+        UIA_HyperlinkControlTypeId => Some("Link"),
+        UIA_TabItemControlTypeId => Some("Tab"),
+        UIA_MenuItemControlTypeId => Some("MenuItem"),
+        UIA_CheckBoxControlTypeId => Some("CheckBox"),
+        UIA_RadioButtonControlTypeId => Some("Radio"),
         _ => None,
     }
 }
 
-/// Extracts up to 36 visible, interactive Windows UIA elements inside `target_rect` `(rx, ry, rw, rh)`
-/// from the window at `(rx + rw/2, ry + rh/2)` (or `hwnd_raw` if provided), under a hard 130ms budget.
 #[cfg(target_os = "windows")]
+fn process_name_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut path_buf = vec![0u16; 512];
+        let mut sz = path_buf.len() as u32;
+        let out = if QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut sz,
+        )
+        .is_ok()
+        {
+            let full = String::from_utf16_lossy(&path_buf[..sz as usize]);
+            std::path::Path::new(&full)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let _ = CloseHandle(proc_h);
+        out
+    }
+}
+
+/// Extracts up to 36 visible, interactive Windows UIA elements inside `target_rect` `(rx, ry, rw, rh)`
+/// under a strict ~185ms budget. For browsers, anchors strictly inside the active web `Document`
+/// viewport so browser bookmarks/favorites/tabs never crowd out actual webpage controls.
+#[cfg(target_os = "windows")]
+#[allow(non_upper_case_globals)]
 pub fn collect_window_ui_elements(
     rx: i32,
     ry: i32,
     rw: i32,
     rh: i32,
+    app_hint: Option<&str>,
 ) -> Vec<UiElementMark> {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, POINT};
@@ -56,6 +216,7 @@ pub fn collect_window_ui_elements(
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
+    use windows::core::VARIANT;
     use windows::Win32::UI::Accessibility::*;
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
 
@@ -64,7 +225,7 @@ pub fn collect_window_ui_elements(
     }
 
     let started = Instant::now();
-    let deadline = Duration::from_millis(135);
+    let deadline = Duration::from_millis(185);
 
     unsafe {
         let co_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -73,7 +234,7 @@ pub fn collect_window_ui_elements(
         let result = (|| -> Vec<UiElementMark> {
             let probe_pts = [
                 POINT { x: rx + rw / 2, y: ry + rh / 2 },
-                POINT { x: rx + rw / 2, y: ry + (rh / 5).max(32) },
+                POINT { x: rx + rw / 2, y: ry + (rh / 3).max(160) },
                 POINT { x: rx + (rw / 4).max(40), y: ry + rh / 2 },
             ];
             let mut root_hwnd = HWND::default();
@@ -89,6 +250,12 @@ pub fn collect_window_ui_elements(
                 return Vec::new();
             }
 
+            let proc_name = app_hint
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| process_name_for_hwnd(root_hwnd));
+            let is_browser = is_browser_process(&proc_name);
+
             let Ok(uia): Result<IUIAutomation, _> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             else {
@@ -103,101 +270,206 @@ pub fn collect_window_ui_elements(
                 return Vec::new();
             };
 
-            // Iterative BFS traversal (shallow-first!) finds search bars, headers, and visible buttons
-            // in ~25-80ms without ever getting trapped in deep DOM subtrees on giant pages like Amazon!
+            // For web browsers: locate the active visible webpage Document root FIRST!
+            // This jumps straight past the tab strip, address bar, extensions, and Bookmarks/Favorites bar.
+            let mut scan_root = root_el.clone();
+            let mut inside_document = false;
+            let mut clip_left = rx;
+            let mut clip_top = ry;
+            let mut clip_right = rx + rw;
+            let mut clip_bottom = ry + rh;
+
+            if is_browser {
+                if let Ok(doc_cond) = uia.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_DocumentControlTypeId.0),
+                ) {
+                    if let Ok(docs) = root_el.FindAll(TreeScope_Descendants, &doc_cond) {
+                        let count = docs.Length().unwrap_or(0).min(12);
+                        let mut best_doc: Option<(IUIAutomationElement, i64, i32, i32, i32, i32)> =
+                            None;
+                        for idx in 0..count {
+                            let Ok(doc) = docs.GetElement(idx) else {
+                                continue;
+                            };
+                            if doc.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                                continue;
+                            }
+                            let Ok(r) = doc.CurrentBoundingRectangle() else {
+                                continue;
+                            };
+                            let dl = r.left.max(rx);
+                            let dt = r.top.max(ry);
+                            let dr = r.right.min(rx + rw);
+                            let db = r.bottom.min(ry + rh);
+                            let dw = dr - dl;
+                            let dh = db - dt;
+                            if dw >= 240 && dh >= 160 {
+                                let area = (dw as i64) * (dh as i64);
+                                if best_doc.as_ref().map(|b| area > b.1).unwrap_or(true) {
+                                    best_doc = Some((doc, area, dl, dt, dr, db));
+                                }
+                            }
+                        }
+                        if let Some((doc, _, dl, dt, dr, db)) = best_doc {
+                            scan_root = doc;
+                            inside_document = true;
+                            clip_left = dl;
+                            clip_top = dt;
+                            clip_right = dr;
+                            clip_bottom = db;
+                        }
+                    }
+                }
+                // Fallback safety guard if browser did not expose a Document node yet:
+                // exclude the top 132px browser chrome band (tabs + address bar + bookmarks/favorites bar)
+                if !inside_document && rh > 320 {
+                    clip_top = ry + 132;
+                }
+            }
+
+            let clip_h = (clip_bottom - clip_top).max(1) as f64;
+            let mut raw_hits: Vec<(u8, i32, i32, UiElementMark)> = Vec::new();
+
+            let try_record_element = |node: &IUIAutomationElement,
+                                      hits: &mut Vec<(u8, i32, i32, UiElementMark)>| {
+                if node.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                    return;
+                }
+                if !node.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true) {
+                    return;
+                }
+                let Ok(ctrl) = node.CurrentControlType() else {
+                    return;
+                };
+                let Some(role) = role_label(ctrl.0) else {
+                    return;
+                };
+                let Ok(rect) = node.CurrentBoundingRectangle() else {
+                    return;
+                };
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                let cx = rect.left + w / 2;
+                let cy = rect.top + h / 2;
+                let inside = cx >= clip_left
+                    && cx <= clip_right
+                    && cy >= clip_top
+                    && cy <= clip_bottom
+                    && w >= 16
+                    && h >= 14
+                    && w <= rw
+                    && h <= rh;
+                if !inside {
+                    return;
+                }
+
+                let name = node
+                    .CurrentName()
+                    .map(|b| b.to_string().trim().to_string())
+                    .unwrap_or_default();
+
+                if is_browser && is_browser_chrome_control(role, &name, inside_document) {
+                    return;
+                }
+
+                // Keep all Edit/ComboBox controls (even unnamed search boxes),
+                // and named Buttons/Links/Controls (skip unlabeled icon noise).
+                let is_input = role == "Edit" || role == "ComboBox";
+                if !is_input && name.chars().count() < 2 {
+                    return;
+                }
+
+                let dup = hits.iter().any(|(_, _, _, existing)| {
+                    (existing.abs_x - cx).abs() < 14 && (existing.abs_y - cy).abs() < 14
+                });
+                if dup {
+                    return;
+                }
+
+                let focused = node
+                    .CurrentHasKeyboardFocus()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let rel_y = ((cy - clip_top) as f64 / clip_h).clamp(0.0, 1.0);
+                let prio = score_element_priority(role, &name, w, rel_y);
+                let norm_x = ((cx - rx) as f64 / rw as f64).clamp(0.01, 0.99);
+                let norm_y = ((cy - ry) as f64 / rh as f64).clamp(0.01, 0.99);
+                let short_name: String = name.chars().take(48).collect();
+                hits.push((
+                    prio,
+                    cy,
+                    cx,
+                    UiElementMark {
+                        id: 0,
+                        role: role.to_string(),
+                        name: short_name,
+                        abs_x: cx,
+                        abs_y: cy,
+                        width: w,
+                        height: h,
+                        norm_x,
+                        norm_y,
+                        focused,
+                    },
+                ));
+            };
+
+            // PASS 1: Fast direct FindAll for Edit / ComboBox inside scan_root!
+            // Finds search bars (e.g. Amazon #twotabsearchtextbox, YouTube search, HaloPSA filters)
+            // at ANY DOM depth in ~15-40ms without BFS ever running out of depth!
+            if let (Ok(edit_cond), Ok(combo_cond)) = (
+                uia.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_EditControlTypeId.0),
+                ),
+                uia.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_ComboBoxControlTypeId.0),
+                ),
+            ) {
+                if let Ok(input_cond) = uia.CreateOrCondition(&edit_cond, &combo_cond) {
+                    if let Ok(inputs) = scan_root.FindAll(TreeScope_Descendants, &input_cond) {
+                        let count = inputs.Length().unwrap_or(0).min(24);
+                        for idx in 0..count {
+                            if started.elapsed() >= deadline {
+                                break;
+                            }
+                            if let Ok(el) = inputs.GetElement(idx) {
+                                try_record_element(&el, &mut raw_hits);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // PASS 2: Budgeted BFS inside scan_root for visible Buttons, Links, CheckBoxes, etc.
             let mut queue: std::collections::VecDeque<(IUIAutomationElement, u8)> =
                 std::collections::VecDeque::new();
-            queue.push_back((root_el, 0));
+            queue.push_back((scan_root, 0));
 
-            let mut raw_hits: Vec<(u8, i32, i32, UiElementMark)> = Vec::new();
             let mut visited: usize = 0;
+            let max_depth: u8 = if inside_document { 18 } else { 11 };
 
             while let Some((node, depth)) = queue.pop_front() {
-                if started.elapsed() >= deadline || visited >= 420 || raw_hits.len() >= 72 {
+                if started.elapsed() >= deadline || visited >= 560 || raw_hits.len() >= 84 {
                     break;
                 }
                 visited += 1;
 
                 if depth > 0 {
-                    let is_offscreen = node
-                        .CurrentIsOffscreen()
-                        .map(|b| b.as_bool())
-                        .unwrap_or(false);
-                    let is_enabled = node
-                        .CurrentIsEnabled()
-                        .map(|b| b.as_bool())
-                        .unwrap_or(true);
-                    if is_offscreen || !is_enabled {
+                    // Prune offscreen subtrees early so we don't waste budget on scrolled-away DOM nodes
+                    if node.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
                         continue;
                     }
-
-                    if let Ok(ctrl) = node.CurrentControlType() {
-                        if let Some((role, prio)) = role_label_and_priority(ctrl.0) {
-                            if let Ok(rect) = node.CurrentBoundingRectangle() {
-                                let w = rect.right - rect.left;
-                                let h = rect.bottom - rect.top;
-                                let cx = rect.left + w / 2;
-                                let cy = rect.top + h / 2;
-                                let inside = cx >= rx
-                                    && cx <= rx + rw
-                                    && cy >= ry
-                                    && cy <= ry + rh
-                                    && w >= 14
-                                    && h >= 12
-                                    && w <= rw
-                                    && h <= rh;
-                                if inside {
-                                    let name = node
-                                        .CurrentName()
-                                        .map(|b| b.to_string().trim().to_string())
-                                        .unwrap_or_default();
-                                    let focused = node
-                                        .CurrentHasKeyboardFocus()
-                                        .map(|b| b.as_bool())
-                                        .unwrap_or(false);
-
-                                    // Keep all Edit/ComboBox controls (even unnamed search inputs!)
-                                    // and all named buttons/links/tabs
-                                    if prio <= 1 || !name.is_empty() {
-                                        let dup = raw_hits.iter().any(|(_, _, _, existing)| {
-                                            (existing.abs_x - cx).abs() < 12
-                                                && (existing.abs_y - cy).abs() < 12
-                                        });
-                                        if !dup {
-                                            let norm_x = ((cx - rx) as f64 / rw as f64).clamp(0.01, 0.99);
-                                            let norm_y = ((cy - ry) as f64 / rh as f64).clamp(0.01, 0.99);
-                                            let short_name: String = name.chars().take(48).collect();
-                                            raw_hits.push((
-                                                prio,
-                                                cy,
-                                                cx,
-                                                UiElementMark {
-                                                    id: 0,
-                                                    role: role.to_string(),
-                                                    name: short_name,
-                                                    abs_x: cx,
-                                                    abs_y: cy,
-                                                    width: w,
-                                                    height: h,
-                                                    norm_x,
-                                                    norm_y,
-                                                    focused,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    try_record_element(&node, &mut raw_hits);
                 }
 
-                // Expand children up to depth 11 (covers Chromium toolbars + top search/forms cleanly)
-                if depth < 11 {
+                if depth < max_depth {
                     if let Ok(mut child) = walker.GetFirstChildElement(&node) {
                         let mut siblings = 0usize;
                         loop {
-                            if started.elapsed() >= deadline || siblings >= 40 {
+                            if started.elapsed() >= deadline || siblings >= 48 {
                                 break;
                             }
                             siblings += 1;
@@ -211,8 +483,12 @@ pub fn collect_window_ui_elements(
                 }
             }
 
-            // Prioritize inputs/search boxes first, then top-to-bottom reading order
-            raw_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            // Prioritize search/text inputs first, then buttons, then links, in top-to-bottom order
+            raw_hits.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
             raw_hits.truncate(36);
 
             let marks: Vec<UiElementMark> = raw_hits
@@ -224,13 +500,24 @@ pub fn collect_window_ui_elements(
                 })
                 .collect();
 
+            let preview: String = marks
+                .iter()
+                .take(5)
+                .map(|m| format!("[{}:{} '{}']", m.id, m.role, m.name.chars().take(18).collect::<String>()))
+                .collect::<Vec<_>>()
+                .join(" ");
+
             crate::diag::log_line(
                 "UIA",
                 &format!(
-                    "scanned {} nodes -> {} marks in {}ms",
+                    "app='{}' browser={} doc={} scanned={} marks={} in {}ms top={}",
+                    proc_name,
+                    is_browser,
+                    inside_document,
                     visited,
                     marks.len(),
-                    started.elapsed().as_millis()
+                    started.elapsed().as_millis(),
+                    preview
                 ),
             );
             marks
@@ -244,7 +531,13 @@ pub fn collect_window_ui_elements(
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn collect_window_ui_elements(_rx: i32, _ry: i32, _rw: i32, _rh: i32) -> Vec<UiElementMark> {
+pub fn collect_window_ui_elements(
+    _rx: i32,
+    _ry: i32,
+    _rw: i32,
+    _rh: i32,
+    _app_hint: Option<&str>,
+) -> Vec<UiElementMark> {
     Vec::new()
 }
 
@@ -265,8 +558,8 @@ fn digit_bitmap(d: u8) -> [u8; 5] {
     }
 }
 
-/// Draws clean numbered Set-of-Mark `[1]`, `[2]`... badges directly onto the captured window `RgbaImage`
-/// so multimodal vision models can read exact element IDs with zero coordinate drift.
+/// Draws crisp bounding outlines on text inputs + numbered Set-of-Mark `[1]`, `[2]`... badges
+/// directly onto the captured window `RgbaImage` so multimodal vision models read exact element IDs.
 pub fn annotate_set_of_mark_rgba(
     img: &mut image::RgbaImage,
     marks: &[UiElementMark],
@@ -276,7 +569,7 @@ pub fn annotate_set_of_mark_rgba(
     let (img_w, img_h) = img.dimensions();
     let iw = img_w as i32;
     let ih = img_h as i32;
-    let scale: i32 = 2; // 2x pixel scale -> crisp 6x10 digits readable even after 800px resize
+    let scale: i32 = 2; // 2x pixel scale -> crisp 6x10 digits readable even after 960px resize
 
     let set_px = |buf: &mut image::RgbaImage, x: i32, y: i32, rgba: [u8; 4]| {
         if x >= 0 && y >= 0 && x < iw && y < ih {
@@ -294,23 +587,48 @@ pub fn annotate_set_of_mark_rgba(
         if digits.is_empty() {
             continue;
         }
+
+        let is_input = m.role == "Edit" || m.role == "ComboBox";
+        let border_col = if is_input {
+            [240, 198, 116, 255] // Warm amber highlight on text/search inputs
+        } else {
+            [134, 181, 165, 255] // Sage highlight on buttons/links
+        };
+
+        let el_left = (m.abs_x - m.width / 2) - rx;
+        let el_top = (m.abs_y - m.height / 2) - ry;
+        let el_right = el_left + m.width;
+        let el_bottom = el_top + m.height;
+
+        // Draw crisp 2px outline around Edit/ComboBox inputs so Vision clearly sees search boxes
+        if is_input && m.width >= 40 && m.height >= 16 {
+            let x0 = el_left.clamp(0, iw - 1);
+            let x1 = el_right.clamp(0, iw - 1);
+            let y0 = el_top.clamp(0, ih - 1);
+            let y1 = el_bottom.clamp(0, ih - 1);
+            for x in x0..=x1 {
+                set_px(img, x, y0, border_col);
+                set_px(img, x, y0 + 1, border_col);
+                set_px(img, x, y1, border_col);
+                set_px(img, x, y1 - 1, border_col);
+            }
+            for y in y0..=y1 {
+                set_px(img, x0, y, border_col);
+                set_px(img, x0 + 1, y, border_col);
+                set_px(img, x1, y, border_col);
+                set_px(img, x1 - 1, y, border_col);
+            }
+        }
+
         let text_w = (digits.len() as i32) * (3 * scale) + ((digits.len() as i32 - 1) * scale);
         let pad_x = 4;
         let pad_y = 3;
         let box_w = text_w + pad_x * 2;
         let box_h = 5 * scale + pad_y * 2;
 
-        // Place badge slightly inside top-left of element bounding box (clamped inside image)
-        let el_left = (m.abs_x - m.width / 2) - rx;
-        let el_top = (m.abs_y - m.height / 2) - ry;
+        // Place badge at top-left of element bounding box (clamped inside image)
         let bx = el_left.clamp(2, (iw - box_w - 2).max(2));
         let by = el_top.clamp(2, (ih - box_h - 2).max(2));
-
-        let border_col = if m.role == "Edit" || m.role == "ComboBox" {
-            [240, 198, 116, 255] // Warm amber highlight on text/search inputs
-        } else {
-            [134, 181, 165, 255] // Sage highlight on buttons/links
-        };
 
         // Dark pill background + 1px crisp border
         for dy in 0..box_h {
@@ -356,6 +674,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identifies_browser_processes_and_filters_chrome_controls() {
+        assert!(is_browser_process("chrome.exe"));
+        assert!(is_browser_process("msedge.exe"));
+        assert!(is_browser_process("Brave.exe"));
+        assert!(!is_browser_process("OUTLOOK.EXE"));
+        assert!(!is_browser_process("Code.exe"));
+
+        // Outside Document: browser chrome & favorites must be excluded
+        assert!(is_browser_chrome_control("Button", "All Bookmarks", false));
+        assert!(is_browser_chrome_control("Button", "Add this tab to favorites", false));
+        assert!(is_browser_chrome_control("Edit", "Address and search bar", false));
+        assert!(is_browser_chrome_control("Tab", "Amazon.com", false));
+        assert!(is_browser_chrome_control("Button", "Reload", false));
+
+        // Inside Document: real webpage search boxes & buttons are always kept
+        assert!(!is_browser_chrome_control("Edit", "Search Amazon", true));
+        assert!(!is_browser_chrome_control("Button", "Go", true));
+        assert!(!is_browser_chrome_control("Link", "Apple Mac Mini M4", true));
+    }
+
+    #[test]
+    fn prioritizes_search_inputs_first() {
+        assert_eq!(score_element_priority("Edit", "Search Amazon", 420, 0.05), 0);
+        assert_eq!(score_element_priority("Edit", "", 300, 0.12), 0);
+        assert_eq!(score_element_priority("Edit", "ZIP Code", 110, 0.72), 1);
+        assert_eq!(score_element_priority("Button", "Go", 44, 0.05), 2);
+        assert_eq!(score_element_priority("Link", "Mac Mini", 180, 0.40), 3);
+    }
+
+    #[test]
     fn draws_set_of_mark_badges_without_panicking_at_edges() {
         let mut img = image::RgbaImage::from_pixel(320, 200, image::Rgba([255, 255, 255, 255]));
         let marks = vec![
@@ -388,5 +736,8 @@ mod tests {
         // Verify top-left of badge #1 painted dark pill / amber border instead of white background
         let px = img.get_pixel(30, 16);
         assert_ne!(px.0, [255, 255, 255, 255]);
+        // Verify bottom-right amber input outline was drawn on Edit box #1
+        let outline_px = img.get_pixel(209, 43);
+        assert_eq!(outline_px.0, [240, 198, 116, 255]);
     }
 }

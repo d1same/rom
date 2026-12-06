@@ -29,9 +29,144 @@ pub struct JarvisChatMessage {
     pub content: String,
 }
 
-/// Core 6-tool schema in OpenAI / Ollama format (lean, zero-bloat so models pick cleanly).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteSearchTarget {
+    pub site_name: String,
+    pub url: String,
+    pub query: String,
+}
+
+fn encode_url_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.trim().as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{:02X}", other)),
+        }
+    }
+    out
+}
+
+fn encode_url_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.trim().as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            other => out.push_str(&format!("%{:02X}", other)),
+        }
+    }
+    out
+}
+
+/// Deterministically builds an exact HTTPS search-results URL for major websites
+/// (API/URL-first desktop automation — 100% accurate, <1ms, zero fragile pixel clicking).
+pub fn build_site_search_url(site: &str, query: &str) -> Result<SiteSearchTarget, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Search query cannot be empty.".to_string());
+    }
+    let clean_site = site
+        .trim()
+        .to_lowercase()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_end_matches('/')
+        .to_string();
+    if clean_site.is_empty() {
+        return Err("Website name cannot be empty.".to_string());
+    }
+
+    let q_enc = encode_url_query_component(q);
+    let path_enc = encode_url_path_segment(q);
+
+    let (site_name, url) = match clean_site.as_str() {
+        "amazon" | "amazon.com" | "amzn" => ("Amazon", format!("https://www.amazon.com/s?k={}", q_enc)),
+        "youtube" | "youtube.com" | "yt" => ("YouTube", format!("https://www.youtube.com/results?search_query={}", q_enc)),
+        "google" | "google.com" => ("Google", format!("https://www.google.com/search?q={}", q_enc)),
+        "ebay" | "ebay.com" => ("eBay", format!("https://www.ebay.com/sch/i.html?_nkw={}", q_enc)),
+        "walmart" | "walmart.com" => ("Walmart", format!("https://www.walmart.com/search?q={}", q_enc)),
+        "best buy" | "bestbuy" | "bestbuy.com" => ("Best Buy", format!("https://www.bestbuy.com/site/searchpage.jsp?st={}", q_enc)),
+        "target" | "target.com" => ("Target", format!("https://www.target.com/s?searchTerm={}", q_enc)),
+        "costco" | "costco.com" => ("Costco", format!("https://www.costco.com/CatalogSearch?keyword={}", q_enc)),
+        "newegg" | "newegg.com" => ("Newegg", format!("https://www.newegg.com/p/pl?d={}", q_enc)),
+        "home depot" | "homedepot" | "homedepot.com" => ("Home Depot", format!("https://www.homedepot.com/s/{}", path_enc)),
+        "lowes" | "lowe's" | "lowes.com" => ("Lowe's", format!("https://www.lowes.com/search?searchTerm={}", q_enc)),
+        "etsy" | "etsy.com" => ("Etsy", format!("https://www.etsy.com/search?q={}", q_enc)),
+        "microcenter" | "micro center" | "microcenter.com" => ("Micro Center", format!("https://www.microcenter.com/search/search_results.aspx?Ntt={}", q_enc)),
+        "bhphoto" | "b&h" | "bhphotovideo" | "bhphotovideo.com" => ("B&H Photo", format!("https://www.bhphotovideo.com/c/search?q={}", q_enc)),
+        "reddit" | "reddit.com" => ("Reddit", format!("https://www.reddit.com/search/?q={}", q_enc)),
+        "github" | "github.com" => ("GitHub", format!("https://github.com/search?q={}", q_enc)),
+        "wikipedia" | "wiki" | "wikipedia.org" => ("Wikipedia", format!("https://en.wikipedia.org/w/index.php?search={}", q_enc)),
+        "bing" | "bing.com" => ("Bing", format!("https://www.bing.com/search?q={}", q_enc)),
+        "duckduckgo" | "ddg" | "duckduckgo.com" => ("DuckDuckGo", format!("https://duckduckgo.com/?q={}", q_enc)),
+        "maps" | "google maps" | "googlemaps" => ("Google Maps", format!("https://www.google.com/maps/search/{}", path_enc)),
+        "linkedin" | "linkedin.com" => ("LinkedIn", format!("https://www.linkedin.com/search/results/all/?keywords={}", q_enc)),
+        "stackoverflow" | "stack overflow" | "stackoverflow.com" => ("Stack Overflow", format!("https://stackoverflow.com/search?q={}", q_enc)),
+        "imdb" | "imdb.com" => ("IMDb", format!("https://www.imdb.com/find/?q={}", q_enc)),
+        "spotify" | "open.spotify.com" => ("Spotify", format!("https://open.spotify.com/search/{}", path_enc)),
+        "netflix" | "netflix.com" => ("Netflix", format!("https://www.netflix.com/search?q={}", q_enc)),
+        "twitch" | "twitch.tv" => ("Twitch", format!("https://www.twitch.tv/search?term={}", q_enc)),
+        "x" | "twitter" | "x.com" | "twitter.com" => ("X", format!("https://x.com/search?q={}", q_enc)),
+        "npm" | "npmjs" | "npmjs.com" => ("npm", format!("https://www.npmjs.com/search?q={}", q_enc)),
+        "crates" | "crates.io" => ("crates.io", format!("https://crates.io/search?q={}", q_enc)),
+        "microsoft learn" | "ms learn" | "mslearn" | "learn.microsoft.com" => ("Microsoft Learn", format!("https://learn.microsoft.com/en-us/search/?terms={}", q_enc)),
+        "apple" | "apple.com" => ("Apple", format!("https://www.apple.com/us/search/{}", path_enc)),
+        other => {
+            // If it looks like a real public domain (e.g. "ikea.com", "nike.com"), run a clean site-scoped Google search
+            if other.contains('.')
+                && !other.contains(' ')
+                && !other.contains('/')
+                && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            {
+                let scoped = encode_url_query_component(&format!("site:{} {}", other, q));
+                return Ok(SiteSearchTarget {
+                    site_name: other.to_string(),
+                    url: format!("https://www.google.com/search?q={}", scoped),
+                    query: q.to_string(),
+                });
+            }
+            return Err(format!("Unsupported direct site '{}'", site.trim()));
+        }
+    };
+
+    Ok(SiteSearchTarget {
+        site_name: site_name.to_string(),
+        url,
+        query: q.to_string(),
+    })
+}
+
+/// Core lean tool schema in OpenAI / Ollama format (zero-bloat so models pick cleanly).
 pub fn ollama_jarvis_tools(allow_actions: bool) -> Value {
     let mut tools = vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "search_website",
+                "description": "Instantly open search results on a major website in the browser (Amazon, YouTube, Google, eBay, Walmart, Best Buy, Target, Costco, Newegg, Micro Center, Reddit, GitHub, Wikipedia, Google Maps, Spotify, Netflix, LinkedIn, Stack Overflow, Apple, etc.). ALWAYS prefer this over act_on_screen when the user wants to search a known website (e.g. 'search for mac mini on amazon').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "site": {
+                            "type": "string",
+                            "description": "Website name (e.g. 'amazon', 'youtube', 'google', 'best buy', 'ebay', 'reddit')."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Exact item or topic to search for (e.g. 'mac mini', 'usb-c cable')."
+                        }
+                    },
+                    "required": ["site", "query"]
+                }
+            }
+        }),
         serde_json::json!({
             "type": "function",
             "function": {
@@ -148,7 +283,7 @@ pub fn ollama_jarvis_tools(allow_actions: bool) -> Value {
                 "type": "function",
                 "function": {
                     "name": "act_on_screen",
-                    "description": "Execute a real task directly on the user's open desktop or browser window: search inside Amazon/YouTube/any open website, click buttons/links, scroll through tickets/pages, navigate to a URL, fill boxes, or type a reply. ALWAYS call this instead of explaining manual steps.",
+                    "description": "Interact directly with an ALREADY-OPEN desktop app or custom web page on screen: click a specific product/button/link, scroll through tickets/emails/results, search inside a custom/internal website (like HaloPSA/Jira/Outlook), fill a form, or type a reply. For searching major sites like Amazon/YouTube/Google, prefer search_website instead. ALWAYS call a tool instead of explaining manual steps.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -389,10 +524,32 @@ mod tests {
     #[test]
     fn builds_ollama_and_gemini_tool_schemas() {
         let on = ollama_jarvis_tools(true);
-        assert_eq!(on.as_array().unwrap().len(), 7);
+        assert_eq!(on.as_array().unwrap().len(), 8);
         let off = ollama_jarvis_tools(false);
-        assert_eq!(off.as_array().unwrap().len(), 6);
+        assert_eq!(off.as_array().unwrap().len(), 7);
         let gem = gemini_jarvis_tools(true);
-        assert_eq!(gem[0]["functionDeclarations"].as_array().unwrap().len(), 7);
+        assert_eq!(gem[0]["functionDeclarations"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn builds_deterministic_site_search_urls() {
+        let amz = build_site_search_url("Amazon", "mac mini m4").unwrap();
+        assert_eq!(amz.site_name, "Amazon");
+        assert_eq!(amz.url, "https://www.amazon.com/s?k=mac+mini+m4");
+
+        let yt = build_site_search_url("youtube", "rust async").unwrap();
+        assert_eq!(yt.url, "https://www.youtube.com/results?search_query=rust+async");
+
+        let bb = build_site_search_url("best buy", "mac mini & cable").unwrap();
+        assert_eq!(
+            bb.url,
+            "https://www.bestbuy.com/site/searchpage.jsp?st=mac+mini+%26+cable"
+        );
+
+        let domain = build_site_search_url("ikea.com", "standing desk").unwrap();
+        assert!(domain.url.starts_with("https://www.google.com/search?q=site%3Aikea.com+"));
+
+        assert!(build_site_search_url("this page", "mac mini").is_err());
+        assert!(build_site_search_url("amazon", "   ").is_err());
     }
 }

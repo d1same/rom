@@ -581,6 +581,12 @@ export interface JarvisTurnResponse {
   toolCalls: JarvisToolCall[];
 }
 
+export interface SiteSearchTarget {
+  siteName: string;
+  url: string;
+  query: string;
+}
+
 export interface JarvisChatMessage {
   role: "user" | "assistant";
   content: string;

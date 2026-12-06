@@ -13,6 +13,7 @@ import {
   appendConversationTurn,
   askJarvisTurn,
   askOllamaStream,
+  buildSiteSearchUrl,
   evaluateMath,
   executeDesktopAction,
   getActiveAlertCount,
@@ -50,6 +51,7 @@ import {
   extractRunTaskDirective,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
+  parseDirectSiteSearch,
   runDesktopAgentTask,
   selectAwarenessImages,
 } from "../lib/jarvisBrain";
@@ -163,6 +165,33 @@ export const MascotApp: React.FC = () => {
           return;
         }
         pendingVoiceActionRef.current = null;
+      }
+
+      // 0. API/URL-first instant direct website search ("search for mac mini on amazon", "search youtube for ...")
+      // Deterministic <200ms execution — opens exact search results URL with ZERO risk of clicking browser favorites!
+      const directSearch = parseDirectSiteSearch(safeInput);
+      if (directSearch && !directSearch.hasFollowUp) {
+        try {
+          const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
+          await openExternalUrl(target.url);
+          const spoken = `Searching ${target.siteName} for ${target.query}.`;
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-6),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 900;
+          void speakText(spoken);
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+          return;
+        } catch {
+          // Unknown site -> fall through cleanly to visual agent or JARVIS tool reasoning
+        }
       }
 
       // 1. Multi-step visual desktop agent (scroll & read tickets/pages, click & type replies)
@@ -511,7 +540,38 @@ export const MascotApp: React.FC = () => {
           speechBuf.cancel();
           const args = primaryTool.arguments ?? {};
 
-          if (primaryTool.name === "act_on_screen") {
+          if (primaryTool.name === "search_website") {
+            const site = String(args.site || "").trim();
+            const q = String(args.query || safeInput).trim();
+            try {
+              const target = await buildSiteSearchUrl(site, q);
+              await openExternalUrl(target.url);
+              const spoken = `Searching ${target.siteName} for ${target.query}.`;
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
+            } catch {
+              // Unknown/custom internal website -> hand off cleanly to Document-first UIA desktop agent
+              cancelAgentRef.current = false;
+              setVoicePhase("looking");
+              setMascotState("scanning");
+              const result = await runDesktopAgentTask({
+                goal: `Search for ${q} on ${site || "this page"}`,
+                allowActions: s.allowActions,
+                spokenStyle: true,
+                onProgress: (stepText) => {
+                  setVoiceNotice(stepText.slice(0, 38));
+                  setVoicePhase("looking");
+                  setMascotState("scanning");
+                },
+                isCancelled: () => cancelAgentRef.current,
+              });
+              setVoiceNotice(null);
+              if (!result.cancelled && result.answer.trim()) {
+                recordVoicePair(safeInput, result.answer.trim());
+                speakFinal(result.answer.trim());
+              }
+            }
+          } else if (primaryTool.name === "act_on_screen") {
             const rawGoal = String(args.goal || safeInput).trim();
             const targetApp = typeof args.target_app === "string" ? args.target_app.trim() : "";
             const fullGoal =
