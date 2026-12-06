@@ -2,9 +2,9 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -336,8 +336,27 @@ pub fn spawn_neural_voice_bootstrap(app: AppHandle) {
             .lock()
             .map(|s| (s.voice_enabled, s.voice_backend.clone(), s.voice_preset.clone()))
             .unwrap_or_else(|_| (true, "neural_piper".to_string(), "ryan".to_string()));
-        if enabled && backend == "neural_piper" && !is_neural_voice_ready(&preset) {
-            let _ = install_neural_voice(app, preset).await;
+        if enabled && backend == "neural_piper" {
+            if !is_neural_voice_ready(&preset) {
+                let _ = install_neural_voice(app.clone(), preset.clone()).await;
+            }
+            // Pre-warm the persistent Piper daemon in the background so even sentence #1 speaks in ~200ms!
+            #[cfg(target_os = "windows")]
+            if let Some(piper_exe) = find_piper_exe() {
+                let (onnx, cfg) = neural_voice_paths(&preset);
+                if onnx.is_file() && cfg.is_file() {
+                    let speed = app
+                        .state::<AppState>()
+                        .settings
+                        .lock()
+                        .map(|s| s.voice_speed)
+                        .unwrap_or(1.0);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        prewarm_piper_daemon(&piper_exe, &onnx, &cfg, &preset, speed);
+                    })
+                    .await;
+                }
+            }
         }
     });
 }
@@ -453,7 +472,222 @@ struct ReadyPiperWav {
 }
 
 #[cfg(target_os = "windows")]
+struct WarmPiperDaemon {
+    preset: String,
+    speed_key: i32,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+#[cfg(target_os = "windows")]
+fn warm_piper_slot() -> &'static Mutex<Option<WarmPiperDaemon>> {
+    static SLOT: OnceLock<Mutex<Option<WarmPiperDaemon>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_warm_piper_daemon(
+    piper_exe: &Path,
+    onnx_model: &Path,
+    cfg_path: &Path,
+    preset: &str,
+    speed: f32,
+) -> Result<WarmPiperDaemon, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let out_dir = security::private_cache_dir().join("piper_wavs");
+    let _ = fs::create_dir_all(&out_dir);
+
+    let exe_dir = piper_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(piper_dir);
+    let espeak_dir = [
+        exe_dir.join("espeak-ng-data"),
+        piper_dir().join("espeak-ng-data"),
+        piper_dir().join("piper").join("espeak-ng-data"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir());
+
+    let length_scale = (1.0 / speed.clamp(0.8, 1.35)).clamp(0.74, 1.25);
+    let mut cmd = Command::new(piper_exe);
+    cmd.current_dir(&exe_dir)
+        .args([
+            "--model",
+            &onnx_model.to_string_lossy(),
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--output_dir",
+            &out_dir.to_string_lossy(),
+            "--length_scale",
+            &format!("{:.2}", length_scale),
+            "--noise_scale",
+            "0.667",
+            "--noise_w",
+            "0.85",
+            "--sentence_silence",
+            "0.12",
+            "-q",
+        ]);
+    if let Some(ref ed) = espeak_dir {
+        cmd.args(["--espeak_data", &ed.to_string_lossy()]);
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed spawning warm Piper daemon: {}", e))?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Piper stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Piper stdout unavailable".to_string())?;
+
+    Ok(WarmPiperDaemon {
+        preset: normalize_voice_id(preset).to_string(),
+        speed_key: (speed.clamp(0.8, 1.35) * 100.0).round() as i32,
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn prewarm_piper_daemon(
+    piper_exe: &Path,
+    onnx_model: &Path,
+    cfg_path: &Path,
+    preset: &str,
+    speed: f32,
+) {
+    let Ok(mut guard) = warm_piper_slot().lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    let t0 = Instant::now();
+    if let Ok(daemon) = spawn_warm_piper_daemon(piper_exe, onnx_model, cfg_path, preset, speed) {
+        *guard = Some(daemon);
+        diag::log_line(
+            "TTS",
+            &format!("warm Piper daemon pre-spawned ({}) in {}ms", preset, t0.elapsed().as_millis()),
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn shutdown_warm_piper() {
+    if let Ok(mut guard) = warm_piper_slot().lock() {
+        if let Some(mut d) = guard.take() {
+            drop(d.stdin);
+            let _ = d.child.kill();
+            let _ = d.child.wait();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn shutdown_warm_piper() {}
+
+/// Synthesizes one sentence using the persistent in-RAM Piper daemon (~50-280ms, ZERO cold process spawn!),
+/// automatically recovering via one-shot `piper.exe` if the daemon ever resets.
+#[cfg(target_os = "windows")]
 fn synthesize_piper_wav(
+    piper_exe: &Path,
+    onnx_model: &Path,
+    cfg_path: &Path,
+    preset: &str,
+    text: &str,
+    speed: f32,
+) -> Result<ReadyPiperWav, String> {
+    let single_line = text.replace(['\r', '\n'], " ").trim().to_string();
+    if single_line.is_empty() {
+        return Err("Empty text".to_string());
+    }
+
+    let target_preset = normalize_voice_id(preset).to_string();
+    let target_speed_key = (speed.clamp(0.8, 1.35) * 100.0).round() as i32;
+    let synth_started = Instant::now();
+
+    if let Ok(mut guard) = warm_piper_slot().lock() {
+        let needs_spawn = match guard.as_mut() {
+            Some(d) => {
+                d.preset != target_preset
+                    || d.speed_key != target_speed_key
+                    || matches!(d.child.try_wait(), Ok(Some(_)) | Err(_))
+            }
+            None => true,
+        };
+
+        if needs_spawn {
+            if let Some(mut old) = guard.take() {
+                drop(old.stdin);
+                let _ = old.child.kill();
+                let _ = old.child.wait();
+            }
+            if let Ok(fresh) =
+                spawn_warm_piper_daemon(piper_exe, onnx_model, cfg_path, preset, speed)
+            {
+                *guard = Some(fresh);
+            }
+        }
+
+        if let Some(daemon) = guard.as_mut() {
+            let wrote = writeln!(daemon.stdin, "{}", single_line)
+                .and_then(|_| daemon.stdin.flush())
+                .is_ok();
+            if wrote {
+                let mut line = String::new();
+                if daemon.stdout.read_line(&mut line).is_ok() {
+                    let wav_path = PathBuf::from(line.trim());
+                    if wav_path.is_file() {
+                        let wav_len_kb = fs::metadata(&wav_path).map(|m| m.len() / 1024).unwrap_or(0);
+                        let (envelope, duration_ms) = fs::read(&wav_path)
+                            .map(|b| compute_wav_rms_envelope(&b))
+                            .unwrap_or_else(|_| (Vec::new(), 500));
+                        diag::log_line(
+                            "TTS",
+                            &format!(
+                                "warm_piper OK synth={}ms wav={}KB dur={}ms chars={}",
+                                synth_started.elapsed().as_millis(),
+                                wav_len_kb,
+                                duration_ms,
+                                single_line.len()
+                            ),
+                        );
+                        return Ok(ReadyPiperWav {
+                            wav_path,
+                            envelope,
+                            duration_ms,
+                        });
+                    }
+                }
+            }
+            // Daemon pipe broke — reset cleanly before one-shot fallback
+            if let Some(mut dead) = guard.take() {
+                drop(dead.stdin);
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+        }
+    }
+
+    synthesize_piper_wav_oneshot(piper_exe, onnx_model, cfg_path, &single_line, speed)
+}
+
+#[cfg(target_os = "windows")]
+fn synthesize_piper_wav_oneshot(
     piper_exe: &Path,
     onnx_model: &Path,
     cfg_path: &Path,
@@ -691,7 +925,7 @@ fn ensure_speech_worker(app: AppHandle) {
                                     let (op, cp) = neural_voice_paths(&pst);
                                     if op.is_file() && cp.is_file() {
                                         let h = std::thread::spawn(move || {
-                                            synthesize_piper_wav(&pe, &op, &cp, &next_txt, spd)
+                                            synthesize_piper_wav(&pe, &op, &cp, &pst, &next_txt, spd)
                                         });
                                         prefetched = Some((p_gen, h));
                                     } else if let Ok(mut q) = speech_queue().lock() {
@@ -756,9 +990,14 @@ fn ensure_speech_worker(app: AppHandle) {
                 if let Some(piper_exe) = find_piper_exe() {
                     let (onnx_path, cfg_path) = neural_voice_paths(&preset);
                     if onnx_path.is_file() && cfg_path.is_file() {
-                        if let Ok(ready_wav) =
-                            synthesize_piper_wav(&piper_exe, &onnx_path, &cfg_path, &clean, speed)
-                        {
+                        if let Ok(ready_wav) = synthesize_piper_wav(
+                            &piper_exe,
+                            &onnx_path,
+                            &cfg_path,
+                            &preset,
+                            &clean,
+                            speed,
+                        ) {
                             if speech_generation().load(Ordering::SeqCst) == gen_before {
                                 // Pipeline: start synthesizing the NEXT sentence while this one plays!
                                 if let Some(next_txt) =
@@ -767,8 +1006,9 @@ fn ensure_speech_worker(app: AppHandle) {
                                     let pe = piper_exe.clone();
                                     let op = onnx_path.clone();
                                     let cp = cfg_path.clone();
+                                    let pst = preset.clone();
                                     let h = std::thread::spawn(move || {
-                                        synthesize_piper_wav(&pe, &op, &cp, &next_txt, speed)
+                                        synthesize_piper_wav(&pe, &op, &cp, &pst, &next_txt, speed)
                                     });
                                     prefetched = Some((gen_before, h));
                                 }

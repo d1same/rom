@@ -2321,4 +2321,23 @@ mod tests {
         let (x2, _y2) = compute_companion_perch(win, mon, 156, 156, (x1 + 78, y1 + 78));
         assert_eq!(x2, 100 + 14);
     }
+
+    #[test]
+    fn fast_vision_encoder_produces_compact_jpeg_on_worker_thread() {
+        let img = image::RgbaImage::from_fn(1280, 720, |x, y| {
+            image::Rgba([(x % 255) as u8, (y % 255) as u8, ((x + y) % 255) as u8, 255])
+        });
+        let (b64, ms) = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let res = encode_rgba_fast_vision_base64(&img, 960).unwrap();
+            (res, t0.elapsed().as_millis())
+        })
+        .join()
+        .unwrap();
+        let is_jpeg = b64.starts_with("/9j/");
+        println!("VISION_BENCH ms={} kb={} is_jpeg={}", ms, b64.len() / 1024, is_jpeg);
+        assert!(b64.len() > 1000);
+        #[cfg(target_os = "windows")]
+        assert!(is_jpeg, "Expected WIC JPEG (/9j/) on Windows worker thread!");
+    }
 }
