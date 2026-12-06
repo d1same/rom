@@ -445,8 +445,14 @@ pub fn inspect_desktop_awareness(
         (Vec::new(), None, None, false);
 
     let raw_hint = target_hint.unwrap_or_default();
-    let agent_fast_mode = raw_hint.trim() == "__agent__";
-    let hint_str = if agent_fast_mode { String::new() } else { raw_hint };
+    let trimmed_hint = raw_hint.trim();
+    let (agent_fast_mode, hint_str) = if let Some(rest) = trimmed_hint.strip_prefix("__agent__:") {
+        (true, rest.trim().to_string())
+    } else if trimmed_hint == "__agent__" {
+        (true, String::new())
+    } else {
+        (false, raw_hint)
+    };
     let mut privacy_blocked = false;
     let mut inspected_label = String::new();
     let mut target_rect: Option<(i32, i32, i32, i32)> = None;

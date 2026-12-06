@@ -303,6 +303,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             } else if id == "quit" {
                 crate::engine::stop_llama_server();
                 crate::voice::shutdown_warm_piper();
+                crate::audio::shutdown_warm_whisper();
                 app.exit(0);
             }
         })

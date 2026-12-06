@@ -925,7 +925,12 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
             let _ = ensure_model_downloaded(&app_boot, &model_id).await;
         }
         if stt_backend == "whisper_builtin" {
-            let _ = crate::audio::ensure_whisper_installed(app_boot.clone(), &stt_model).await;
+            if crate::audio::ensure_whisper_installed(app_boot.clone(), &stt_model)
+                .await
+                .is_ok()
+            {
+                crate::audio::prewarm_whisper_server(&app_boot);
+            }
         }
     });
 

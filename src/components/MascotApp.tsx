@@ -419,8 +419,11 @@ export const MascotApp: React.FC = () => {
           (ev) => {
             if (ev.requestId === reqId && ev.delta) {
               rawStream += ev.delta;
-              // Hold speech briefly ONLY if stream begins with `[` in case AI emitted `[RUN_TASK: ...]`
-              if (!flushedHold && rawStream.trimStart().startsWith("[")) {
+              // Never speak raw `[RUN_TASK: ...]` directives out loud — hold/cancel immediately if seen
+              if (rawStream.toUpperCase().includes("[RUN_TASK")) {
+                holdingDirective = true;
+                speechBuf.cancel();
+              } else if (!flushedHold && rawStream.trimStart().startsWith("[")) {
                 holdingDirective = true;
                 if (rawStream.length >= 14 && !rawStream.trimStart().toUpperCase().startsWith("[RUN_TASK:")) {
                   holdingDirective = false;

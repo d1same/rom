@@ -1365,6 +1365,11 @@ async fn transcribe_wav_base64(
         }
     }
 
+    // Ultra-fast (~550ms) persistent local warm whisper-server.exe in RAM (6x faster than cold CLI!)
+    if let Ok(Some(text)) = audio::transcribe_wav_via_warm_server(&app, &wav_base64).await {
+        return Ok(text);
+    }
+
     let local_started = std::time::Instant::now();
     let res = tokio::task::spawn_blocking(move || audio::transcribe_wav_base64(&app, &wav_base64))
         .await

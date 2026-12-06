@@ -170,10 +170,10 @@ export class LocalLiveVoiceSession {
     const VOICE_THRESH = 0.028;
     const BARGE_IN_THRESH = 0.115;
     const BARGE_IN_FRAMES = 5; // ~215ms sustained louder speech to intentionally interrupt Rom
-    const POST_SPEAK_COOLDOWN_MS = 380;
-    const SILENCE_END_MS = 500;
+    const POST_SPEAK_COOLDOWN_MS = 340;
+    const SILENCE_END_MS = 380;
     const MAX_UTTERANCE_MS = 10000;
-    const MIN_SPEECH_MS = 200;
+    const MIN_SPEECH_MS = 180;
 
     proc.onaudioprocess = (ev) => {
       if (!this.running) return;
