@@ -289,22 +289,47 @@ pub fn extract_gemini_sse_text(json_str: &str) -> Option<String> {
     }
 }
 
-/// Picks the optimal low-latency thinking budget for the selected Gemini model:
-/// - Flash / Flash-Lite: `0` (instant sub-second streaming & zero wasted thought tokens!)
-/// - Pro / Hydrogen reasoning models: tight `128` cap (cuts 10-15s wait down to ~1-2s!)
-/// - Legacy 2.0 / Gemma models: `None` (they don't use thinkingConfig)
-pub fn recommended_thinking_budget(model: &str) -> Option<u32> {
+/// Model-generation-aware Gemini thinking configuration:
+/// - Gemini 3+ / 4+: uses `thinkingLevel` (`"MINIMAL"` for Flash, `"LOW"` for Pro/Hydrogen)
+/// - Gemini 2.5: uses `thinkingBudget` (`0` for Flash/Lite, `128` for Pro)
+/// - Gemini 2.0 / Gemma / legacy: no `thinkingConfig`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingMode {
+    Level(&'static str),
+    Budget(u32),
+    None,
+}
+
+pub fn recommended_thinking_mode(model: &str) -> ThinkingMode {
     let low = model.to_ascii_lowercase();
     if low.starts_with("gemma-") || low.starts_with("gemini-2.0") || low.starts_with("gemini-1.") {
-        return None;
+        return ThinkingMode::None;
     }
-    if low.contains("flash") {
-        return Some(0);
+    if low.starts_with("gemini-3") || low.starts_with("gemini-4") {
+        if low.contains("flash") {
+            return ThinkingMode::Level("MINIMAL");
+        }
+        return ThinkingMode::Level("LOW");
     }
-    if low.contains("hydrogen") || low.contains("pro") || low.contains("gemini-3") || low.contains("gemini-4") || low.contains("gemini-2.5") {
-        return Some(128);
+    if low.starts_with("gemini-2.5") {
+        if low.contains("flash") {
+            return ThinkingMode::Budget(0);
+        }
+        return ThinkingMode::Budget(128);
     }
-    None
+    ThinkingMode::None
+}
+
+fn apply_thinking_config(gen_cfg: &mut serde_json::Value, mode: ThinkingMode) {
+    match mode {
+        ThinkingMode::Level(lvl) => {
+            gen_cfg["thinkingConfig"] = serde_json::json!({ "thinkingLevel": lvl });
+        }
+        ThinkingMode::Budget(budget) => {
+            gen_cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": budget });
+        }
+        ThinkingMode::None => {}
+    }
 }
 
 fn detect_image_mime_and_clean(raw: &str) -> (&'static str, &str) {
@@ -334,7 +359,7 @@ fn build_gemini_body(
     user_prompt: &str,
     images_base64: Option<&[String]>,
     max_output_tokens: u32,
-    thinking_budget: Option<u32>,
+    thinking_mode: ThinkingMode,
 ) -> serde_json::Value {
     let mut parts: Vec<serde_json::Value> = Vec::new();
     if let Some(imgs) = images_base64 {
@@ -356,11 +381,7 @@ fn build_gemini_body(
         "temperature": 0.55,
         "maxOutputTokens": max_output_tokens
     });
-    if let Some(budget) = thinking_budget {
-        gen_cfg["thinkingConfig"] = serde_json::json!({
-            "thinkingBudget": budget
-        });
-    }
+    apply_thinking_config(&mut gen_cfg, thinking_mode);
 
     let mut body = serde_json::json!({
         "contents": [
@@ -416,10 +437,10 @@ pub async fn stream_gemini(
             .lock()
             .map(|s| s.contains(&model))
             .unwrap_or(false);
-        let mut thinking_budget = if skip_thinking_cfg {
-            None
+        let mut thinking_mode = if skip_thinking_cfg {
+            ThinkingMode::None
         } else {
-            recommended_thinking_budget(&model)
+            recommended_thinking_mode(&model)
         };
 
         let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
@@ -429,7 +450,7 @@ pub async fn stream_gemini(
                 user_prompt,
                 images_base64.as_deref(),
                 max_tokens,
-                thinking_budget,
+                thinking_mode,
             );
             match client
                 .post(&url)
@@ -447,21 +468,27 @@ pub async fn stream_gemini(
             }
         };
 
-        // Self-healing retry if a specific model version rejects `thinkingConfig` with HTTP 400
-        if resp.status().as_u16() == 400 && thinking_budget.is_some() {
+        // Self-healing step-down if a model rejects MINIMAL -> try LOW -> only then strip thinkingConfig
+        if resp.status().as_u16() == 400 && thinking_mode != ThinkingMode::None {
             let err_body = resp.text().await.unwrap_or_default();
             let low_err = err_body.to_ascii_lowercase();
-            if low_err.contains("thinking") || low_err.contains("budget") {
-                if let Ok(mut set) = unsupported_thinking_models().lock() {
-                    set.insert(model.clone());
-                }
-                thinking_budget = None;
+            if low_err.contains("thinking") || low_err.contains("budget") || low_err.contains("level") {
+                let fallback_mode = match thinking_mode {
+                    ThinkingMode::Level("MINIMAL") => ThinkingMode::Level("LOW"),
+                    _ => {
+                        if let Ok(mut set) = unsupported_thinking_models().lock() {
+                            set.insert(model.clone());
+                        }
+                        ThinkingMode::None
+                    }
+                };
+                thinking_mode = fallback_mode;
                 let body = build_gemini_body(
                     system_prompt,
                     user_prompt,
                     images_base64.as_deref(),
                     max_tokens,
-                    thinking_budget,
+                    thinking_mode,
                 );
                 resp = match client
                     .post(&url)
@@ -477,6 +504,33 @@ pub async fn stream_gemini(
                         continue;
                     }
                 };
+                // If LOW also returned 400, strip thinkingConfig and cache
+                if resp.status().as_u16() == 400 && thinking_mode != ThinkingMode::None {
+                    if let Ok(mut set) = unsupported_thinking_models().lock() {
+                        set.insert(model.clone());
+                    }
+                    let body = build_gemini_body(
+                        system_prompt,
+                        user_prompt,
+                        images_base64.as_deref(),
+                        max_tokens,
+                        ThinkingMode::None,
+                    );
+                    resp = match client
+                        .post(&url)
+                        .header("x-goog-api-key", key)
+                        .header("content-type", "application/json")
+                        .json(&body)
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
+                            continue;
+                        }
+                    };
+                }
             } else {
                 last_err = format!(
                     "Google Gemini HTTP 400: {}",
@@ -602,21 +656,17 @@ pub async fn transcribe_audio_with_gemini(
             .lock()
             .map(|s| s.contains(&model))
             .unwrap_or(false);
-        let budget = if skip_thinking {
-            None
-        } else if model.to_ascii_lowercase().contains("flash") {
-            Some(0)
+        let mode = if skip_thinking {
+            ThinkingMode::None
         } else {
-            recommended_thinking_budget(&model)
+            recommended_thinking_mode(&model)
         };
 
         let mut gen_cfg = serde_json::json!({
             "temperature": 0.0,
             "maxOutputTokens": 180
         });
-        if let Some(b) = budget {
-            gen_cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": b });
-        }
+        apply_thinking_config(&mut gen_cfg, mode);
 
         let body = serde_json::json!({
             "contents": [{
@@ -638,6 +688,7 @@ pub async fn transcribe_audio_with_gemini(
 
         let resp = match client
             .post(&url)
+            .timeout(Duration::from_secs(8))
             .header("x-goog-api-key", key)
             .header("content-type", "application/json")
             .json(&body)
@@ -658,7 +709,9 @@ pub async fn transcribe_audio_with_gemini(
         } else {
             let code = resp.status().as_u16();
             let err_txt = resp.text().await.unwrap_or_default();
-            if code == 400 && err_txt.to_ascii_lowercase().contains("thinking") {
+            if code == 429 {
+                mark_model_rate_limited(&model);
+            } else if code == 400 && err_txt.to_ascii_lowercase().contains("thinking") {
                 if let Ok(mut set) = unsupported_thinking_models().lock() {
                     set.insert(model.clone());
                 }
@@ -686,13 +739,13 @@ pub async fn test_gemini_connection(
     })?;
 
     let url = format!("{}/{}:generateContent", GEMINI_API_BASE, model);
-    let budget = recommended_thinking_budget(&model);
+    let mode = recommended_thinking_mode(&model);
     let body = build_gemini_body(
         "Reply briefly in plain text.",
         "Say 'Rom is online.' in 3 words.",
         None,
         64,
-        budget,
+        mode,
     );
 
     let client = shared_http_client()?;
@@ -707,18 +760,25 @@ pub async fn test_gemini_connection(
         .await
         .map_err(|e| format!("Could not reach Google Gemini: {}", e))?;
 
-    if resp.status().as_u16() == 400 && budget.is_some() {
+    if resp.status().as_u16() == 400 && mode != ThinkingMode::None {
         let err_txt = resp.text().await.unwrap_or_default();
-        if err_txt.to_ascii_lowercase().contains("thinking") {
-            if let Ok(mut set) = unsupported_thinking_models().lock() {
-                set.insert(model.clone());
-            }
+        let low_err = err_txt.to_ascii_lowercase();
+        if low_err.contains("thinking") || low_err.contains("budget") || low_err.contains("level") {
+            let retry_mode = match mode {
+                ThinkingMode::Level("MINIMAL") => ThinkingMode::Level("LOW"),
+                _ => {
+                    if let Ok(mut set) = unsupported_thinking_models().lock() {
+                        set.insert(model.clone());
+                    }
+                    ThinkingMode::None
+                }
+            };
             let retry_body = build_gemini_body(
                 "Reply briefly in plain text.",
                 "Say 'Rom is online.' in 3 words.",
                 None,
                 64,
-                None,
+                retry_mode,
             );
             resp = client
                 .post(&url)
@@ -806,10 +866,12 @@ mod tests {
 
     #[test]
     fn picks_fast_thinking_budgets_and_detects_jpeg() {
-        assert_eq!(recommended_thinking_budget("gemini-3.8-flash"), Some(0));
-        assert_eq!(recommended_thinking_budget("gemini-2.5-flash-lite"), Some(0));
-        assert_eq!(recommended_thinking_budget("gemini-4-hydrogen"), Some(128));
-        assert_eq!(recommended_thinking_budget("gemini-2.0-flash"), None);
+        assert_eq!(recommended_thinking_mode("gemini-3.8-flash"), ThinkingMode::Level("MINIMAL"));
+        assert_eq!(recommended_thinking_mode("gemini-4-hydrogen"), ThinkingMode::Level("LOW"));
+        assert_eq!(recommended_thinking_mode("gemini-2.5-flash"), ThinkingMode::Budget(0));
+        assert_eq!(recommended_thinking_mode("gemini-2.5-flash-lite"), ThinkingMode::Budget(0));
+        assert_eq!(recommended_thinking_mode("gemini-2.5-pro"), ThinkingMode::Budget(128));
+        assert_eq!(recommended_thinking_mode("gemini-2.0-flash"), ThinkingMode::None);
         assert_eq!(detect_image_mime_and_clean("/9j/4AAQSkZJRg==").0, "image/jpeg");
         assert_eq!(detect_image_mime_and_clean("iVBORw0KGgo=").0, "image/png");
     }

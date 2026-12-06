@@ -474,7 +474,7 @@ export const MascotApp: React.FC = () => {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        flashNotice("Local AI busy or not set up");
+        flashNotice(msg.slice(0, 44) || "AI request failed");
         if (msg.toLowerCase().includes("not installed") || msg.toLowerCase().includes("setup")) {
           setMascotState("speaking");
           setVoicePhase("speaking");
@@ -694,11 +694,13 @@ export const MascotApp: React.FC = () => {
         ? "Hearing you…"
         : voicePhase === "looking"
           ? "Looking…"
-          : voicePhase === "transcribing" || voicePhase === "thinking"
-            ? "Thinking…"
-            : voicePhase === "speaking"
-              ? "Speaking…"
-              : null);
+          : voicePhase === "transcribing"
+            ? "Transcribing…"
+            : voicePhase === "thinking"
+              ? "Thinking…"
+              : voicePhase === "speaking"
+                ? "Speaking…"
+                : null);
 
   return (
     <div
