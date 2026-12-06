@@ -85,8 +85,8 @@ pub struct RomSettings {
     pub cloud_provider: String, // "local" | "gemini" | "lan_server"
     pub gemini_model: String,   // "gemini-2.5-flash" | "gemini-2.5-flash-lite"
     pub gemini_api_key: String, // DPAPI-encrypted on disk, masked in frontend
-    pub lan_server_url: String,   // Private LAN/Tailscale Ollama or OpenAI-compatible server (e.g. http://10.1.20.2:11434)
-    pub lan_server_model: String, // Active model on the LAN GPU server (e.g. gemma4:26b)
+    pub lan_server_url: String,   // Private LAN/Tailscale Ollama or OpenAI-compatible server (e.g. http://192.168.1.50:11434)
+    pub lan_server_model: String, // Active model on the LAN GPU server (e.g. qwen2.5vl:7b)
     pub ollama_url: String,
     pub ollama_model: String,
     pub ollama_keep_alive: String,

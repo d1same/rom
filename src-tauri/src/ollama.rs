@@ -893,7 +893,7 @@ pub async fn check_lan_server_status(base_url: &str, active_model: &str) -> Olla
             installed_models: vec![],
             active_model: active_model.to_string(),
             active_model_installed: false,
-            error: Some("Enter your Home GPU Server URL (e.g. http://10.1.20.2:11434).".to_string()),
+            error: Some("Enter your Home GPU Server URL (e.g. http://192.168.1.50:11434).".to_string()),
         };
     }
 
@@ -941,7 +941,7 @@ pub async fn test_lan_server_connection(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && (models.is_empty() || model_matches(&models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), s)))
         .or_else(|| models.first().map(|m| m.id.clone()))
-        .ok_or_else(|| "Connected to GPU server, but no models are installed yet (e.g. run `ollama pull gemma4:26b`).".to_string())?;
+        .ok_or_else(|| "Connected to GPU server, but no models are installed yet (e.g. run `ollama pull qwen2.5vl:7b`).".to_string())?;
 
     let client = shared_lan_client()?;
     let started = Instant::now();

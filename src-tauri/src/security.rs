@@ -83,7 +83,7 @@ pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
         r
     } else {
         return Err(
-            "Home GPU Server URL must start with http:// or https:// (e.g. http://10.1.20.2:11434)."
+            "Home GPU Server URL must start with http:// or https:// (e.g. http://192.168.1.50:11434)."
                 .to_string(),
         );
     };
@@ -96,7 +96,7 @@ pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
         || rest.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(
-            "Home GPU Server URL must be a bare host:port (e.g. http://10.1.20.2:11434)."
+            "Home GPU Server URL must be a bare host:port (e.g. http://192.168.1.50:11434)."
                 .to_string(),
         );
     }
@@ -570,8 +570,8 @@ mod tests {
     #[test]
     fn test_private_lan_url_validation() {
         assert_eq!(
-            validate_private_lan_url("http://10.1.20.2:11434/").unwrap(),
-            "http://10.1.20.2:11434"
+            validate_private_lan_url("http://10.0.0.10:11434/").unwrap(),
+            "http://10.0.0.10:11434"
         );
         assert!(validate_private_lan_url("http://192.168.1.50:11434").is_ok());
         assert!(validate_private_lan_url("http://172.16.0.10:8080").is_ok());
@@ -582,8 +582,8 @@ mod tests {
         assert!(validate_private_lan_url("http://169.254.169.254").is_err());
         assert!(validate_private_lan_url("http://8.8.8.8:11434").is_err());
         assert!(validate_private_lan_url("http://evil.com:11434").is_err());
-        assert!(validate_private_lan_url("http://10.1.20.2@evil.com:11434").is_err());
-        assert!(validate_private_lan_url("http://10.1.20.2:11434/api/chat").is_err());
+        assert!(validate_private_lan_url("http://10.0.0.10@evil.com:11434").is_err());
+        assert!(validate_private_lan_url("http://10.0.0.10:11434/api/chat").is_err());
     }
 
     #[test]

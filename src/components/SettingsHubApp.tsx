@@ -947,7 +947,7 @@ export const SettingsHubApp: React.FC = () => {
                           type="text"
                           value={lanUrlDraft}
                           onChange={(e) => setLanUrlDraft(e.target.value)}
-                          placeholder="http://10.1.20.2:11434"
+                          placeholder="http://192.168.1.50:11434"
                           className="rom-input flex-1 px-2.5 py-1 text-[11px] font-mono"
                         />
                         <button
@@ -986,7 +986,7 @@ export const SettingsHubApp: React.FC = () => {
                       </div>
 
                       <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px] leading-relaxed">
-                        Connects directly to your own GPU server (e.g. Tesla P40 running Ollama or llama-server). Screenshots and voice turns never leave your private network, and Rom keeps your model warm in VRAM (30m) with instant non-thinking replies.
+                        Connects directly to your own LAN GPU server (Ollama or llama-server). Screenshots and voice turns never leave your private network, and Rom keeps your model warm in VRAM (30m) with instant non-thinking replies.
                       </p>
 
                       {lanMsg && (
