@@ -321,8 +321,9 @@ pub async fn download_and_install(
 
     #[cfg(target_os = "windows")]
     {
-        // Release any running built-in llama-server child process before exiting
+        // Release any running built-in llama-server and warm Piper daemon before exiting
         crate::engine::stop_llama_server();
+        crate::voice::shutdown_warm_piper();
 
         // Launch the SHA-256-verified NSIS installer directly (NO hidden or base64-encoded PowerShell
         // wrapper, which triggers EDR/Defender heuristics on unsigned executables!).

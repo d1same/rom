@@ -2717,7 +2717,7 @@ export const ChatTab: React.FC<Props> = ({
           onClick={() => void toggleLiveVoice()}
           title={
             liveVoiceStatus === "off"
-              ? "Start Local Interruptible Live Voice (speaks aloud, ripples JARVIS Orb, interrupt anytime by talking!)"
+              ? "Start Interruptible Live Voice (speaks aloud, animates Kibo, interrupt anytime by talking!)"
               : `Live Voice: ${liveVoiceStatus} — click to stop`
           }
           style={{

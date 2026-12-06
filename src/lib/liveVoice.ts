@@ -2,7 +2,7 @@
  * 100% Local Interruptible Live Voice Controller (Zero Cloud, Built-in Whisper / SAPI).
  *
  * - Captures microphone audio with echo cancellation & noise suppression via WebAudio.
- * - Streams real-time normalized RMS amplitude (`0..1`) to the JARVIS 3D Energy Orb (`rom://audio-level`).
+ * - Streams real-time normalized RMS amplitude (`0..1`) to Kibo's acoustic halo rings (`rom://audio-level`).
  * - Instant mid-sentence barge-in: the moment you start talking while Rom is speaking,
  *   calls `stopSpeaking()` immediately so you can interrupt Rom naturally!
  * - Silence-detected utterances are encoded to 16 kHz mono 16-bit PCM WAV in RAM and
