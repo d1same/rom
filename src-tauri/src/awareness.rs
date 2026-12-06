@@ -1,6 +1,7 @@
 use serde::Serialize;
 use tauri::AppHandle;
 
+use crate::uia::{self, UiElementMark};
 use crate::win32::{self, MonitorInfo};
 use crate::{diag, ocr, policy};
 
@@ -36,6 +37,7 @@ pub struct DesktopAwareness {
     pub window_ocr_text: String,
     pub pointer_crop_base64: Option<String>,
     pub screen_image_base64: Option<String>,
+    pub ui_elements: Vec<UiElementMark>,
 }
 
 fn find_monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> usize {
@@ -536,21 +538,28 @@ pub fn inspect_desktop_awareness(
         }
     }
 
-    // 5. Capture Targeted Window / Monitor (fast direct JPEG for Vision; WinRT OCR only for non-Vision text queries)
+    // 5. Capture Targeted Window / Monitor (fast direct JPEG for Vision + Windows UIA Set-of-Mark in agent mode!)
     let mut window_ocr_text = String::new();
     let mut screen_image_base64: Option<String> = None;
     let mut final_inspected_rect = target_rect.map(|(x, y, w, h)| [x, y, w, h]);
+    let mut ui_elements: Vec<UiElementMark> = Vec::new();
 
     if !privacy_blocked {
         if let Some((rx, ry, rw, rh)) = target_rect {
             let clamped_w = rw.clamp(160, 2560);
             let clamped_h = rh.clamp(120, 1440);
             final_inspected_rect = Some([rx, ry, clamped_w, clamped_h]);
-            if let Ok((rgba, black_frame)) = win32::capture_region_rgba(rx, ry, clamped_w, clamped_h) {
+            if let Ok((mut rgba, black_frame)) = win32::capture_region_rgba(rx, ry, clamped_w, clamped_h) {
                 if !black_frame {
                     if include_vision {
-                        // Direct ~10ms WIC JPEG (~35KB in agent mode vs ~1.5MB PNG) — minimal vision tokens!
-                        let max_w = if agent_fast_mode { 800 } else { 1024 };
+                        if agent_fast_mode {
+                            ui_elements = uia::collect_window_ui_elements(rx, ry, clamped_w, clamped_h);
+                            if !ui_elements.is_empty() {
+                                uia::annotate_set_of_mark_rgba(&mut rgba, &ui_elements, rx, ry);
+                            }
+                        }
+                        // Direct ~10ms WIC JPEG (~40KB in agent mode vs ~1.5MB PNG) — minimal vision tokens!
+                        let max_w = if agent_fast_mode { 960 } else { 1024 };
                         screen_image_base64 = win32::encode_rgba_fast_vision_base64(&rgba, max_w).ok();
                     } else if let Some(png_bytes) = encode_rgba_for_ocr_png(&rgba) {
                         if let Ok(txt) = ocr::recognize_png_bytes(&png_bytes) {
@@ -603,6 +612,7 @@ pub fn inspect_desktop_awareness(
         window_ocr_text,
         pointer_crop_base64,
         screen_image_base64,
+        ui_elements,
     })
 }
 

@@ -18,6 +18,8 @@ import type {
   GeminiModelOption,
   GeminiTestResult,
   HardwareProfile,
+  JarvisChatMessage,
+  JarvisTurnResponse,
   LanModelOption,
   LanServerTestResult,
   LaunchResult,
@@ -32,6 +34,8 @@ import type {
   OrganizeDownloadsResult,
   OutlookEmailSummary,
   OverlayPayload,
+  PersistedTurn,
+  ProceduralSkill,
   RecentActivityItem,
   ReminderItem,
   RomSettings,
@@ -483,6 +487,89 @@ export async function pullLocalModel(model?: string): Promise<void> {
 export async function autoSetupLocalAi(model?: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("auto_setup_local_ai", { model: model ?? null });
+}
+
+export async function askJarvisTurn(params: {
+  requestId: string;
+  systemPrompt: string;
+  history: JarvisChatMessage[];
+  userPrompt: string;
+  imagesBase64?: string[];
+  enableTools?: boolean;
+}): Promise<JarvisTurnResponse> {
+  if (!isTauriRuntime()) {
+    return { text: "", toolCalls: [] };
+  }
+  return invoke<JarvisTurnResponse>("ask_jarvis_turn", {
+    requestId: params.requestId,
+    systemPrompt: params.systemPrompt,
+    history: params.history,
+    userPrompt: params.userPrompt,
+    imagesBase64: params.imagesBase64 ?? null,
+    enableTools: params.enableTools ?? true,
+  });
+}
+
+export async function evaluateMath(expression: string): Promise<string> {
+  return invoke<string>("evaluate_math", { expression });
+}
+
+export async function appendConversationTurn(
+  channel: string,
+  role: "user" | "assistant",
+  content: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("append_conversation_turn", { channel, role, content });
+}
+
+export async function loadRecentConversationTurns(
+  channel: string,
+  limit = 8
+): Promise<PersistedTurn[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<PersistedTurn[]>("load_recent_conversation_turns", { channel, limit });
+}
+
+export async function getCoreMemoryBlock(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("get_core_memory_block");
+}
+
+export async function setCoreMemory(key: string, value: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_core_memory", { key, value });
+}
+
+export async function upsertSemanticMemory(
+  category: string,
+  title: string,
+  content: string,
+  importance = 4
+): Promise<MemoryEntry> {
+  return invoke<MemoryEntry>("upsert_semantic_memory", {
+    category,
+    title,
+    content,
+    importance,
+  });
+}
+
+export async function recordProceduralSkill(
+  domainKey: string,
+  goalPattern: string,
+  actionHint: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("record_procedural_skill", { domainKey, goalPattern, actionHint });
+}
+
+export async function recallProceduralSkills(
+  domainHint: string,
+  limit = 3
+): Promise<ProceduralSkill[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ProceduralSkill[]>("recall_procedural_skills", { domainHint, limit });
 }
 
 export async function askOllamaStream(params: {

@@ -558,6 +558,49 @@ export interface LanServerTestResult {
   models: LanModelOption[];
 }
 
+export interface UiElementMark {
+  id: number;
+  role: string;
+  name: string;
+  absX: number;
+  absY: number;
+  width: number;
+  height: number;
+  normX: number;
+  normY: number;
+  focused: boolean;
+}
+
+export interface JarvisToolCall {
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface JarvisTurnResponse {
+  text: string;
+  toolCalls: JarvisToolCall[];
+}
+
+export interface JarvisChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface PersistedTurn {
+  id: number;
+  channel: string;
+  role: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface ProceduralSkill {
+  domainKey: string;
+  goalPattern: string;
+  actionHint: string;
+  successCount: number;
+}
+
 export interface DesktopAwareness {
   cursorX: number;
   cursorY: number;
@@ -574,4 +617,5 @@ export interface DesktopAwareness {
   windowOcrText: string;
   pointerCropBase64: string | null;
   screenImageBase64: string | null;
+  uiElements?: UiElementMark[];
 }

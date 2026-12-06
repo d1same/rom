@@ -7,13 +7,16 @@ mod cloud_ai;
 mod db;
 mod diag;
 mod engine;
+mod jarvis_tools;
 mod observer;
 mod ocr;
 mod ollama;
 mod policy;
+mod scheduler;
 mod security;
 mod state;
 mod tray;
+mod uia;
 mod updater;
 mod voice;
 mod win32;
@@ -707,6 +710,170 @@ async fn ask_ollama_stream(
     };
     let _ = set_mascot_state(app.clone(), state, restore.to_string(), None);
     result
+}
+
+/// Native structured tool-calling JARVIS turn (Ollama `tools[]` & Gemini `functionDeclarations`).
+#[tauri::command]
+async fn ask_jarvis_turn(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+    system_prompt: String,
+    history: Vec<jarvis_tools::JarvisChatMessage>,
+    user_prompt: String,
+    images_base64: Option<Vec<String>>,
+    enable_tools: Option<bool>,
+) -> Result<jarvis_tools::JarvisTurnResponse, String> {
+    let (
+        cloud_provider,
+        gemini_model,
+        gemini_key,
+        lan_url,
+        lan_model,
+        lan_key,
+        num_ctx,
+        allow_actions,
+    ) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (
+            s.cloud_provider.clone(),
+            s.gemini_model.clone(),
+            s.gemini_api_key.clone(),
+            s.lan_server_url.clone(),
+            s.lan_server_model.clone(),
+            s.lan_server_api_key.clone(),
+            s.ollama_num_ctx,
+            s.allow_actions,
+        )
+    };
+
+    let use_tools = enable_tools.unwrap_or(true);
+    let active_anim = if images_base64.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
+        "scanning"
+    } else {
+        "thinking"
+    };
+    let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
+
+    if cloud_provider == "lan_server" {
+        let res = ollama::stream_lan_jarvis_turn(
+            &app,
+            &lan_url,
+            &lan_model,
+            &lan_key,
+            &system_prompt,
+            &history,
+            &user_prompt,
+            images_base64,
+            num_ctx,
+            allow_actions,
+            use_tools,
+            &request_id,
+        )
+        .await;
+        if !state.is_speaking.load(Ordering::Relaxed) {
+            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+        }
+        return res;
+    }
+
+    if cloud_provider == "gemini" {
+        let res = cloud_ai::stream_gemini_jarvis_turn(
+            &app,
+            &gemini_key,
+            &gemini_model,
+            &system_prompt,
+            &history,
+            &user_prompt,
+            images_base64,
+            allow_actions,
+            use_tools,
+            &request_id,
+        )
+        .await;
+        if !state.is_speaking.load(Ordering::Relaxed) {
+            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+        }
+        return res;
+    }
+
+    // Fallback for local PC built-in engine (streams cleanly with zero tool schema overhead)
+    let hist_prefix = if history.is_empty() {
+        String::new()
+    } else {
+        history
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|h| format!("{}: {}", h.role, h.content))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\n"
+    };
+    let text = ask_ollama_stream(
+        app,
+        state,
+        request_id,
+        system_prompt,
+        format!("{}{}", hist_prefix, user_prompt),
+        images_base64,
+        None,
+    )
+    .await?;
+    Ok(jarvis_tools::JarvisTurnResponse {
+        text,
+        tool_calls: Vec::new(),
+    })
+}
+
+#[tauri::command]
+fn evaluate_math(expression: String) -> Result<String, String> {
+    jarvis_tools::evaluate_math_expression(&expression)
+}
+
+#[tauri::command]
+fn append_conversation_turn(channel: String, role: String, content: String) -> Result<(), String> {
+    db::append_conversation_turn(&channel, &role, &content)
+}
+
+#[tauri::command]
+fn load_recent_conversation_turns(channel: String, limit: Option<usize>) -> Vec<db::PersistedTurn> {
+    db::load_recent_conversation_turns(&channel, limit.unwrap_or(8))
+}
+
+#[tauri::command]
+fn get_core_memory_block() -> String {
+    db::get_core_memory_block()
+}
+
+#[tauri::command]
+fn set_core_memory(key: String, value: String) -> Result<(), String> {
+    db::set_core_memory(&key, &value)
+}
+
+#[tauri::command]
+fn upsert_semantic_memory(
+    category: String,
+    title: String,
+    content: String,
+    importance: Option<i64>,
+) -> Result<db::MemoryEntry, String> {
+    db::upsert_semantic_memory(&category, &title, &content, importance.unwrap_or(4))
+}
+
+#[tauri::command]
+fn record_procedural_skill(
+    domain_key: String,
+    goal_pattern: String,
+    action_hint: String,
+) -> Result<(), String> {
+    db::record_procedural_skill(&domain_key, &goal_pattern, &action_hint)
+}
+
+#[tauri::command]
+fn recall_procedural_skills(domain_hint: String, limit: Option<usize>) -> Vec<db::ProceduralSkill> {
+    db::recall_procedural_skills(&domain_hint, limit.unwrap_or(3))
 }
 
 #[tauri::command]
@@ -1807,6 +1974,7 @@ pub fn run() {
             ocr::spawn_pinned_ocr_watcher(handle.clone());
             engine::spawn_builtin_bootstrap_and_idle_watchdog(handle.clone());
             ollama::spawn_lan_server_prewarm(handle.clone());
+            scheduler::spawn_quiet_memory_consolidator(handle.clone());
             voice::spawn_neural_voice_bootstrap(handle.clone());
 
             if auto_updates {
@@ -1850,6 +2018,15 @@ pub fn run() {
             list_lan_server_models,
             get_model_progress,
             ask_ollama_stream,
+            ask_jarvis_turn,
+            evaluate_math,
+            append_conversation_turn,
+            load_recent_conversation_turns,
+            get_core_memory_block,
+            set_core_memory,
+            upsert_semantic_memory,
+            record_procedural_skill,
+            recall_procedural_skills,
             unload_ollama_model,
             pull_local_model,
             auto_setup_local_ai,

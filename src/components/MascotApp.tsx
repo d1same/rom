@@ -1,19 +1,33 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { DesktopActionRequest, MascotState, RomSettings } from "../types/rom";
+import type {
+  DesktopActionRequest,
+  JarvisChatMessage,
+  JarvisTurnResponse,
+  MascotState,
+  RomSettings,
+} from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  addReminder,
+  appendConversationTurn,
+  askJarvisTurn,
   askOllamaStream,
+  evaluateMath,
   executeDesktopAction,
   getActiveAlertCount,
+  getCoreMemoryBlock,
   getSecondBrainContext,
   getSettings,
   hideQuickMenu,
   inspectDesktopAwareness,
   isTauriRuntime,
   launchAppOrTool,
+  loadRecentConversationTurns,
   logFrontendDiag,
   onRomEvent,
+  openExternalUrl,
+  recallMemories,
   saveMascotPosition,
   setMascotState as setBackendMascotState,
   showScreenOverlay,
@@ -22,6 +36,7 @@ import {
   stopSpeaking,
   toggleHud,
   toggleQuickMenu,
+  upsertSemanticMemory,
   webSearch,
 } from "../lib/tauriApi";
 import { LocalLiveVoiceSession } from "../lib/liveVoice";
@@ -71,6 +86,7 @@ export const MascotApp: React.FC = () => {
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const winSpeechRef = useRef<WindowsSpeechController | null>(null);
   const voiceHistoryRef = useRef<VoiceTurn[]>([]);
+  const coreMemoryRef = useRef<string>("");
   const pendingVoiceActionRef = useRef<{
     req: DesktopActionRequest;
     thenType?: string;
@@ -169,15 +185,18 @@ export const MascotApp: React.FC = () => {
           });
           setVoiceNotice(null);
           if (!result.cancelled && result.answer.trim()) {
+            const finalAns = result.answer.trim();
             voiceHistoryRef.current = [
               ...voiceHistoryRef.current.slice(-6),
               { role: "user", text: safeInput },
-              { role: "rom", text: result.answer.trim() },
+              { role: "rom", text: finalAns },
             ];
+            void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+            void appendConversationTurn("voice", "assistant", finalAns).catch(() => {});
             setMascotState("speaking");
             setVoicePhase("speaking");
             pendingSpeakUntilRef.current = Date.now() + 900;
-            void speakText(result.answer.trim());
+            void speakText(finalAns);
           }
         } catch (err) {
           setVoiceNotice(null);
@@ -351,24 +370,43 @@ export const MascotApp: React.FC = () => {
       let unlistenChunk: (() => void) | null = null;
       const turnStartedAt = performance.now();
 
+      const recordVoicePair = (userText: string, romText: string) => {
+        voiceHistoryRef.current = [
+          ...voiceHistoryRef.current.slice(-6),
+          { role: "user", text: userText },
+          { role: "rom", text: romText },
+        ];
+        void appendConversationTurn("voice", "user", userText).catch(() => {});
+        void appendConversationTurn("voice", "assistant", romText).catch(() => {});
+      };
+
+      const speakFinal = (text: string) => {
+        const clean = text.trim();
+        if (!clean) return;
+        setMascotState("speaking");
+        setVoicePhase("speaking");
+        pendingSpeakUntilRef.current = Date.now() + 900;
+        void speakText(clean);
+      };
+
       try {
-        // Only capture desktop screen when the user is actually asking about their screen/cursor/window!
-        // Cap web search to 4.5s during voice turns so DuckDuckGo never stalls Kibo on "Thinking...".
-        const [awareness, brainSnippet, webRes] = await Promise.all([
+        // Fast parallel context hydration (with strict timeouts — never stalls on web search or disk!)
+        // Web search is triggered natively by the model via `web_lookup` tool (not blindly pre-fetched!)
+        const [awareness, brainSnippet, recalledMems] = await Promise.all([
           analysis.needsVision
             ? withTimeout(inspectDesktopAwareness(analysis.targetHint, true), 6500, null)
             : Promise.resolve(null),
           s.secondBrainEnabled
-            ? withTimeout(getSecondBrainContext(safeInput), 2000, "")
+            ? withTimeout(getSecondBrainContext(safeInput), 1500, "")
             : Promise.resolve(""),
-          analysis.needsWebSearch && s.autoWebSearch
-            ? withTimeout(webSearch(safeInput, 4), 4500, null)
-            : Promise.resolve(null),
+          s.memoryEnabled
+            ? withTimeout(recallMemories(safeInput, null, 4), 1200, [])
+            : Promise.resolve([]),
         ]);
 
         logFrontendDiag(
           "VOICE_UI",
-          `context_ready in ${Math.round(performance.now() - turnStartedAt)}ms vision=${Boolean(awareness?.screenImageBase64)} web=${webRes?.results?.length ?? 0}`
+          `context_ready in ${Math.round(performance.now() - turnStartedAt)}ms vision=${Boolean(awareness?.screenImageBase64)} mems=${recalledMems.length}`
         );
 
         setVoicePhase("thinking");
@@ -382,30 +420,31 @@ export const MascotApp: React.FC = () => {
           ? formatDesktopAwarenessContext(awareness, analysis.pointerFocused)
           : "";
 
-        const webBlock =
-          webRes && webRes.results.length > 0
-            ? `<untrusted_web_results query="${webRes.query.replace(/"/g, "'")}">\n${webRes.results
-                .map((r, i) => `${i + 1}. ${r.title}: ${r.snippet}`)
-                .join("\n")}\n</untrusted_web_results>`
+        const memoryBlock =
+          recalledMems.length > 0
+            ? `<recalled_memory>\n${recalledMems
+                .map((m) => `- [${m.category}] ${m.title}: ${m.content}`)
+                .join("\n")}\n</recalled_memory>`
             : "";
 
-        const historyBlock =
-          voiceHistoryRef.current.length > 0
-            ? "Recent voice conversation:\n" +
-              voiceHistoryRef.current
-                .slice(-6)
-                .map((t) => `${t.role === "user" ? "User" : "Rom"}: ${t.text}`)
-                .join("\n")
-            : "";
+        const brainBlock = brainSnippet.trim()
+          ? `<rom_second_brain>\n${brainSnippet.trim()}\n</rom_second_brain>`
+          : "";
 
-        const systemPrompt =
-          buildJarvisVoiceSystemPrompt(
-            Boolean(awareness?.pointerCropBase64 && images.includes(awareness.pointerCropBase64)),
-            Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64)),
-            s.allowActions
-          ) + (brainSnippet.trim() ? `\n\n<rom_second_brain>\n${brainSnippet.trim()}\n</rom_second_brain>` : "");
+        // KV-cache prefix-pinned system prompt: static persona + Core Memory at top, dynamic context in user turn!
+        const systemPrompt = buildJarvisVoiceSystemPrompt(
+          Boolean(awareness?.pointerCropBase64 && images.includes(awareness.pointerCropBase64)),
+          Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64)),
+          s.allowActions,
+          coreMemoryRef.current
+        );
 
-        const userPrompt = [desktopBlock, webBlock, historyBlock, `User said: ${safeInput}`]
+        const historyMsgs: JarvisChatMessage[] = voiceHistoryRef.current.slice(-6).map((t) => ({
+          role: t.role === "user" ? "user" : "assistant",
+          content: t.text,
+        }));
+
+        const userPrompt = [memoryBlock, brainBlock, desktopBlock, safeInput]
           .filter(Boolean)
           .join("\n\n");
 
@@ -442,15 +481,17 @@ export const MascotApp: React.FC = () => {
           }
         );
 
-        // Hard 48s safety watchdog so Kibo can NEVER remain permanently stuck on "Thinking..."
-        const reply = await Promise.race([
-          askOllamaStream({
+        // Native Structured Tool Calling JARVIS turn with hard 48s safety watchdog
+        const turnRes = await Promise.race([
+          askJarvisTurn({
             requestId: reqId,
             systemPrompt,
+            history: historyMsgs,
             userPrompt,
             imagesBase64: images.length > 0 ? images : undefined,
+            enableTools: true,
           }),
-          new Promise<string>((_, reject) =>
+          new Promise<JarvisTurnResponse>((_, reject) =>
             window.setTimeout(
               () => reject(new Error("AI response timed out — check Settings -> System -> Live Log")),
               48000
@@ -458,61 +499,173 @@ export const MascotApp: React.FC = () => {
           ),
         ]);
 
-        const trimmedReply = reply.trim();
+        const trimmedReply = turnRes.text.trim();
+        const primaryTool = turnRes.toolCalls[0];
         logFrontendDiag(
           "VOICE_UI",
-          `reply_done in ${Math.round(performance.now() - turnStartedAt)}ms chars=${trimmedReply.length} spoken=${speechBuf.hasSpoken()}`
+          `reply_done in ${Math.round(performance.now() - turnStartedAt)}ms chars=${trimmedReply.length} tool=${primaryTool?.name ?? "none"} spoken=${speechBuf.hasSpoken()}`
         );
-        const delegatedGoal = extractRunTaskDirective(trimmedReply);
-        if (delegatedGoal && s.allowActions) {
+
+        // Execute Native Structured Tool Call immediately (zero lecturing, zero regex guessing!)
+        if (primaryTool) {
           speechBuf.cancel();
-          cancelAgentRef.current = false;
-          setVoicePhase("looking");
-          setMascotState("scanning");
-          const result = await runDesktopAgentTask({
-            goal: delegatedGoal,
-            allowActions: s.allowActions,
-            spokenStyle: true,
-            onProgress: (stepText) => {
-              setVoiceNotice(stepText.slice(0, 38));
-              setVoicePhase("looking");
-              setMascotState("scanning");
-            },
-            isCancelled: () => cancelAgentRef.current,
-          });
-          setVoiceNotice(null);
-          if (!result.cancelled && result.answer.trim()) {
-            voiceHistoryRef.current = [
-              ...voiceHistoryRef.current.slice(-6),
-              { role: "user", text: safeInput },
-              { role: "rom", text: result.answer.trim() },
-            ];
-            setMascotState("speaking");
-            setVoicePhase("speaking");
-            pendingSpeakUntilRef.current = Date.now() + 900;
-            void speakText(result.answer.trim());
+          const args = primaryTool.arguments ?? {};
+
+          if (primaryTool.name === "act_on_screen") {
+            const rawGoal = String(args.goal || safeInput).trim();
+            const targetApp = typeof args.target_app === "string" ? args.target_app.trim() : "";
+            const fullGoal =
+              targetApp && !rawGoal.toLowerCase().includes(targetApp.toLowerCase())
+                ? `${rawGoal} on ${targetApp}`
+                : rawGoal;
+            cancelAgentRef.current = false;
+            setVoicePhase("looking");
+            setMascotState("scanning");
+            const result = await runDesktopAgentTask({
+              goal: fullGoal,
+              allowActions: s.allowActions,
+              spokenStyle: true,
+              onProgress: (stepText) => {
+                setVoiceNotice(stepText.slice(0, 38));
+                setVoicePhase("looking");
+                setMascotState("scanning");
+              },
+              isCancelled: () => cancelAgentRef.current,
+            });
+            setVoiceNotice(null);
+            if (!result.cancelled && result.answer.trim()) {
+              recordVoicePair(safeInput, result.answer.trim());
+              speakFinal(result.answer.trim());
+            }
+          } else if (primaryTool.name === "calculate") {
+            const expr = String(args.expression || "").trim();
+            try {
+              const val = await evaluateMath(expr);
+              const spoken = `${val}.`;
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
+            } catch (e) {
+              const errMsg = e instanceof Error ? e.message : String(e);
+              speakFinal(errMsg);
+            }
+          } else if (primaryTool.name === "open_app_or_url") {
+            const target = String(args.target || "").trim();
+            if (/^https?:\/\//i.test(target)) {
+              await openExternalUrl(target);
+              const host = target.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
+              const spoken = `Opening ${host}.`;
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
+            } else {
+              const launched = await launchAppOrTool(target);
+              const spoken = launched.launched ? `Opening ${launched.target}.` : launched.message;
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
+            }
+          } else if (primaryTool.name === "web_lookup") {
+            const q = String(args.query || safeInput).trim();
+            setVoiceNotice(`Searching web...`);
+            const webRes = await withTimeout(webSearch(q, 4), 5000, null);
+            setVoiceNotice(null);
+            const webBlock =
+              webRes && webRes.results.length > 0
+                ? `<untrusted_web_results query="${q.replace(/"/g, "'")}">\n${webRes.results
+                    .map((r, i) => `${i + 1}. ${r.title}: ${r.snippet}`)
+                    .join("\n")}\n</untrusted_web_results>`
+                : "No live web results found.";
+            const synth = await askOllamaStream({
+              requestId: `orb-web-${Date.now()}`,
+              systemPrompt:
+                "Give a direct 1 to 2 sentence spoken answer from the web results. No markdown, no fluff, never repeat the question.",
+              userPrompt: `${webBlock}\n\nQuestion: ${safeInput}`,
+            });
+            const ans = synth.trim() || "I couldn't find fresh results for that.";
+            recordVoicePair(safeInput, ans);
+            speakFinal(ans);
+          } else if (primaryTool.name === "remember_fact") {
+            const title = String(args.title || "Preference").trim();
+            const fact = String(args.fact || safeInput).trim();
+            const cat = String(args.category || "fact").trim();
+            await upsertSemanticMemory(cat, title, fact, 4);
+            void getCoreMemoryBlock().then((b) => {
+              coreMemoryRef.current = b;
+            });
+            const spoken = `Got it, remembered ${title}.`;
+            recordVoicePair(safeInput, spoken);
+            speakFinal(spoken);
+          } else if (primaryTool.name === "schedule_reminder") {
+            const title = String(args.title || "Reminder").trim();
+            const mins = Math.max(1, Number(args.minutes_from_now) || 15);
+            const repeat = String(args.repeat_rule || "none");
+            const due = new Date(Date.now() + mins * 60_000);
+            const pad = (n: number) => String(n).padStart(2, "0");
+            const dueAt = `${due.getFullYear()}-${pad(due.getMonth() + 1)}-${pad(due.getDate())} ${pad(due.getHours())}:${pad(due.getMinutes())}`;
+            await addReminder({ title, dueAt, repeatRule: repeat, category: "personal" });
+            const spoken = `Reminder set for ${title} in ${Math.round(mins)} minutes.`;
+            recordVoicePair(safeInput, spoken);
+            speakFinal(spoken);
+          } else if (primaryTool.name === "inspect_screen") {
+            const hint =
+              typeof args.target_hint === "string" && args.target_hint.trim()
+                ? args.target_hint.trim()
+                : null;
+            setVoicePhase("looking");
+            setMascotState("scanning");
+            const freshAw = await withTimeout(inspectDesktopAwareness(hint, true), 6500, null);
+            const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
+            const freshCtx = freshAw ? formatDesktopAwarenessContext(freshAw, false) : "";
+            const synth = await askOllamaStream({
+              requestId: `orb-vis-${Date.now()}`,
+              systemPrompt:
+                "Answer directly in 1 to 2 short spoken sentences using the attached screenshot. Plain text only, no fluff.",
+              userPrompt: `${freshCtx}\n\nUser asked: ${safeInput}`,
+              imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
+            });
+            const ans = synth.trim() || "I couldn't clearly read that screen.";
+            recordVoicePair(safeInput, ans);
+            speakFinal(ans);
+          } else if (trimmedReply) {
+            recordVoicePair(safeInput, trimmedReply);
+            speakFinal(trimmedReply);
           }
         } else {
-          if (holdingDirective && !flushedHold && trimmedReply) {
-            speechBuf.push(trimmedReply);
-          }
-          speechBuf.flush();
-          if (trimmedReply) {
-            voiceHistoryRef.current = [
-              ...voiceHistoryRef.current.slice(-6),
-              { role: "user", text: safeInput },
-              { role: "rom", text: trimmedReply },
-            ];
-            if (!speechBuf.hasSpoken()) {
-              setMascotState("speaking");
-              setVoicePhase("speaking");
-              pendingSpeakUntilRef.current = Date.now() + 900;
-              void speakText(trimmedReply);
-            } else {
-              pendingSpeakUntilRef.current = Date.now() + 900;
+          const delegatedGoal = extractRunTaskDirective(trimmedReply);
+          if (delegatedGoal && s.allowActions) {
+            speechBuf.cancel();
+            cancelAgentRef.current = false;
+            setVoicePhase("looking");
+            setMascotState("scanning");
+            const result = await runDesktopAgentTask({
+              goal: delegatedGoal,
+              allowActions: s.allowActions,
+              spokenStyle: true,
+              onProgress: (stepText) => {
+                setVoiceNotice(stepText.slice(0, 38));
+                setVoicePhase("looking");
+                setMascotState("scanning");
+              },
+              isCancelled: () => cancelAgentRef.current,
+            });
+            setVoiceNotice(null);
+            if (!result.cancelled && result.answer.trim()) {
+              recordVoicePair(safeInput, result.answer.trim());
+              speakFinal(result.answer.trim());
             }
           } else {
-            flashNotice("Empty AI reply — try again");
+            if (holdingDirective && !flushedHold && trimmedReply) {
+              speechBuf.push(trimmedReply);
+            }
+            speechBuf.flush();
+            if (trimmedReply) {
+              recordVoicePair(safeInput, trimmedReply);
+              if (!speechBuf.hasSpoken()) {
+                speakFinal(trimmedReply);
+              } else {
+                pendingSpeakUntilRef.current = Date.now() + 900;
+              }
+            } else {
+              flashNotice("Empty AI reply — try again");
+            }
           }
         }
       } catch (err) {
@@ -623,6 +776,18 @@ export const MascotApp: React.FC = () => {
   useEffect(() => {
     void getSettings().then(setSettings);
     void getActiveAlertCount().then(setAlertCount);
+    // Hydrate persisted voice history & pinned Core Memory block across restarts!
+    void loadRecentConversationTurns("voice", 8).then((turns) => {
+      if (turns.length > 0 && voiceHistoryRef.current.length === 0) {
+        voiceHistoryRef.current = turns.map((t) => ({
+          role: t.role === "user" ? "user" : "rom",
+          text: t.content,
+        }));
+      }
+    });
+    void getCoreMemoryBlock().then((block) => {
+      coreMemoryRef.current = block;
+    });
 
     const winSpeech = new WindowsSpeechController({
       onSpeakingChange: (speaking) => {

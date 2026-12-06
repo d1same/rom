@@ -946,6 +946,241 @@ pub async fn test_gemini_connection(
     })
 }
 
+/// Extracts any Gemini native `functionCall` entries from an SSE `data: {...}` JSON payload.
+pub fn extract_gemini_function_calls(json_str: &str) -> Vec<crate::jarvis_tools::JarvisToolCall> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return Vec::new();
+    };
+    let Some(parts) = v
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in parts {
+        if let Some(fc) = p.get("functionCall") {
+            if let Some(name) = fc.get("name").and_then(|n| n.as_str()) {
+                let args = fc.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                out.push(crate::jarvis_tools::JarvisToolCall {
+                    name: name.to_string(),
+                    arguments: args,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Streams a JARVIS turn from Google Gemini with native `functionDeclarations` tool calling.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_gemini_jarvis_turn(
+    app: &AppHandle,
+    api_key: &str,
+    model_raw: &str,
+    system_prompt: &str,
+    history: &[crate::jarvis_tools::JarvisChatMessage],
+    user_prompt: &str,
+    images_base64: Option<Vec<String>>,
+    allow_actions: bool,
+    enable_tools: bool,
+    request_id: &str,
+) -> Result<crate::jarvis_tools::JarvisTurnResponse, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Google Gemini API key is not set. Add your key in Settings -> Brain & Safety.".to_string());
+    }
+    let primary_model = validate_gemini_model(if model_raw.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        model_raw
+    })?;
+    let candidates = build_gemini_quota_chain(&primary_model);
+    let client = shared_http_client()?;
+    let total_started = Instant::now();
+
+    let mut contents: Vec<serde_json::Value> = Vec::new();
+    for h in history.iter().rev().take(8).rev() {
+        let role = if h.role == "assistant" { "model" } else { "user" };
+        if !h.content.trim().is_empty() {
+            contents.push(serde_json::json!({
+                "role": role,
+                "parts": [{ "text": h.content }]
+            }));
+        }
+    }
+    let mut user_parts: Vec<serde_json::Value> = Vec::new();
+    if let Some(ref imgs) = images_base64 {
+        for b64 in imgs.iter().take(2) {
+            let (mime, clean) = detect_image_mime_and_clean(b64);
+            if !clean.is_empty() {
+                user_parts.push(serde_json::json!({
+                    "inline_data": { "mime_type": mime, "data": clean }
+                }));
+            }
+        }
+    }
+    user_parts.push(serde_json::json!({ "text": user_prompt }));
+    contents.push(serde_json::json!({ "role": "user", "parts": user_parts }));
+
+    let mut selected_resp: Option<(reqwest::Response, String)> = None;
+    let mut last_err = String::new();
+
+    for model in candidates {
+        if total_started.elapsed() > Duration::from_secs(22) {
+            break;
+        }
+        let skip_thinking = unsupported_thinking_models()
+            .lock()
+            .map(|s| s.contains(&model))
+            .unwrap_or(false);
+        let thinking_mode = if skip_thinking {
+            ThinkingMode::None
+        } else {
+            recommended_thinking_mode(&model)
+        };
+        let max_tokens = match thinking_mode {
+            ThinkingMode::Level(_) | ThinkingMode::Budget(1..) => 1024,
+            _ => 420,
+        };
+        let mut gen_cfg = serde_json::json!({
+            "temperature": 0.45,
+            "maxOutputTokens": max_tokens
+        });
+        apply_thinking_config(&mut gen_cfg, thinking_mode);
+
+        let mut body = serde_json::json!({
+            "contents": contents,
+            "generationConfig": gen_cfg
+        });
+        if !system_prompt.trim().is_empty() {
+            body["system_instruction"] = serde_json::json!({
+                "parts": [{ "text": system_prompt }]
+            });
+        }
+        if enable_tools {
+            body["tools"] = crate::jarvis_tools::gemini_jarvis_tools(allow_actions);
+        }
+
+        let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
+        let resp = match client
+            .post(&url)
+            .timeout(Duration::from_secs(16))
+            .header("x-goog-api-key", key)
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        if resp.status().is_success() {
+            selected_resp = Some((resp, model));
+            break;
+        }
+        let code = resp.status().as_u16();
+        let err_body = resp.text().await.unwrap_or_default();
+        if code == 401 || code == 403 {
+            return Err("Google Gemini rejected the API key. Check Settings -> Brain & Safety.".to_string());
+        }
+        if code == 429 {
+            mark_model_rate_limited(&model);
+        }
+        last_err = format!("Google Gemini HTTP {}: {}", code, err_body.chars().take(160).collect::<String>());
+    }
+
+    let Some((resp, active_model)) = selected_resp else {
+        return Err(if last_err.is_empty() {
+            "Google Gemini request failed.".to_string()
+        } else {
+            last_err
+        });
+    };
+
+    let mut full = String::new();
+    let mut tool_calls: Vec<crate::jarvis_tools::JarvisToolCall> = Vec::new();
+    let mut line_buf = String::new();
+    let mut stream = resp.bytes_stream();
+    let mut first_ms: Option<u128> = None;
+
+    while let Some(chunk_res) = match tokio::time::timeout(Duration::from_secs(18), stream.next()).await {
+        Ok(opt) => opt,
+        Err(_) => return Err("Google Gemini stream timed out.".to_string()),
+    } {
+        let bytes = chunk_res.map_err(|e| format!("Stream interrupted ({})", e))?;
+        line_buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = line_buf.find('\n') {
+            let line = line_buf[..nl].trim().to_string();
+            line_buf.drain(..=nl);
+            if let Some(payload) = line.strip_prefix("data:") {
+                let json_str = payload.trim();
+                if json_str.is_empty() || json_str == "[DONE]" {
+                    continue;
+                }
+                let fcs = extract_gemini_function_calls(json_str);
+                if !fcs.is_empty() {
+                    if first_ms.is_none() {
+                        first_ms = Some(total_started.elapsed().as_millis());
+                    }
+                    tool_calls.extend(fcs);
+                }
+                if let Some(delta) = extract_gemini_sse_text(json_str) {
+                    if first_ms.is_none() {
+                        first_ms = Some(total_started.elapsed().as_millis());
+                    }
+                    full.push_str(&delta);
+                    if tool_calls.is_empty() {
+                        let _ = app.emit(
+                            "rom://ai-chunk",
+                            AiChunkEvent {
+                                request_id: request_id.to_string(),
+                                delta,
+                                done: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if tool_calls.is_empty() {
+        let _ = app.emit(
+            "rom://ai-chunk",
+            AiChunkEvent {
+                request_id: request_id.to_string(),
+                delta: String::new(),
+                done: true,
+            },
+        );
+    }
+
+    diag::log_line(
+        "AI",
+        &format!(
+            "gemini_jarvis_turn done req={} model={} first={}ms total={}ms chars={} tools={}",
+            request_id,
+            active_model,
+            first_ms.unwrap_or(0),
+            total_started.elapsed().as_millis(),
+            full.len(),
+            tool_calls.len()
+        ),
+    );
+
+    Ok(crate::jarvis_tools::JarvisTurnResponse {
+        text: full,
+        tool_calls,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

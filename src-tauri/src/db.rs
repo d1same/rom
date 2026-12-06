@@ -270,6 +270,31 @@ pub fn init_db() -> Result<(), String> {
             completed INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS conversation_turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel TEXT NOT NULL DEFAULT 'voice',
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            consolidated INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS core_memory (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS procedural_skills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain_key TEXT NOT NULL,
+            goal_pattern TEXT NOT NULL,
+            action_hint TEXT NOT NULL,
+            success_count INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL,
+            UNIQUE(domain_key, goal_pattern)
+        );
         "#,
     )
     .map_err(|e| e.to_string())?;
@@ -1500,4 +1525,284 @@ pub fn take_due_reminders() -> Vec<ReminderItem> {
         let _ = conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![r.id]);
     }
     due
+}
+
+// =========================================================================
+// 4-TIER COGNITIVE MEMORY (PERSISTENT TURNS, CORE BLOCK, PROCEDURAL SKILLS)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedTurn {
+    pub id: i64,
+    pub channel: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProceduralSkill {
+    pub domain_key: String,
+    pub goal_pattern: String,
+    pub action_hint: String,
+    pub success_count: i64,
+}
+
+pub fn append_conversation_turn(channel: &str, role: &str, content: &str) -> Result<(), String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let capped: String = trimmed.chars().take(1200).collect();
+    conn.execute(
+        "INSERT INTO conversation_turns (channel, role, content, consolidated, created_at)
+         VALUES (?1, ?2, ?3, 0, ?4)",
+        params![channel, role, capped, now],
+    )
+    .map_err(|e| e.to_string())?;
+    // Keep table lean (rolling last 250 turns)
+    let _ = conn.execute(
+        "DELETE FROM conversation_turns WHERE id NOT IN (SELECT id FROM conversation_turns ORDER BY id DESC LIMIT 250)",
+        [],
+    );
+    Ok(())
+}
+
+pub fn load_recent_conversation_turns(channel: &str, limit: usize) -> Vec<PersistedTurn> {
+    let Ok(conn) = open_conn() else {
+        return Vec::new();
+    };
+    let mut rows_out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, channel, role, content, created_at
+         FROM conversation_turns
+         WHERE channel = ?1
+         ORDER BY id DESC
+         LIMIT ?2",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![channel, limit as i64], |r| {
+            Ok(PersistedTurn {
+                id: r.get(0)?,
+                channel: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        }) {
+            for item in rows.flatten() {
+                rows_out.push(item);
+            }
+        }
+    }
+    rows_out.reverse();
+    rows_out
+}
+
+pub fn get_unconsolidated_turns(limit: usize) -> Vec<PersistedTurn> {
+    let Ok(conn) = open_conn() else {
+        return Vec::new();
+    };
+    let mut rows_out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, channel, role, content, created_at
+         FROM conversation_turns
+         WHERE consolidated = 0
+         ORDER BY id ASC
+         LIMIT ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            Ok(PersistedTurn {
+                id: r.get(0)?,
+                channel: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        }) {
+            for item in rows.flatten() {
+                rows_out.push(item);
+            }
+        }
+    }
+    rows_out
+}
+
+pub fn mark_turns_consolidated(max_id: i64) -> Result<(), String> {
+    let conn = open_conn()?;
+    conn.execute(
+        "UPDATE conversation_turns SET consolidated = 1 WHERE id <= ?1",
+        params![max_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn set_core_memory(key: &str, value: &str) -> Result<(), String> {
+    let k = key.trim().to_ascii_lowercase();
+    let v = value.trim();
+    if k.is_empty() || v.is_empty() {
+        return Ok(());
+    }
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    conn.execute(
+        "INSERT INTO core_memory (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![k, v.chars().take(240).collect::<String>(), now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Returns a deterministic, sorted Core Memory block (byte-for-byte stable for KV-cache prefix pinning!).
+pub fn get_core_memory_block() -> String {
+    let Ok(conn) = open_conn() else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT key, value FROM core_memory ORDER BY key ASC LIMIT 12")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (k, v) in rows.flatten() {
+                lines.push(format!("- {}: {}", k, v));
+            }
+        }
+    }
+    // Also include top pinned rom_memory entries in deterministic order
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT title, content FROM rom_memory WHERE pinned = 1 ORDER BY id ASC LIMIT 8",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (t, c) in rows.flatten() {
+                lines.push(format!("- {}: {}", t, c.chars().take(160).collect::<String>()));
+            }
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("Core User Memory:\n{}", lines.join("\n"))
+    }
+}
+
+/// Mem0-style smart CRUD upsert: updates existing memory with matching title+category instead of duplicating.
+pub fn upsert_semantic_memory(
+    category: &str,
+    title: &str,
+    content: &str,
+    importance: i64,
+) -> Result<MemoryEntry, String> {
+    let clean_title = title.trim();
+    let clean_content = content.trim();
+    if clean_title.is_empty() || clean_content.is_empty() {
+        return Err("Memory title and content cannot be empty.".to_string());
+    }
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM rom_memory WHERE LOWER(title) = LOWER(?1) AND LOWER(category) = LOWER(?2) LIMIT 1",
+            params![clean_title, category],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE rom_memory SET content = ?1, importance = MAX(importance, ?2), updated_at = ?3 WHERE id = ?4",
+            params![clean_content, importance.clamp(1, 5), now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        return conn
+            .query_row(
+                "SELECT id, category, title, content, client, tags, pinned, importance, recall_count, last_recalled_at, created_at, updated_at
+                 FROM rom_memory WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(MemoryEntry {
+                        id: r.get(0)?,
+                        category: r.get(1)?,
+                        title: r.get(2)?,
+                        content: r.get(3)?,
+                        client: r.get(4)?,
+                        tags: r.get(5)?,
+                        pinned: r.get::<_, i64>(6)? != 0,
+                        importance: r.get(7)?,
+                        recall_count: r.get(8)?,
+                        last_recalled_at: r.get(9)?,
+                        created_at: r.get(10)?,
+                        updated_at: r.get(11)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string());
+    }
+
+    save_memory(category, clean_title, clean_content, None, "", false, importance)
+}
+
+pub fn record_procedural_skill(
+    domain_key: &str,
+    goal_pattern: &str,
+    action_hint: &str,
+) -> Result<(), String> {
+    let dk = domain_key.trim().to_ascii_lowercase();
+    let gp: String = goal_pattern.trim().chars().take(120).collect();
+    let ah: String = action_hint.trim().chars().take(240).collect();
+    if dk.is_empty() || gp.is_empty() || ah.is_empty() {
+        return Ok(());
+    }
+    let conn = open_conn()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    conn.execute(
+        "INSERT INTO procedural_skills (domain_key, goal_pattern, action_hint, success_count, updated_at)
+         VALUES (?1, ?2, ?3, 1, ?4)
+         ON CONFLICT(domain_key, goal_pattern) DO UPDATE SET
+           action_hint = excluded.action_hint,
+           success_count = procedural_skills.success_count + 1,
+           updated_at = excluded.updated_at",
+        params![dk, gp, ah, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn recall_procedural_skills(domain_hint: &str, limit: usize) -> Vec<ProceduralSkill> {
+    let Ok(conn) = open_conn() else {
+        return Vec::new();
+    };
+    let low = domain_hint.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    if !low.is_empty() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT domain_key, goal_pattern, action_hint, success_count
+             FROM procedural_skills
+             WHERE ?1 LIKE '%' || domain_key || '%' OR domain_key LIKE '%' || ?1 || '%'
+             ORDER BY success_count DESC, updated_at DESC
+             LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![low, limit as i64], |r| {
+                Ok(ProceduralSkill {
+                    domain_key: r.get(0)?,
+                    goal_pattern: r.get(1)?,
+                    action_hint: r.get(2)?,
+                    success_count: r.get(3)?,
+                })
+            }) {
+                for s in rows.flatten() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
 }

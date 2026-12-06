@@ -96,7 +96,22 @@ struct StreamChunk {
 
 #[derive(Debug, Deserialize)]
 struct StreamChunkMessage {
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Option<Vec<OllamaToolCallChunk>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolCallChunk {
+    function: OllamaToolCallFn,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolCallFn {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1476,6 +1491,247 @@ async fn stream_lan_openai_compat(
         ),
     );
     Ok(full_text)
+}
+
+/// Streams a JARVIS turn against the LAN/Remote GPU Server with **native structured tool calling**
+/// (`tools: [...]` on Ollama `/api/chat`, automatic fallback if a model doesn't support tools).
+/// Emits live `rom://ai-chunk` text tokens when answering directly, or returns structured `tool_calls`.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_lan_jarvis_turn(
+    app: &AppHandle,
+    base_url: &str,
+    model_raw: &str,
+    api_key: &str,
+    system_prompt: &str,
+    history: &[crate::jarvis_tools::JarvisChatMessage],
+    user_prompt: &str,
+    images_base64: Option<Vec<String>>,
+    num_ctx: u32,
+    allow_actions: bool,
+    enable_tools: bool,
+    request_id: &str,
+) -> Result<crate::jarvis_tools::JarvisTurnResponse, String> {
+    let safe_base = security::validate_private_lan_url(base_url)?;
+    let model = model_raw.trim();
+    if model.is_empty() {
+        return Err("Select a model on your Home GPU Server in Settings -> Brain & Safety.".to_string());
+    }
+
+    let cleaned_images: Option<Vec<String>> = images_base64
+        .map(|imgs| {
+            imgs.into_iter()
+                .map(|s| strip_image_data_prefix(&s).1)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
+        "role": "system",
+        "content": system_prompt
+    })];
+    for h in history.iter().rev().take(8).rev() {
+        let role = if h.role == "assistant" { "assistant" } else { "user" };
+        if !h.content.trim().is_empty() {
+            messages.push(serde_json::json!({
+                "role": role,
+                "content": h.content
+            }));
+        }
+    }
+    let mut user_msg = serde_json::json!({
+        "role": "user",
+        "content": user_prompt
+    });
+    if let Some(ref imgs) = cleaned_images {
+        user_msg["images"] = serde_json::json!(imgs);
+    }
+    messages.push(user_msg);
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "keep_alive": "30m",
+        "options": {
+            "num_ctx": num_ctx.clamp(2048, 8192),
+            "temperature": 0.35,
+            "num_predict": 420
+        }
+    });
+    if should_disable_thinking_for_lan_model(model) {
+        body["think"] = serde_json::json!(false);
+    }
+    if enable_tools {
+        body["tools"] = crate::jarvis_tools::ollama_jarvis_tools(allow_actions);
+    }
+
+    let client = shared_lan_client()?;
+    let ollama_url = format!("{}/api/chat", safe_base);
+    let total_started = Instant::now();
+
+    let mut resp = with_optional_bearer(
+        client.post(&ollama_url).timeout(Duration::from_secs(45)).json(&body),
+        api_key,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("Could not reach Home GPU Server at {} ({})", safe_base, e))?;
+
+    // Self-heal if model doesn't support `tools` or `think` on an older Ollama build
+    if resp.status().as_u16() == 400 {
+        let err_txt = resp.text().await.unwrap_or_default();
+        let low_err = err_txt.to_ascii_lowercase();
+        let mut retried = false;
+        if low_err.contains("tool") && body.get("tools").is_some() {
+            body.as_object_mut().map(|m| m.remove("tools"));
+            retried = true;
+        }
+        if low_err.contains("think") && body.get("think").is_some() {
+            body.as_object_mut().map(|m| m.remove("think"));
+            retried = true;
+        }
+        if retried {
+            resp = with_optional_bearer(
+                client.post(&ollama_url).timeout(Duration::from_secs(45)).json(&body),
+                api_key,
+            )
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
+        } else {
+            return Err(format!(
+                "Home GPU Server HTTP 400: {}",
+                err_txt.chars().take(180).collect::<String>()
+            ));
+        }
+    }
+
+    if resp.status().as_u16() == 404 {
+        // Fallback to plain OpenAI-compat stream for llama-server / LM Studio
+        let text = stream_lan_openai_compat(
+            app,
+            client,
+            &safe_base,
+            model,
+            api_key,
+            system_prompt,
+            user_prompt,
+            cleaned_images,
+            420,
+            request_id,
+            total_started,
+        )
+        .await?;
+        return Ok(crate::jarvis_tools::JarvisTurnResponse {
+            text,
+            tool_calls: Vec::new(),
+        });
+    }
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Home GPU Server HTTP {}: {}",
+            code,
+            err_body.chars().take(180).collect::<String>()
+        ));
+    }
+
+    let mut full_text = String::new();
+    let mut tool_calls: Vec<crate::jarvis_tools::JarvisToolCall> = Vec::new();
+    let mut buffer = String::new();
+    let mut stream = resp.bytes_stream();
+    let mut first_chunk_ms: Option<u128> = None;
+
+    loop {
+        let wait_limit = if first_chunk_ms.is_none() {
+            Duration::from_secs(40)
+        } else {
+            Duration::from_secs(15)
+        };
+        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                return Err("Home GPU Server timed out while streaming.".to_string());
+            }
+        };
+        let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buffer.find('\n') {
+            let line = buffer[..nl].trim().to_string();
+            buffer.drain(..=nl);
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<StreamChunk>(&line) {
+                if let Some(err) = parsed.error {
+                    return Err(err);
+                }
+                if let Some(msg) = parsed.message {
+                    if let Some(tcs) = msg.tool_calls {
+                        for tc in tcs {
+                            if first_chunk_ms.is_none() {
+                                first_chunk_ms = Some(total_started.elapsed().as_millis());
+                            }
+                            tool_calls.push(crate::jarvis_tools::JarvisToolCall {
+                                name: tc.function.name,
+                                arguments: tc.function.arguments,
+                            });
+                        }
+                    }
+                    if !msg.content.is_empty() {
+                        if first_chunk_ms.is_none() {
+                            first_chunk_ms = Some(total_started.elapsed().as_millis());
+                        }
+                        full_text.push_str(&msg.content);
+                        // Only stream spoken text if no tool call has been emitted
+                        if tool_calls.is_empty() {
+                            let _ = app.emit(
+                                "rom://ai-chunk",
+                                AiChunkEvent {
+                                    request_id: request_id.to_string(),
+                                    delta: msg.content,
+                                    done: false,
+                                },
+                            );
+                        }
+                    }
+                }
+                if parsed.done.unwrap_or(false) && tool_calls.is_empty() {
+                    let _ = app.emit(
+                        "rom://ai-chunk",
+                        AiChunkEvent {
+                            request_id: request_id.to_string(),
+                            delta: String::new(),
+                            done: true,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    diag::log_line(
+        "LAN_AI",
+        &format!(
+            "jarvis_turn done req={} model={} first={}ms total={}ms chars={} tools={}",
+            request_id,
+            model,
+            first_chunk_ms.unwrap_or(0),
+            total_started.elapsed().as_millis(),
+            full_text.len(),
+            tool_calls.len()
+        ),
+    );
+
+    Ok(crate::jarvis_tools::JarvisTurnResponse {
+        text: full_text,
+        tool_calls,
+    })
 }
 
 #[cfg(test)]
