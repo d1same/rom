@@ -160,6 +160,7 @@ export const SettingsHubApp: React.FC = () => {
   const [geminiModels, setGeminiModels] = useState<GeminiModelOption[]>([]);
   const [loadingGeminiModels, setLoadingGeminiModels] = useState(false);
   const [lanUrlDraft, setLanUrlDraft] = useState("");
+  const [lanKeyDraft, setLanKeyDraft] = useState("");
   const [lanModels, setLanModels] = useState<LanModelOption[]>([]);
   const [lanTesting, setLanTesting] = useState(false);
   const [lanMsg, setLanMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -208,6 +209,7 @@ export const SettingsHubApp: React.FC = () => {
       setTokenDraft(s.githubUpdateToken || "");
       setGeminiKeyDraft(s.geminiApiKey || "");
       setLanUrlDraft(s.lanServerUrl || "");
+      setLanKeyDraft(s.lanServerApiKey || "");
       if (s.geminiApiKey) {
         void listGeminiModels().then(setGeminiModels).catch(() => {});
       }
@@ -227,6 +229,7 @@ export const SettingsHubApp: React.FC = () => {
       setTokenDraft(s.githubUpdateToken || "");
       setGeminiKeyDraft(s.geminiApiKey || "");
       setLanUrlDraft(s.lanServerUrl || "");
+      setLanKeyDraft(s.lanServerApiKey || "");
     }).then((u) => unlisteners.push(u));
     void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
       unlisteners.push(u)
@@ -932,13 +935,13 @@ export const SettingsHubApp: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Home GPU Server (LAN / Tailscale) Controls */}
+                  {/* Home / Remote GPU Server Controls */}
                   {settings.cloudProvider === "lan_server" ? (
                     <div className="space-y-2.5 pt-1 border-t border-[var(--rom-border)]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-[11px]">Server URL (Ollama or llama-server)</span>
                         <span style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
-                          LAN / Tailscale only
+                          LAN IP · Tailscale · HTTPS hostname
                         </span>
                       </div>
 
@@ -947,7 +950,7 @@ export const SettingsHubApp: React.FC = () => {
                           type="text"
                           value={lanUrlDraft}
                           onChange={(e) => setLanUrlDraft(e.target.value)}
-                          placeholder="http://192.168.1.50:11434"
+                          placeholder="http://192.168.1.50:11434 or https://ai.yourdomain.com"
                           className="rom-input flex-1 px-2.5 py-1 text-[11px] font-mono"
                         />
                         <button
@@ -958,15 +961,18 @@ export const SettingsHubApp: React.FC = () => {
                             setLanTesting(true);
                             try {
                               const urlTrim = lanUrlDraft.trim().replace(/\/+$/, "");
+                              const keyTrim = lanKeyDraft.trim();
                               const res = await testLanServerConnection(
                                 urlTrim,
-                                settings.lanServerModel || undefined
+                                settings.lanServerModel || undefined,
+                                keyTrim
                               );
                               setLanModels(res.models);
                               await patch({
                                 cloudProvider: "lan_server",
                                 lanServerUrl: urlTrim,
                                 lanServerModel: res.model,
+                                lanServerApiKey: keyTrim,
                               });
                               setLanMsg({
                                 ok: true,
@@ -985,8 +991,24 @@ export const SettingsHubApp: React.FC = () => {
                         </button>
                       </div>
 
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[11px]">Optional API / Bearer Token</span>
+                          <span style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                            Leave blank on local LAN · Encrypted locally
+                          </span>
+                        </div>
+                        <input
+                          type="password"
+                          value={lanKeyDraft}
+                          onChange={(e) => setLanKeyDraft(e.target.value)}
+                          placeholder="Optional — only if your HTTPS proxy/tunnel requires a Bearer token"
+                          className="rom-input w-full px-2.5 py-1 text-[11px]"
+                        />
+                      </div>
+
                       <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px] leading-relaxed">
-                        Connects directly to your own LAN GPU server (Ollama or llama-server). Screenshots and voice turns never leave your private network, and Rom keeps your model warm in VRAM (30m) with instant non-thinking replies.
+                        Use a local IP/hostname at home (e.g. <code>http://192.168.1.50:11434</code>) or your own <code>https://</code> hostname / Tailscale MagicDNS (<code>*.ts.net</code>) on a remote PC. Saved only on this PC, never uploaded.
                       </p>
 
                       {lanMsg && (
@@ -1010,13 +1032,18 @@ export const SettingsHubApp: React.FC = () => {
                               setLanMsg(null);
                               try {
                                 const urlTrim = lanUrlDraft.trim().replace(/\/+$/, "");
-                                const list = await listLanServerModels(urlTrim || undefined);
+                                const keyTrim = lanKeyDraft.trim();
+                                const list = await listLanServerModels(
+                                  urlTrim || undefined,
+                                  keyTrim || undefined
+                                );
                                 setLanModels(list);
                                 if (list.length > 0 && !settings.lanServerModel) {
                                   await patch({
                                     cloudProvider: "lan_server",
                                     lanServerUrl: urlTrim || settings.lanServerUrl,
                                     lanServerModel: list[0].id,
+                                    lanServerApiKey: keyTrim,
                                   });
                                 }
                               } catch (e) {

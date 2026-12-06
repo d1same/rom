@@ -813,19 +813,32 @@ fn strip_image_data_prefix(raw: &str) -> (&'static str, String) {
     (mime, trimmed.to_string())
 }
 
-/// Discovers models on a private LAN Ollama (`:11434`) or OpenAI-compatible (`llama-server` / LM Studio) server.
+fn with_optional_bearer(req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+    let k = api_key.trim();
+    if k.is_empty() {
+        req
+    } else {
+        req.bearer_auth(k)
+    }
+}
+
+/// Discovers models on a user-configured LAN or HTTPS GPU server (Ollama or OpenAI-compatible).
 /// Returns `(server_kind, models)`.
-pub async fn probe_lan_server_models(base_url: &str) -> Result<(String, Vec<LanModelOption>), String> {
+pub async fn probe_lan_server_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<(String, Vec<LanModelOption>), String> {
     let safe_base = security::validate_private_lan_url(base_url)?;
     let client = shared_lan_client()?;
 
     // 1. Try native Ollama `/api/tags` first
     let ollama_url = format!("{}/api/tags", safe_base);
-    if let Ok(resp) = client
-        .get(&ollama_url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
+    if let Ok(resp) = with_optional_bearer(
+        client.get(&ollama_url).timeout(Duration::from_secs(5)),
+        api_key,
+    )
+    .send()
+    .await
     {
         if resp.status().is_success() {
             if let Ok(tags) = resp.json::<RichTagsResponse>().await {
@@ -852,12 +865,13 @@ pub async fn probe_lan_server_models(base_url: &str) -> Result<(String, Vec<LanM
 
     // 2. Fallback: OpenAI-compatible `/v1/models` (`llama-server`, LM Studio, vLLM)
     let oai_url = format!("{}/v1/models", safe_base);
-    let resp = client
-        .get(&oai_url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
+    let resp = with_optional_bearer(
+        client.get(&oai_url).timeout(Duration::from_secs(5)),
+        api_key,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -885,7 +899,11 @@ pub async fn probe_lan_server_models(base_url: &str) -> Result<(String, Vec<LanM
     Ok(("openai_compat".to_string(), models))
 }
 
-pub async fn check_lan_server_status(base_url: &str, active_model: &str) -> OllamaStatus {
+pub async fn check_lan_server_status(
+    base_url: &str,
+    active_model: &str,
+    api_key: &str,
+) -> OllamaStatus {
     if base_url.trim().is_empty() {
         return OllamaStatus {
             reachable: false,
@@ -893,11 +911,11 @@ pub async fn check_lan_server_status(base_url: &str, active_model: &str) -> Olla
             installed_models: vec![],
             active_model: active_model.to_string(),
             active_model_installed: false,
-            error: Some("Enter your Home GPU Server URL (e.g. http://192.168.1.50:11434).".to_string()),
+            error: Some("Enter your Home GPU Server URL (e.g. http://192.168.1.50:11434 or https://ai.example.com).".to_string()),
         };
     }
 
-    match probe_lan_server_models(base_url).await {
+    match probe_lan_server_models(base_url, api_key).await {
         Ok((kind, models)) => {
             let names: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
             let chosen = if !active_model.trim().is_empty() {
@@ -934,9 +952,10 @@ pub async fn check_lan_server_status(base_url: &str, active_model: &str) -> Olla
 pub async fn test_lan_server_connection(
     base_url: &str,
     model_override: Option<&str>,
+    api_key: &str,
 ) -> Result<LanServerTestResult, String> {
     let safe_base = security::validate_private_lan_url(base_url)?;
-    let (server_kind, models) = probe_lan_server_models(&safe_base).await?;
+    let (server_kind, models) = probe_lan_server_models(&safe_base, api_key).await?;
     let chosen_model = model_override
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && (models.is_empty() || model_matches(&models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), s)))
@@ -968,23 +987,23 @@ pub async fn test_lan_server_connection(
             },
         };
         let url = format!("{}/api/chat", safe_base);
-        let mut resp = client
-            .post(&url)
-            .timeout(Duration::from_secs(45))
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| format!("GPU server test failed ({})", e))?;
+        let mut resp = with_optional_bearer(
+            client.post(&url).timeout(Duration::from_secs(45)).json(&req_body),
+            api_key,
+        )
+        .send()
+        .await
+        .map_err(|e| format!("GPU server test failed ({})", e))?;
 
         if resp.status().as_u16() == 400 && req_body.think.is_some() {
             req_body.think = None;
-            resp = client
-                .post(&url)
-                .timeout(Duration::from_secs(45))
-                .json(&req_body)
-                .send()
-                .await
-                .map_err(|e| format!("GPU server test failed ({})", e))?;
+            resp = with_optional_bearer(
+                client.post(&url).timeout(Duration::from_secs(45)).json(&req_body),
+                api_key,
+            )
+            .send()
+            .await
+            .map_err(|e| format!("GPU server test failed ({})", e))?;
         }
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
@@ -1009,13 +1028,13 @@ pub async fn test_lan_server_connection(
                 { "role": "user", "content": "Reply in 4 words: Rom is online." }
             ]
         });
-        let resp = client
-            .post(&url)
-            .timeout(Duration::from_secs(45))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("GPU server test failed ({})", e))?;
+        let resp = with_optional_bearer(
+            client.post(&url).timeout(Duration::from_secs(45)).json(&body),
+            api_key,
+        )
+        .send()
+        .await
+        .map_err(|e| format!("GPU server test failed ({})", e))?;
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             let err = resp.text().await.unwrap_or_default();
@@ -1058,10 +1077,15 @@ pub async fn test_lan_server_connection(
 pub fn spawn_lan_server_prewarm(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(900)).await;
-        let (provider, url, model) = {
+        let (provider, url, model, api_key) = {
             let st = app.state::<AppState>();
             let Ok(s) = st.settings.lock() else { return; };
-            (s.cloud_provider.clone(), s.lan_server_url.clone(), s.lan_server_model.clone())
+            (
+                s.cloud_provider.clone(),
+                s.lan_server_url.clone(),
+                s.lan_server_model.clone(),
+                s.lan_server_api_key.clone(),
+            )
         };
         if provider != "lan_server" || url.trim().is_empty() || model.trim().is_empty() {
             return;
@@ -1074,12 +1098,15 @@ pub fn spawn_lan_server_prewarm(app: AppHandle) {
             "model": model,
             "keep_alive": "30m"
         });
-        if let Ok(resp) = client
-            .post(format!("{}/api/generate", safe_base))
-            .timeout(Duration::from_secs(45))
-            .json(&payload)
-            .send()
-            .await
+        if let Ok(resp) = with_optional_bearer(
+            client
+                .post(format!("{}/api/generate", safe_base))
+                .timeout(Duration::from_secs(45))
+                .json(&payload),
+            &api_key,
+        )
+        .send()
+        .await
         {
             if resp.status().is_success() {
                 diag::log_line(
@@ -1094,10 +1121,12 @@ pub fn spawn_lan_server_prewarm(app: AppHandle) {
 /// Streams chat & Vision responses from a private LAN/Tailscale GPU server (Ollama or OpenAI-compatible)
 /// with persistent socket pooling, `keep_alive: "30m"`, `think: false` for instant voice/agent replies,
 /// and strict per-chunk stall timeouts so Kibo NEVER hangs on "Thinking...".
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_lan_chat(
     app: &AppHandle,
     base_url: &str,
     model_raw: &str,
+    api_key: &str,
     system_prompt: &str,
     user_prompt: &str,
     images_base64: Option<Vec<String>>,
@@ -1174,29 +1203,35 @@ pub async fn stream_lan_chat(
         },
     };
 
-    let mut resp = client
-        .post(&ollama_url)
-        .timeout(Duration::from_secs(45))
-        .json(&req_body)
-        .send()
-        .await
-        .map_err(|e| {
-            diag::log_line("LAN_AI", &format!("connect ERR in {}ms: {}", total_started.elapsed().as_millis(), e));
-            format!("Could not reach Home GPU Server at {} ({})", safe_base, e)
-        })?;
+    let mut resp = with_optional_bearer(
+        client
+            .post(&ollama_url)
+            .timeout(Duration::from_secs(45))
+            .json(&req_body),
+        api_key,
+    )
+    .send()
+    .await
+    .map_err(|e| {
+        diag::log_line("LAN_AI", &format!("connect ERR in {}ms: {}", total_started.elapsed().as_millis(), e));
+        format!("Could not reach Home GPU Server at {} ({})", safe_base, e)
+    })?;
 
     // If an older Ollama rejects `think`, retry once cleanly without `think`
     if resp.status().as_u16() == 400 && req_body.think.is_some() {
         let err_txt = resp.text().await.unwrap_or_default();
         if err_txt.to_ascii_lowercase().contains("think") {
             req_body.think = None;
-            resp = client
-                .post(&ollama_url)
-                .timeout(Duration::from_secs(45))
-                .json(&req_body)
-                .send()
-                .await
-                .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
+            resp = with_optional_bearer(
+                client
+                    .post(&ollama_url)
+                    .timeout(Duration::from_secs(45))
+                    .json(&req_body),
+                api_key,
+            )
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
         } else {
             return Err(format!(
                 "Home GPU Server HTTP 400: {}",
@@ -1212,6 +1247,7 @@ pub async fn stream_lan_chat(
             client,
             &safe_base,
             model,
+            api_key,
             system_prompt,
             user_prompt,
             cleaned_images,
@@ -1314,6 +1350,7 @@ async fn stream_lan_openai_compat(
     client: &reqwest::Client,
     safe_base: &str,
     model: &str,
+    api_key: &str,
     system_prompt: &str,
     user_prompt: &str,
     images_base64: Option<Vec<String>>,
@@ -1347,13 +1384,13 @@ async fn stream_lan_openai_compat(
     });
 
     let url = format!("{}/v1/chat/completions", safe_base);
-    let resp = client
-        .post(&url)
-        .timeout(Duration::from_secs(45))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
+    let resp = with_optional_bearer(
+        client.post(&url).timeout(Duration::from_secs(45)).json(&body),
+        api_key,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
 
     if !resp.status().is_success() {
         let code = resp.status().as_u16();

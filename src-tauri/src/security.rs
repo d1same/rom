@@ -71,19 +71,23 @@ pub fn validate_loopback_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Validates a private Home/LAN GPU server URL (Ollama or OpenAI-compatible `llama-server`)
-/// strictly limited to loopback, RFC 1918 private LAN (`10.x`, `172.16-31.x`, `192.168.x`),
-/// Tailscale / WireGuard CGNAT (`100.64-127.x`), or local mDNS suffixes (`.local`, `.lan`, `.home.arpa`).
-/// Explicitly rejects public internet hosts, cloud metadata (`169.254.x.x`), and credential smuggling.
+/// Validates a user-configured Home / Remote GPU Server URL (Ollama or OpenAI-compatible `llama-server`):
+/// - `http://` is strictly restricted to loopback, private LAN (`10.x`, `172.16-31.x`, `192.168.x`),
+///   Tailscale/WireGuard (`100.64-127.x`), local/Tailscale DNS (`.local`, `.lan`, `.home.arpa`, `.ts.net`, `.internal`),
+///   or bare single-label LAN hostnames (e.g. `http://gpu-box:11434`).
+/// - `https://` allows any valid user-entered hostname (e.g. `https://ai.example.com` or `https://gpu.tail.ts.net`)
+///   so remote PCs can connect securely over TLS reverse proxies or tunnels.
+/// - Always blocks cloud metadata (`169.254.0.0/16`), unencrypted public raw IPs, credential smuggling (`@`),
+///   paths, query strings, and control characters.
 pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        r
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
     } else {
         return Err(
-            "Home GPU Server URL must start with http:// or https:// (e.g. http://192.168.1.50:11434)."
+            "GPU Server URL must start with http:// (LAN) or https:// (remote hostname)."
                 .to_string(),
         );
     };
@@ -96,7 +100,7 @@ pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
         || rest.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(
-            "Home GPU Server URL must be a bare host:port (e.g. http://192.168.1.50:11434)."
+            "GPU Server URL must be a bare host or host:port (e.g. http://192.168.1.50:11434 or https://ai.example.com)."
                 .to_string(),
         );
     }
@@ -116,41 +120,66 @@ pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
     if let Some(p) = port_opt {
         let port: u16 = p
             .parse()
-            .map_err(|_| "Invalid port number in Home GPU Server URL.".to_string())?;
+            .map_err(|_| "Invalid port number in GPU Server URL.".to_string())?;
         if port == 0 {
-            return Err("Port 0 is not valid for Home GPU Server URL.".to_string());
+            return Err("Port 0 is not valid for GPU Server URL.".to_string());
         }
     }
 
     let low = host.to_ascii_lowercase();
-    let is_loopback = matches!(low.as_str(), "127.0.0.1" | "localhost" | "[::1]");
-    let is_local_suffix =
-        (low.ends_with(".local") || low.ends_with(".lan") || low.ends_with(".home.arpa"))
-            && low.len() > 5
-            && low
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if low.is_empty() || low.starts_with('.') || low.ends_with('.') || low.contains("..") {
+        return Err("Invalid hostname in GPU Server URL.".to_string());
+    }
 
-    let is_private_ip = if let Ok(ip) = low.parse::<std::net::Ipv4Addr>() {
+    // Always block link-local / cloud metadata IPs even over HTTPS
+    if let Ok(ip) = low.parse::<std::net::Ipv4Addr>() {
         let octets = ip.octets();
+        let is_link_local = octets[0] == 169 && octets[1] == 254;
+        if is_link_local || octets[0] == 0 {
+            return Err("Refused link-local or metadata IP address.".to_string());
+        }
+        let is_loopback_ip = octets[0] == 127;
         let is_rfc1918 = octets[0] == 10
             || (octets[0] == 172 && (16..=31).contains(&octets[1]))
             || (octets[0] == 192 && octets[1] == 168);
         let is_tailscale_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-        let is_link_local = octets[0] == 169 && octets[1] == 254;
-        (is_rfc1918 || is_tailscale_cgnat) && !is_link_local
-    } else {
-        false
-    };
-
-    if !(is_loopback || is_private_ip || is_local_suffix) {
+        if is_loopback_ip || is_rfc1918 || is_tailscale_cgnat {
+            return Ok(trimmed.to_string());
+        }
         return Err(
-            "Refused non-private server URL — Rom only allows private LAN (10.x / 172.16-31.x / 192.168.x), Tailscale (100.64-127.x), localhost, or .local hosts."
+            "Unencrypted or raw public IP servers are blocked — use a private LAN/Tailscale IP or an https:// hostname."
                 .to_string(),
         );
     }
 
-    Ok(trimmed.to_string())
+    let valid_hostname_chars = low
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    let is_loopback = matches!(low.as_str(), "localhost" | "[::1]");
+    let is_bare_lan_hostname = !low.contains('.')
+        && valid_hostname_chars
+        && !low.starts_with('-')
+        && !low.ends_with('-');
+    let is_private_dns_suffix = valid_hostname_chars
+        && (low.ends_with(".local")
+            || low.ends_with(".lan")
+            || low.ends_with(".home.arpa")
+            || low.ends_with(".ts.net")
+            || low.ends_with(".internal"));
+
+    if is_loopback || is_bare_lan_hostname || is_private_dns_suffix {
+        return Ok(trimmed.to_string());
+    }
+
+    // Remote custom hostnames (e.g. https://ollama.example.com) must use encrypted HTTPS
+    if is_https && valid_hostname_chars && low.contains('.') {
+        return Ok(trimmed.to_string());
+    }
+
+    Err(
+        "Remote hostnames must use https:// (for example https://ai.example.com). Plain http:// is limited to private LAN, Tailscale, or local hostnames."
+            .to_string(),
+    )
 }
 
 /// Validates an external web URL before opening in the user's browser or displaying as a search result.
@@ -576,11 +605,16 @@ mod tests {
         assert!(validate_private_lan_url("http://192.168.1.50:11434").is_ok());
         assert!(validate_private_lan_url("http://172.16.0.10:8080").is_ok());
         assert!(validate_private_lan_url("http://100.88.12.5:11434").is_ok());
+        assert!(validate_private_lan_url("http://gpu-box:11434").is_ok());
         assert!(validate_private_lan_url("https://gpu-box.local:11434").is_ok());
+        assert!(validate_private_lan_url("https://gpu.my-tailnet.ts.net").is_ok());
+        assert!(validate_private_lan_url("https://ai.example.com").is_ok());
         assert!(validate_private_lan_url("http://127.0.0.1:11434").is_ok());
-        // Must block metadata, public IPs, public domains, and credential smuggling
+        // Must block metadata, raw public IPs, unencrypted public HTTP hosts, paths, and credential smuggling
         assert!(validate_private_lan_url("http://169.254.169.254").is_err());
+        assert!(validate_private_lan_url("https://169.254.169.254").is_err());
         assert!(validate_private_lan_url("http://8.8.8.8:11434").is_err());
+        assert!(validate_private_lan_url("https://8.8.8.8:11434").is_err());
         assert!(validate_private_lan_url("http://evil.com:11434").is_err());
         assert!(validate_private_lan_url("http://10.0.0.10@evil.com:11434").is_err());
         assert!(validate_private_lan_url("http://10.0.0.10:11434/api/chat").is_err());

@@ -83,6 +83,9 @@ fn update_settings(
         if updated.gemini_api_key == security::TOKEN_MASK_SENTINEL {
             updated.gemini_api_key = guard.gemini_api_key.clone();
         }
+        if updated.lan_server_api_key == security::TOKEN_MASK_SENTINEL {
+            updated.lan_server_api_key = guard.lan_server_api_key.clone();
+        }
         let changed = guard.toggle_hotkey != updated.toggle_hotkey
             || guard.ask_hotkey != updated.ask_hotkey
             || guard.snip_hotkey != updated.snip_hotkey
@@ -412,7 +415,7 @@ fn get_hardware_profile(state: tauri::State<'_, AppState>) -> win32::HardwarePro
 async fn check_ollama_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<ollama::OllamaStatus, String> {
-    let (backend, url, model, cloud_provider, gemini_model, has_gemini_key, lan_url, lan_model) = {
+    let (backend, url, model, cloud_provider, gemini_model, has_gemini_key, lan_url, lan_model, lan_key) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
             s.ai_backend.clone(),
@@ -423,10 +426,11 @@ async fn check_ollama_status(
             !s.gemini_api_key.trim().is_empty(),
             s.lan_server_url.clone(),
             s.lan_server_model.clone(),
+            s.lan_server_api_key.clone(),
         )
     };
     if cloud_provider == "lan_server" {
-        return Ok(ollama::check_lan_server_status(&lan_url, &lan_model).await);
+        return Ok(ollama::check_lan_server_status(&lan_url, &lan_model, &lan_key).await);
     }
     if cloud_provider == "gemini" {
         let gm = if gemini_model.trim().is_empty() {
@@ -522,10 +526,15 @@ async fn test_lan_server_connection(
     state: tauri::State<'_, AppState>,
     url_override: Option<String>,
     model_override: Option<String>,
+    api_key_override: Option<String>,
 ) -> Result<ollama::LanServerTestResult, String> {
-    let (saved_url, saved_model) = {
+    let (saved_url, saved_model, saved_key) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
-        (s.lan_server_url.clone(), s.lan_server_model.clone())
+        (
+            s.lan_server_url.clone(),
+            s.lan_server_model.clone(),
+            s.lan_server_api_key.clone(),
+        )
     };
     let url = url_override
         .filter(|u| !u.trim().is_empty())
@@ -533,24 +542,37 @@ async fn test_lan_server_connection(
     let model = model_override
         .filter(|m| !m.trim().is_empty())
         .or_else(|| if saved_model.trim().is_empty() { None } else { Some(saved_model) });
-    ollama::test_lan_server_connection(&url, model.as_deref()).await
+    let raw_key = api_key_override.unwrap_or_default();
+    let api_key = if raw_key.trim() == security::TOKEN_MASK_SENTINEL {
+        saved_key
+    } else if raw_key.trim().is_empty() {
+        String::new()
+    } else {
+        raw_key
+    };
+    ollama::test_lan_server_connection(&url, model.as_deref(), &api_key).await
 }
 
 #[tauri::command]
 async fn list_lan_server_models(
     state: tauri::State<'_, AppState>,
     url_override: Option<String>,
+    api_key_override: Option<String>,
 ) -> Result<Vec<ollama::LanModelOption>, String> {
-    let saved_url = state
-        .settings
-        .lock()
-        .map_err(|e| e.to_string())?
-        .lan_server_url
-        .clone();
+    let (saved_url, saved_key) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.lan_server_url.clone(), s.lan_server_api_key.clone())
+    };
     let url = url_override
         .filter(|u| !u.trim().is_empty())
         .unwrap_or(saved_url);
-    let (_, models) = ollama::probe_lan_server_models(&url).await?;
+    let raw_key = api_key_override.unwrap_or_default();
+    let api_key = if raw_key.trim() == security::TOKEN_MASK_SENTINEL || raw_key.trim().is_empty() {
+        saved_key
+    } else {
+        raw_key
+    };
+    let (_, models) = ollama::probe_lan_server_models(&url, &api_key).await?;
     Ok(models)
 }
 
@@ -576,6 +598,7 @@ async fn ask_ollama_stream(
         gemini_key,
         lan_url,
         lan_model,
+        lan_key,
     ) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
@@ -590,6 +613,7 @@ async fn ask_ollama_stream(
             s.gemini_api_key.clone(),
             s.lan_server_url.clone(),
             s.lan_server_model.clone(),
+            s.lan_server_api_key.clone(),
         )
     };
 
@@ -606,6 +630,7 @@ async fn ask_ollama_stream(
             &app,
             &lan_url,
             &lan_model,
+            &lan_key,
             &system_prompt,
             &user_prompt,
             images_base64,

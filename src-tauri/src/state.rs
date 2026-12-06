@@ -85,8 +85,9 @@ pub struct RomSettings {
     pub cloud_provider: String, // "local" | "gemini" | "lan_server"
     pub gemini_model: String,   // "gemini-2.5-flash" | "gemini-2.5-flash-lite"
     pub gemini_api_key: String, // DPAPI-encrypted on disk, masked in frontend
-    pub lan_server_url: String,   // Private LAN/Tailscale Ollama or OpenAI-compatible server (e.g. http://192.168.1.50:11434)
-    pub lan_server_model: String, // Active model on the LAN GPU server (e.g. qwen2.5vl:7b)
+    pub lan_server_url: String,     // Private LAN/Tailscale or HTTPS GPU server (e.g. http://192.168.1.50:11434 or https://ai.example.com)
+    pub lan_server_model: String,   // Active model on the GPU server (e.g. qwen2.5vl:7b)
+    pub lan_server_api_key: String, // Optional Bearer token for remote HTTPS proxy/tunnel (DPAPI-encrypted at rest)
     pub ollama_url: String,
     pub ollama_model: String,
     pub ollama_keep_alive: String,
@@ -147,6 +148,7 @@ impl Default for RomSettings {
             gemini_api_key: String::new(),
             lan_server_url: String::new(),
             lan_server_model: String::new(),
+            lan_server_api_key: String::new(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             ollama_model: "qwen3.5:4b".to_string(),
             ollama_keep_alive: "3m".to_string(),
@@ -254,6 +256,7 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
     // Decrypt DPAPI-protected tokens in Rust memory only
     settings.github_update_token = security::unprotect_secret(&settings.github_update_token);
     settings.gemini_api_key = security::unprotect_secret(&settings.gemini_api_key);
+    settings.lan_server_api_key = security::unprotect_secret(&settings.lan_server_api_key);
     // Enforce local loopback-only Ollama URL even if settings.json was externally modified
     settings.ollama_url = security::validate_loopback_url(&settings.ollama_url)
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
@@ -296,6 +299,7 @@ pub fn save_settings_to_disk(settings: &RomSettings) -> Result<(), String> {
     // Protect sensitive API tokens at rest using Windows DPAPI (bound to current user profile)
     to_disk.github_update_token = security::protect_secret(&to_disk.github_update_token);
     to_disk.gemini_api_key = security::protect_secret(&to_disk.gemini_api_key);
+    to_disk.lan_server_api_key = security::protect_secret(&to_disk.lan_server_api_key);
     let json = serde_json::to_string_pretty(&to_disk).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
 }
@@ -309,6 +313,9 @@ impl RomSettings {
         }
         if !copy.gemini_api_key.trim().is_empty() {
             copy.gemini_api_key = security::TOKEN_MASK_SENTINEL.to_string();
+        }
+        if !copy.lan_server_api_key.trim().is_empty() {
+            copy.lan_server_api_key = security::TOKEN_MASK_SENTINEL.to_string();
         }
         copy
     }

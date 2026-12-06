@@ -111,6 +111,7 @@ export interface RomSettings {
   geminiApiKey: string;
   lanServerUrl: string;
   lanServerModel: string;
+  lanServerApiKey: string;
   ollamaUrl: string;
   ollamaModel: string;
   ollamaKeepAlive: string;
