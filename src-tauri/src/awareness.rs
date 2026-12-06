@@ -2,7 +2,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use crate::win32::{self, MonitorInfo};
-use crate::{ocr, policy};
+use crate::{diag, ocr, policy};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -418,6 +418,7 @@ pub fn inspect_desktop_awareness(
     target_hint: Option<String>,
     include_vision: bool,
 ) -> Result<DesktopAwareness, String> {
+    let started = std::time::Instant::now();
     let monitors = win32::list_monitors_with_context(app);
     let (vx, vy, vw, vh) = win32::get_virtual_screen_bounds();
 
@@ -564,6 +565,19 @@ pub fn inspect_desktop_awareness(
         .filter(|w| !policy::is_private_window(&w.app_name, &w.title))
         .take(12)
         .collect();
+
+    diag::log_line(
+        "VISION",
+        &format!(
+            "inspect done in {}ms agent={} vision={} privacy_blocked={} img={}KB target='{}'",
+            started.elapsed().as_millis(),
+            agent_fast_mode,
+            include_vision,
+            privacy_blocked,
+            screen_image_base64.as_ref().map(|s| s.len() / 1024).unwrap_or(0),
+            inspected_label.chars().take(60).collect::<String>()
+        ),
+    );
 
     Ok(DesktopAwareness {
         cursor_x,

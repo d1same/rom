@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::diag;
 use crate::policy;
 use crate::state::AppState;
 use crate::win32;
@@ -301,11 +302,34 @@ pub fn execute_desktop_action(
         .map(|c| (c.app_name, c.window_title))
         .unwrap_or_default();
 
-    validate_action_policy(allow_actions, &req, &active_app, &active_title)?;
+    if let Err(err) = validate_action_policy(allow_actions, &req, &active_app, &active_title) {
+        diag::log_line(
+            "ACTION",
+            &format!(
+                "BLOCKED kind={} app='{}' title='{}' reason='{}'",
+                req.kind,
+                active_app,
+                active_title.chars().take(50).collect::<String>(),
+                err
+            ),
+        );
+        return Err(err);
+    }
 
     #[cfg(target_os = "windows")]
     {
-        execute_windows_input(app, &req, target_hwnd)
+        let res = execute_windows_input(app, &req, target_hwnd);
+        match &res {
+            Ok(r) => diag::log_line(
+                "ACTION",
+                &format!("OK kind={} app='{}' msg='{}'", req.kind, active_app, r.message),
+            ),
+            Err(e) => diag::log_line(
+                "ACTION",
+                &format!("ERR kind={} app='{}' err='{}'", req.kind, active_app, e),
+            ),
+        }
+        res
     }
     #[cfg(not(target_os = "windows"))]
     {

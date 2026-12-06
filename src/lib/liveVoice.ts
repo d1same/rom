@@ -9,7 +9,7 @@
  *   transcribed locally via `transcribe_wav_base64` (built-in `whisper.cpp` / Windows SAPI).
  */
 
-import { emitAudioLevel, stopSpeaking, transcribeWavBase64 } from "./tauriApi";
+import { emitAudioLevel, logFrontendDiag, stopSpeaking, transcribeWavBase64 } from "./tauriApi";
 
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
@@ -274,6 +274,7 @@ export class LocalLiveVoiceSession {
     void emitAudioLevel(0);
 
     try {
+      const sttStart = performance.now();
       const total = chunks.reduce((acc, c) => acc + c.length, 0);
       const merged = new Float32Array(total);
       let off = 0;
@@ -283,13 +284,25 @@ export class LocalLiveVoiceSession {
       }
       const pcm16 = downsampleTo16k(merged, sampleRate);
       const b64 = encodeWav16kBase64(pcm16);
+      logFrontendDiag(
+        "VOICE_UI",
+        `flushUtterance dur=${Math.round((pcm16.length / 16000) * 1000)}ms wav_b64=${Math.round(b64.length / 1024)}KB`
+      );
       const text = (await transcribeWavBase64(b64)).trim();
+      logFrontendDiag(
+        "VOICE_UI",
+        `transcribe returned in ${Math.round(performance.now() - sttStart)}ms chars=${text.length}`
+      );
       if (text.length >= 2 && this.running) {
         this.cb.onUtterance(text);
+      } else {
+        logFrontendDiag("VOICE_UI", `skipped empty/short transcript (chars=${text.length})`);
       }
     } catch (err) {
+      const emsg = err instanceof Error ? err.message : String(err);
+      logFrontendDiag("VOICE_UI", `transcribe ERROR: ${emsg}`);
       if (this.running) {
-        this.cb.onError(err instanceof Error ? err.message : String(err));
+        this.cb.onError(emsg);
       }
     } finally {
       this.transcribing = false;

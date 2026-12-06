@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
+use crate::diag;
 use crate::ollama::AiChunkEvent;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -429,8 +430,25 @@ pub async fn stream_gemini(
 
     let candidates = build_gemini_quota_chain(&primary_model);
     let client = shared_http_client()?;
-    let mut selected_resp: Option<reqwest::Response> = None;
+    let mut selected_resp: Option<(reqwest::Response, String, Instant)> = None;
     let mut last_err = String::new();
+    let total_started = Instant::now();
+    let img_count = images_base64.as_ref().map(|v| v.len()).unwrap_or(0);
+    let img_kb: usize = images_base64
+        .as_ref()
+        .map(|v| v.iter().map(|s| s.len() / 1024).sum())
+        .unwrap_or(0);
+    diag::log_line(
+        "AI",
+        &format!(
+            "stream_gemini start req={} primary={} imgs={}({}KB) prompt_chars={}",
+            request_id,
+            primary_model,
+            img_count,
+            img_kb,
+            user_prompt.len()
+        ),
+    );
 
     for model in candidates {
         let skip_thinking_cfg = unsupported_thinking_models()
@@ -443,6 +461,7 @@ pub async fn stream_gemini(
             recommended_thinking_mode(&model)
         };
 
+        let attempt_started = Instant::now();
         let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
         let mut resp = {
             let body = build_gemini_body(
@@ -462,6 +481,10 @@ pub async fn stream_gemini(
             {
                 Ok(r) => r,
                 Err(e) => {
+                    diag::log_line(
+                        "AI",
+                        &format!("model={} network_err in {}ms: {}", model, attempt_started.elapsed().as_millis(), e),
+                    );
                     last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
                     continue;
                 }
@@ -471,6 +494,16 @@ pub async fn stream_gemini(
         // Self-healing step-down if a model rejects MINIMAL -> try LOW -> only then strip thinkingConfig
         if resp.status().as_u16() == 400 && thinking_mode != ThinkingMode::None {
             let err_body = resp.text().await.unwrap_or_default();
+            diag::log_line(
+                "AI",
+                &format!(
+                    "model={} mode={:?} HTTP 400 in {}ms: {}",
+                    model,
+                    thinking_mode,
+                    attempt_started.elapsed().as_millis(),
+                    err_body.chars().take(160).collect::<String>()
+                ),
+            );
             let low_err = err_body.to_ascii_lowercase();
             if low_err.contains("thinking") || low_err.contains("budget") || low_err.contains("level") {
                 let fallback_mode = match thinking_mode {
@@ -506,6 +539,16 @@ pub async fn stream_gemini(
                 };
                 // If LOW also returned 400, strip thinkingConfig and cache
                 if resp.status().as_u16() == 400 && thinking_mode != ThinkingMode::None {
+                    let err2 = resp.text().await.unwrap_or_default();
+                    diag::log_line(
+                        "AI",
+                        &format!(
+                            "model={} retry_mode={:?} HTTP 400: {}",
+                            model,
+                            thinking_mode,
+                            err2.chars().take(140).collect::<String>()
+                        ),
+                    );
                     if let Ok(mut set) = unsupported_thinking_models().lock() {
                         set.insert(model.clone());
                     }
@@ -542,12 +585,31 @@ pub async fn stream_gemini(
 
         let status = resp.status();
         if status.is_success() {
-            selected_resp = Some(resp);
+            diag::log_line(
+                "AI",
+                &format!(
+                    "model={} mode={:?} HTTP 200 headers in {}ms",
+                    model,
+                    thinking_mode,
+                    attempt_started.elapsed().as_millis()
+                ),
+            );
+            selected_resp = Some((resp, model, attempt_started));
             break;
         }
 
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
+        diag::log_line(
+            "AI",
+            &format!(
+                "model={} HTTP {} in {}ms: {}",
+                model,
+                code,
+                attempt_started.elapsed().as_millis(),
+                err_body.chars().take(160).collect::<String>()
+            ),
+        );
         if code == 401 || code == 403 {
             return Err("Google Gemini rejected the API key. Double-check your AI Studio key in Settings -> Brain & Safety.".to_string());
         }
@@ -564,7 +626,8 @@ pub async fn stream_gemini(
         last_err = format!("Google Gemini HTTP {}: {}", code, snippet);
     }
 
-    let Some(resp) = selected_resp else {
+    let Some((resp, active_model, _attempt_started)) = selected_resp else {
+        diag::log_line("AI", &format!("stream_gemini FAILED req={}: {}", request_id, last_err));
         return Err(if last_err.is_empty() {
             "Google Gemini request failed.".to_string()
         } else {
@@ -575,6 +638,7 @@ pub async fn stream_gemini(
     let mut full = String::new();
     let mut line_buf = String::new();
     let mut stream = resp.bytes_stream();
+    let mut first_chunk_ms: Option<u128> = None;
 
     while let Some(chunk_res) = stream.next().await {
         let bytes = chunk_res.map_err(|e| format!("NETWORK_ERROR: Stream interrupted ({})", e))?;
@@ -590,6 +654,9 @@ pub async fn stream_gemini(
                     continue;
                 }
                 if let Some(delta) = extract_gemini_sse_text(json_str) {
+                    if first_chunk_ms.is_none() {
+                        first_chunk_ms = Some(total_started.elapsed().as_millis());
+                    }
                     full.push_str(&delta);
                     let _ = app.emit(
                         "rom://ai-chunk",
@@ -603,6 +670,18 @@ pub async fn stream_gemini(
             }
         }
     }
+
+    diag::log_line(
+        "AI",
+        &format!(
+            "stream_gemini done req={} model={} first_chunk={}ms total={}ms chars={}",
+            request_id,
+            active_model,
+            first_chunk_ms.unwrap_or(0),
+            total_started.elapsed().as_millis(),
+            full.len()
+        ),
+    );
 
     let _ = app.emit(
         "rom://ai-chunk",
@@ -686,6 +765,7 @@ pub async fn transcribe_audio_with_gemini(
             "generationConfig": gen_cfg
         });
 
+        let stt_started = Instant::now();
         let resp = match client
             .post(&url)
             .timeout(Duration::from_secs(8))
@@ -697,6 +777,10 @@ pub async fn transcribe_audio_with_gemini(
         {
             Ok(r) => r,
             Err(e) => {
+                diag::log_line(
+                    "STT",
+                    &format!("gemini {} net_err in {}ms: {}", model, stt_started.elapsed().as_millis(), e),
+                );
                 last_err = e.to_string();
                 continue;
             }
@@ -705,10 +789,31 @@ pub async fn transcribe_audio_with_gemini(
         if resp.status().is_success() {
             let txt = resp.text().await.unwrap_or_default();
             let transcript = extract_gemini_sse_text(&txt).unwrap_or_default();
-            return Ok(transcript.trim().to_string());
+            let trimmed = transcript.trim().to_string();
+            diag::log_line(
+                "STT",
+                &format!(
+                    "gemini {} OK in {}ms wav={}KB chars={}",
+                    model,
+                    stt_started.elapsed().as_millis(),
+                    clean_wav.len() / 1024,
+                    trimmed.len()
+                ),
+            );
+            return Ok(trimmed);
         } else {
             let code = resp.status().as_u16();
             let err_txt = resp.text().await.unwrap_or_default();
+            diag::log_line(
+                "STT",
+                &format!(
+                    "gemini {} HTTP {} in {}ms: {}",
+                    model,
+                    code,
+                    stt_started.elapsed().as_millis(),
+                    err_txt.chars().take(140).collect::<String>()
+                ),
+            );
             if code == 429 {
                 mark_model_rate_limited(&model);
             } else if code == 400 && err_txt.to_ascii_lowercase().contains("thinking") {

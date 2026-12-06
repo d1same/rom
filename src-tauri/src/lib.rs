@@ -5,6 +5,7 @@ mod awareness;
 mod brain;
 mod cloud_ai;
 mod db;
+mod diag;
 mod engine;
 mod observer;
 mod ocr;
@@ -1247,14 +1248,88 @@ async fn transcribe_wav_base64(
         });
 
     if let Some((api_key, model)) = gemini_cfg {
-        if let Ok(text) = cloud_ai::transcribe_audio_with_gemini(&api_key, &model, &wav_base64).await {
-            return Ok(text);
+        match cloud_ai::transcribe_audio_with_gemini(&api_key, &model, &wav_base64).await {
+            Ok(text) => return Ok(text),
+            Err(e) => {
+                diag::log_line("STT", &format!("gemini STT failed, falling back to local: {}", e));
+            }
         }
     }
 
-    tokio::task::spawn_blocking(move || audio::transcribe_wav_base64(&app, &wav_base64))
+    let local_started = std::time::Instant::now();
+    let res = tokio::task::spawn_blocking(move || audio::transcribe_wav_base64(&app, &wav_base64))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    match &res {
+        Ok(t) => diag::log_line(
+            "STT",
+            &format!("local STT OK in {}ms chars={}", local_started.elapsed().as_millis(), t.len()),
+        ),
+        Err(e) => diag::log_line(
+            "STT",
+            &format!("local STT ERR in {}ms: {}", local_started.elapsed().as_millis(), e),
+        ),
+    }
+    res
+}
+
+#[tauri::command]
+fn get_diagnostic_log(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    max_lines: Option<usize>,
+) -> Result<String, String> {
+    let ver = app.package_info().version.to_string();
+    let header = state
+        .settings
+        .lock()
+        .map(|s| {
+            format!(
+                "=== Rom v{} Diagnostics ===\nprovider={} | gemini_model={} | key_set={} | voice={}/{} (piper_ready={}) | allow_actions={} | auto_follow={}\nlog_file={}\n--- Recent Events ---\n",
+                ver,
+                s.cloud_provider,
+                s.gemini_model,
+                !s.gemini_api_key.trim().is_empty(),
+                s.voice_backend,
+                s.voice_preset,
+                voice::is_neural_voice_ready(&s.voice_preset),
+                s.allow_actions,
+                s.auto_follow_workspace,
+                diag::log_file_path().to_string_lossy()
+            )
+        })
+        .unwrap_or_else(|_| format!("=== Rom v{} Diagnostics ===\n", ver));
+    let body = diag::read_recent_lines(max_lines.unwrap_or(140));
+    if body.is_empty() {
+        Ok(format!("{}(No events recorded yet — talk to Kibo once, then click Copy Log.)", header))
+    } else {
+        Ok(format!("{}{}", header, body))
+    }
+}
+
+#[tauri::command]
+fn clear_diagnostic_log() -> Result<(), String> {
+    diag::clear_log()
+}
+
+#[tauri::command]
+fn open_diagnostic_log() -> Result<String, String> {
+    let path = diag::log_file_path();
+    if !path.exists() {
+        diag::log_line("APP", "Diagnostic log initialized");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("notepad.exe")
+            .arg(&path)
+            .spawn();
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn log_frontend_diag(category: String, message: String) {
+    diag::log_line(&category, &message);
 }
 
 #[tauri::command]
@@ -1735,6 +1810,10 @@ pub fn run() {
             control_teams_call,
             run_safe_net_diag,
             lock_workstation,
+            get_diagnostic_log,
+            clear_diagnostic_log,
+            open_diagnostic_log,
+            log_frontend_diag,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rom");

@@ -932,6 +932,26 @@ export async function openSecondBrainFolder(): Promise<string> {
   return invoke<string>("open_second_brain_folder");
 }
 
+export async function getDiagnosticLog(maxLines = 140): Promise<string> {
+  if (!isTauriRuntime()) return "Desktop mode required";
+  return invoke<string>("get_diagnostic_log", { maxLines });
+}
+
+export async function clearDiagnosticLog(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("clear_diagnostic_log");
+}
+
+export async function openDiagnosticLog(): Promise<string> {
+  if (!isTauriRuntime()) return "Desktop mode required";
+  return invoke<string>("open_diagnostic_log");
+}
+
+export function logFrontendDiag(category: string, message: string): void {
+  if (!isTauriRuntime()) return;
+  void invoke("log_frontend_diag", { category, message }).catch(() => {});
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   let parsed: URL;
   try {

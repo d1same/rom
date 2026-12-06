@@ -12,6 +12,7 @@ import {
   inspectDesktopAwareness,
   isTauriRuntime,
   launchAppOrTool,
+  logFrontendDiag,
   onRomEvent,
   saveMascotPosition,
   setMascotState as setBackendMascotState,
@@ -102,6 +103,7 @@ export const MascotApp: React.FC = () => {
     async (transcript: string) => {
       const cleaned = transcript.trim();
       if (!cleaned) return;
+      logFrontendDiag("VOICE_UI", `handleDirectUtterance start chars=${cleaned.length}`);
 
       activeSpeechBufRef.current?.cancel();
       winSpeechRef.current?.stop();
@@ -474,6 +476,7 @@ export const MascotApp: React.FC = () => {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        logFrontendDiag("VOICE_UI", `handleDirectUtterance ERROR: ${msg}`);
         flashNotice(msg.slice(0, 44) || "AI request failed");
         if (msg.toLowerCase().includes("not installed") || msg.toLowerCase().includes("setup")) {
           setMascotState("speaking");

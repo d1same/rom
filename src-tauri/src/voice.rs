@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::{app_data_dir, AppState};
-use crate::{security, tray, win32};
+use crate::{diag, security, tray, win32};
 
 const PIPER_WIN_ZIP_URL: &str =
     "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip";
@@ -508,6 +508,7 @@ fn synthesize_piper_wav(
         cmd.args(["--espeak_data", &ed.to_string_lossy()]);
     }
 
+    let synth_started = Instant::now();
     let mut synth = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -524,13 +525,28 @@ fn synthesize_piper_wav(
     if !output.status.success() || !wav_path.is_file() {
         let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
         log::warn!("Piper TTS synthesis failed: {}", err_txt);
+        diag::log_line(
+            "TTS",
+            &format!("piper FAILED in {}ms: {}", synth_started.elapsed().as_millis(), err_txt),
+        );
         let _ = fs::remove_file(&wav_path);
         return Err(format!("Piper synthesis failed: {}", err_txt));
     }
 
+    let wav_len_kb = fs::metadata(&wav_path).map(|m| m.len() / 1024).unwrap_or(0);
     let (envelope, duration_ms) = fs::read(&wav_path)
         .map(|b| compute_wav_rms_envelope(&b))
         .unwrap_or_else(|_| (Vec::new(), 500));
+    diag::log_line(
+        "TTS",
+        &format!(
+            "piper OK synth={}ms wav={}KB dur={}ms chars={}",
+            synth_started.elapsed().as_millis(),
+            wav_len_kb,
+            duration_ms,
+            text.len()
+        ),
+    );
 
     Ok(ReadyPiperWav {
         wav_path,
@@ -562,6 +578,9 @@ fn play_wav_native_synced(app: &AppHandle, ready: ReadyPiperWav, gen_before: u64
         )
         .as_bool()
     };
+    if !started_ok {
+        diag::log_line("TTS", "PlaySoundW returned false");
+    }
 
     if started_ok {
         let started = Instant::now();
@@ -585,6 +604,7 @@ fn play_wav_native_synced(app: &AppHandle, ready: ReadyPiperWav, gen_before: u64
 
 /// Fallback SAPI playback when Piper neural model is not installed yet.
 fn play_sapi_fallback(app: &AppHandle, clean: &str, speed: f32) {
+    diag::log_line("TTS", &format!("SAPI fallback speaking chars={}", clean.len()));
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

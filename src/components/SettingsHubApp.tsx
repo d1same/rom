@@ -46,11 +46,14 @@ import {
   checkForUpdates,
   checkOllamaStatus,
   clearContextAnchor,
+  clearDiagnosticLog,
   clearScreenRecall,
   completeReminder,
+  copyToClipboard,
   deleteReminder,
   getActiveContext,
   getAppVersion,
+  getDiagnosticLog,
   getHardwareProfile,
   getModelProgress,
   getScreenRecallStats,
@@ -67,6 +70,7 @@ import {
   listReminders,
   minimizeSettingsWindow,
   onRomEvent,
+  openDiagnosticLog,
   openExternalUrl,
   openSecondBrainFolder,
   setMascotState,
@@ -152,6 +156,8 @@ export const SettingsHubApp: React.FC = () => {
   const [geminiMsg, setGeminiMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [geminiModels, setGeminiModels] = useState<GeminiModelOption[]>([]);
   const [loadingGeminiModels, setLoadingGeminiModels] = useState(false);
+  const [diagLogText, setDiagLogText] = useState<string>("");
+  const [diagCopied, setDiagCopied] = useState(false);
 
   const refreshDiagnostics = useCallback(async () => {
     const [hw, ol, ctx, voice, stt, rStats, rems, bStat] = await Promise.all([
@@ -1298,6 +1304,71 @@ export const SettingsHubApp: React.FC = () => {
                     >
                       View release notes
                     </button>
+                  )}
+                </div>
+
+                {/* Live Timed Diagnostic Log (STT -> Vision -> AI -> TTS -> Actions) */}
+                <div className="rom-panel p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <div className="font-semibold text-[11px]">Live Diagnostic Log</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
+                        Millisecond timings &amp; errors for voice, vision, Gemini, and actions (secrets redacted).
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const txt = await getDiagnosticLog(140);
+                          setDiagLogText(txt);
+                          await copyToClipboard(txt);
+                          setDiagCopied(true);
+                          window.setTimeout(() => setDiagCopied(false), 2200);
+                        }}
+                        className="rom-btn-primary px-2.5 py-1 text-[10px] font-semibold cursor-pointer"
+                      >
+                        {diagCopied ? "Copied!" : "Copy Log"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setDiagLogText(await getDiagnosticLog(140));
+                        }}
+                        className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void openDiagnosticLog()}
+                        className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
+                      >
+                        Open File
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await clearDiagnosticLog();
+                          setDiagLogText(await getDiagnosticLog(140));
+                        }}
+                        className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  {diagLogText && (
+                    <pre
+                      style={{
+                        backgroundColor: "var(--rom-bg-input)",
+                        borderColor: "var(--rom-border)",
+                        color: "var(--rom-text-sec)",
+                      }}
+                      className="rounded-[6px] border p-2 text-[9.5px] leading-relaxed font-mono max-h-40 overflow-y-auto whitespace-pre-wrap break-all select-text"
+                    >
+                      {diagLogText}
+                    </pre>
                   )}
                 </div>
 
