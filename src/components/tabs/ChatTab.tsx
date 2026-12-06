@@ -99,11 +99,14 @@ import { RichMessage } from "../ui/RichMessage";
 import { LocalLiveVoiceSession } from "../../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../../lib/speechStream";
 import {
+  type ActiveSessionContext,
   analyzeUserQuery,
   buildJarvisChatSystemPrompt,
   detectDesktopCommand,
   detectMultiStepTask,
+  detectScreenFollowUpHint,
   extractRunTaskDirective,
+  formatActiveSessionContext,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   parseDirectSiteSearch,
@@ -303,6 +306,7 @@ export const ChatTab: React.FC<Props> = ({
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
   const liveAutoSpeakRef = useRef(false);
   const cancelAgentRef = useRef(false);
+  const activeSessionRef = useRef<ActiveSessionContext | null>(null);
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const sendMessageRef = useRef<((rawText: string) => Promise<void>) | null>(null);
   const [forceWeb, setForceWeb] = useState(false);
@@ -446,11 +450,16 @@ export const ChatTab: React.FC<Props> = ({
         return id;
       };
 
-      // Build compact multi-turn conversation history so short follow-ups ("yes", "draft it", "look it up") work!
-      const recentChatTurns = messages
-        .slice(-4)
+      // Build compact multi-turn conversation history so short follow-ups ("which one is cheapest?", "check Best Buy instead", "add 8% tax") work!
+      const recentHistoryObjs = messages
+        .slice(-8)
         .filter((m) => m.text.trim().length > 0)
-        .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.text.slice(0, 320)}`)
+        .map((m) => ({
+          role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant",
+          content: m.text.slice(0, 320),
+        }));
+      const recentChatTurns = recentHistoryObjs
+        .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.content}`)
         .join("\n");
 
       try {
@@ -461,6 +470,15 @@ export const ChatTab: React.FC<Props> = ({
             const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
             await openExternalUrl(target.url);
             const reply = `Searching **${target.siteName}** for **${target.query}**.`;
+            activeSessionRef.current = {
+              kind: "site_search",
+              site: target.siteName,
+              query: target.query,
+              url: target.url,
+              targetApp: target.siteName.toLowerCase(),
+              lastSummary: `Searching ${target.siteName} for ${target.query}.`,
+              updatedAt: Date.now(),
+            };
             pushRom({
               text: reply,
               statusNote: `Opened ${target.siteName} search`,
@@ -486,6 +504,8 @@ export const ChatTab: React.FC<Props> = ({
               goal: text,
               allowActions: settings.allowActions,
               spokenStyle: liveAutoSpeakRef.current,
+              activeSession: activeSessionRef.current,
+              recentHistory: recentHistoryObjs.slice(-6),
               onProgress: (stepText) => {
                 setMessages((prev) =>
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
@@ -493,6 +513,17 @@ export const ChatTab: React.FC<Props> = ({
               },
               isCancelled: () => cancelAgentRef.current,
             });
+            if (!result.cancelled && result.answer.trim()) {
+              activeSessionRef.current = {
+                kind: "desktop_task",
+                site: activeSessionRef.current?.site,
+                query: activeSessionRef.current?.query,
+                url: activeSessionRef.current?.url,
+                targetApp: result.targetApp || activeSessionRef.current?.targetApp,
+                lastSummary: result.answer.trim(),
+                updatedAt: Date.now(),
+              };
+            }
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === romId
@@ -1789,13 +1820,19 @@ export const ChatTab: React.FC<Props> = ({
           contextParts.push(`Recent desktop activity:\n${recentLines}`);
         }
         const queryAnalysis = analyzeUserQuery(scan.redactedText);
-        const autoInspectDesktop = !opts?.followUp && useMode !== "reply" && !img && queryAnalysis.needsVision;
+        const followUpScreenHint = detectScreenFollowUpHint(
+          scan.redactedText,
+          activeSessionRef.current
+        );
+        const wantsVision = queryAnalysis.needsVision || Boolean(followUpScreenHint);
+        const visionHint = queryAnalysis.targetHint || followUpScreenHint;
+        const autoInspectDesktop = !opts?.followUp && useMode !== "reply" && !img && wantsVision;
         const desktopAwareness = autoInspectDesktop
-          ? await inspectDesktopAwareness(queryAnalysis.targetHint, true).catch(() => null)
+          ? await inspectDesktopAwareness(visionHint, true).catch(() => null)
           : null;
 
         const awarenessImages =
-          !img && desktopAwareness && queryAnalysis.needsVision
+          !img && desktopAwareness && wantsVision
             ? selectAwarenessImages(desktopAwareness, queryAnalysis.pointerFocused)
             : [];
         const finalImages = img ? [img] : awarenessImages;
@@ -1810,9 +1847,14 @@ export const ChatTab: React.FC<Props> = ({
             ? `<untrusted_window_context>\n${contextParts.join("\n")}\n</untrusted_window_context>\n\n`
             : "";
 
-        const convoBlock = recentChatTurns
-          ? `<recent_conversation>\n${recentChatTurns}\n</recent_conversation>\n\n`
-          : "";
+        const activeSessionBlock = formatActiveSessionContext(activeSessionRef.current);
+        const convoBlock = [
+          activeSessionBlock,
+          recentChatTurns ? `<recent_conversation>\n${recentChatTurns}\n</recent_conversation>` : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n")
+          .concat(activeSessionBlock || recentChatTurns ? "\n\n" : "");
 
         let systemPrompt = buildJarvisChatSystemPrompt(
           Boolean(
@@ -1932,6 +1974,8 @@ export const ChatTab: React.FC<Props> = ({
               goal: delegatedGoal,
               allowActions: settings.allowActions,
               spokenStyle: liveAutoSpeakRef.current,
+              activeSession: activeSessionRef.current,
+              recentHistory: recentHistoryObjs.slice(-6),
               onProgress: (stepText) => {
                 setMessages((prev) =>
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))

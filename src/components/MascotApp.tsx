@@ -44,11 +44,14 @@ import { LocalLiveVoiceSession } from "../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../lib/speechStream";
 import { WindowsSpeechController, type WindowsSpeakPayload } from "../lib/windowsVoice";
 import {
+  type ActiveSessionContext,
   analyzeUserQuery,
   buildJarvisVoiceSystemPrompt,
   detectDesktopCommand,
   detectMultiStepTask,
+  detectScreenFollowUpHint,
   extractRunTaskDirective,
+  formatActiveSessionContext,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   parseDirectSiteSearch,
@@ -88,6 +91,7 @@ export const MascotApp: React.FC = () => {
   const activeSpeechBufRef = useRef<StreamingSpeechBuffer | null>(null);
   const winSpeechRef = useRef<WindowsSpeechController | null>(null);
   const voiceHistoryRef = useRef<VoiceTurn[]>([]);
+  const activeSessionRef = useRef<ActiveSessionContext | null>(null);
   const coreMemoryRef = useRef<string>("");
   const pendingVoiceActionRef = useRef<{
     req: DesktopActionRequest;
@@ -175,8 +179,17 @@ export const MascotApp: React.FC = () => {
           const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
           await openExternalUrl(target.url);
           const spoken = `Searching ${target.siteName} for ${target.query}.`;
+          activeSessionRef.current = {
+            kind: "site_search",
+            site: target.siteName,
+            query: target.query,
+            url: target.url,
+            targetApp: target.siteName.toLowerCase(),
+            lastSummary: spoken,
+            updatedAt: Date.now(),
+          };
           voiceHistoryRef.current = [
-            ...voiceHistoryRef.current.slice(-6),
+            ...voiceHistoryRef.current.slice(-10),
             { role: "user", text: safeInput },
             { role: "rom", text: spoken },
           ];
@@ -201,10 +214,16 @@ export const MascotApp: React.FC = () => {
         setMascotState("scanning");
         void setBackendMascotState("scanning", 0);
         try {
+          const recentHist = voiceHistoryRef.current.slice(-6).map((t) => ({
+            role: (t.role === "user" ? "user" : "assistant") as "user" | "assistant",
+            content: t.text,
+          }));
           const result = await runDesktopAgentTask({
             goal: safeInput,
             allowActions: s.allowActions,
             spokenStyle: true,
+            activeSession: activeSessionRef.current,
+            recentHistory: recentHist,
             onProgress: (stepText) => {
               setVoiceNotice(stepText.slice(0, 38));
               setVoicePhase("looking");
@@ -215,8 +234,17 @@ export const MascotApp: React.FC = () => {
           setVoiceNotice(null);
           if (!result.cancelled && result.answer.trim()) {
             const finalAns = result.answer.trim();
+            activeSessionRef.current = {
+              kind: "desktop_task",
+              site: activeSessionRef.current?.site,
+              query: activeSessionRef.current?.query,
+              url: activeSessionRef.current?.url,
+              targetApp: result.targetApp || activeSessionRef.current?.targetApp,
+              lastSummary: finalAns,
+              updatedAt: Date.now(),
+            };
             voiceHistoryRef.current = [
-              ...voiceHistoryRef.current.slice(-6),
+              ...voiceHistoryRef.current.slice(-10),
               { role: "user", text: safeInput },
               { role: "rom", text: finalAns },
             ];
@@ -344,6 +372,20 @@ export const MascotApp: React.FC = () => {
               label: "Type text",
             });
           }
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: `Done (${summary}).` },
+          ];
+          if (activeSessionRef.current) {
+            activeSessionRef.current = {
+              ...activeSessionRef.current,
+              lastSummary: `Executed ${summary}.`,
+              updatedAt: Date.now(),
+            };
+          }
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", `Done (${summary}).`).catch(() => {});
           void speakText(`Done.`);
         } catch (err) {
           void speakText(err instanceof Error ? err.message : String(err));
@@ -357,15 +399,22 @@ export const MascotApp: React.FC = () => {
       }
 
       const analysis = analyzeUserQuery(safeInput);
+      const followUpScreenHint = detectScreenFollowUpHint(safeInput, activeSessionRef.current);
+      const needsVisionNow = analysis.needsVision || Boolean(followUpScreenHint);
+      const visionTargetHint = analysis.targetHint || followUpScreenHint;
 
       // Quick voice app launcher ("open spotify", "open calculator", "open chrome")
       if (analysis.wantsOpenApp) {
         try {
           const launched = await launchAppOrTool(analysis.wantsOpenApp);
           pendingSpeakUntilRef.current = Date.now() + 900;
-          void speakText(
-            launched.launched ? `Opening ${launched.target}.` : launched.message
-          );
+          const spoken = launched.launched ? `Opening ${launched.target}.` : launched.message;
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void speakText(spoken);
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
           if (liveSessionRef.current) setVoicePhase("speaking");
@@ -375,9 +424,9 @@ export const MascotApp: React.FC = () => {
         }
       }
 
-      setVoicePhase(analysis.needsVision ? "looking" : "thinking");
-      setMascotState(analysis.needsVision ? "scanning" : "thinking");
-      void setBackendMascotState(analysis.needsVision ? "scanning" : "thinking", 0);
+      setVoicePhase(needsVisionNow ? "looking" : "thinking");
+      setMascotState(needsVisionNow ? "scanning" : "thinking");
+      void setBackendMascotState(needsVisionNow ? "scanning" : "thinking", 0);
 
       const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
         new Promise<T>((resolve) => {
@@ -401,7 +450,7 @@ export const MascotApp: React.FC = () => {
 
       const recordVoicePair = (userText: string, romText: string) => {
         voiceHistoryRef.current = [
-          ...voiceHistoryRef.current.slice(-6),
+          ...voiceHistoryRef.current.slice(-10),
           { role: "user", text: userText },
           { role: "rom", text: romText },
         ];
@@ -422,8 +471,8 @@ export const MascotApp: React.FC = () => {
         // Fast parallel context hydration (with strict timeouts — never stalls on web search or disk!)
         // Web search is triggered natively by the model via `web_lookup` tool (not blindly pre-fetched!)
         const [awareness, brainSnippet, recalledMems] = await Promise.all([
-          analysis.needsVision
-            ? withTimeout(inspectDesktopAwareness(analysis.targetHint, true), 6500, null)
+          needsVisionNow
+            ? withTimeout(inspectDesktopAwareness(visionTargetHint, true), 6500, null)
             : Promise.resolve(null),
           s.secondBrainEnabled
             ? withTimeout(getSecondBrainContext(safeInput), 1500, "")
@@ -468,12 +517,14 @@ export const MascotApp: React.FC = () => {
           coreMemoryRef.current
         );
 
-        const historyMsgs: JarvisChatMessage[] = voiceHistoryRef.current.slice(-6).map((t) => ({
+        const historyMsgs: JarvisChatMessage[] = voiceHistoryRef.current.slice(-10).map((t) => ({
           role: t.role === "user" ? "user" : "assistant",
           content: t.text,
         }));
 
-        const userPrompt = [memoryBlock, brainBlock, desktopBlock, safeInput]
+        const activeSessionBlock = formatActiveSessionContext(activeSessionRef.current);
+
+        const userPrompt = [activeSessionBlock, memoryBlock, brainBlock, desktopBlock, safeInput]
           .filter(Boolean)
           .join("\n\n");
 
@@ -547,6 +598,15 @@ export const MascotApp: React.FC = () => {
               const target = await buildSiteSearchUrl(site, q);
               await openExternalUrl(target.url);
               const spoken = `Searching ${target.siteName} for ${target.query}.`;
+              activeSessionRef.current = {
+                kind: "site_search",
+                site: target.siteName,
+                query: target.query,
+                url: target.url,
+                targetApp: target.siteName.toLowerCase(),
+                lastSummary: spoken,
+                updatedAt: Date.now(),
+              };
               recordVoicePair(safeInput, spoken);
               speakFinal(spoken);
             } catch {
@@ -558,6 +618,8 @@ export const MascotApp: React.FC = () => {
                 goal: `Search for ${q} on ${site || "this page"}`,
                 allowActions: s.allowActions,
                 spokenStyle: true,
+                activeSession: activeSessionRef.current,
+                recentHistory: historyMsgs.slice(-6),
                 onProgress: (stepText) => {
                   setVoiceNotice(stepText.slice(0, 38));
                   setVoicePhase("looking");
@@ -567,13 +629,24 @@ export const MascotApp: React.FC = () => {
               });
               setVoiceNotice(null);
               if (!result.cancelled && result.answer.trim()) {
+                activeSessionRef.current = {
+                  kind: "desktop_task",
+                  site: site || activeSessionRef.current?.site,
+                  query: q,
+                  targetApp: result.targetApp || site.toLowerCase() || activeSessionRef.current?.targetApp,
+                  lastSummary: result.answer.trim(),
+                  updatedAt: Date.now(),
+                };
                 recordVoicePair(safeInput, result.answer.trim());
                 speakFinal(result.answer.trim());
               }
             }
           } else if (primaryTool.name === "act_on_screen") {
             const rawGoal = String(args.goal || safeInput).trim();
-            const targetApp = typeof args.target_app === "string" ? args.target_app.trim() : "";
+            const targetApp =
+              typeof args.target_app === "string" && args.target_app.trim()
+                ? args.target_app.trim()
+                : activeSessionRef.current?.targetApp || "";
             const fullGoal =
               targetApp && !rawGoal.toLowerCase().includes(targetApp.toLowerCase())
                 ? `${rawGoal} on ${targetApp}`
@@ -585,6 +658,8 @@ export const MascotApp: React.FC = () => {
               goal: fullGoal,
               allowActions: s.allowActions,
               spokenStyle: true,
+              activeSession: activeSessionRef.current,
+              recentHistory: historyMsgs.slice(-6),
               onProgress: (stepText) => {
                 setVoiceNotice(stepText.slice(0, 38));
                 setVoicePhase("looking");
@@ -594,6 +669,15 @@ export const MascotApp: React.FC = () => {
             });
             setVoiceNotice(null);
             if (!result.cancelled && result.answer.trim()) {
+              activeSessionRef.current = {
+                kind: "desktop_task",
+                site: activeSessionRef.current?.site,
+                query: activeSessionRef.current?.query,
+                url: activeSessionRef.current?.url,
+                targetApp: result.targetApp || targetApp || activeSessionRef.current?.targetApp,
+                lastSummary: result.answer.trim(),
+                updatedAt: Date.now(),
+              };
               recordVoicePair(safeInput, result.answer.trim());
               speakFinal(result.answer.trim());
             }
@@ -602,6 +686,12 @@ export const MascotApp: React.FC = () => {
             try {
               const val = await evaluateMath(expr);
               const spoken = `${val}.`;
+              activeSessionRef.current = {
+                kind: "calculation",
+                query: expr,
+                lastSummary: `${expr} = ${val}`,
+                updatedAt: Date.now(),
+              };
               recordVoicePair(safeInput, spoken);
               speakFinal(spoken);
             } catch (e) {
@@ -614,6 +704,14 @@ export const MascotApp: React.FC = () => {
               await openExternalUrl(target);
               const host = target.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
               const spoken = `Opening ${host}.`;
+              activeSessionRef.current = {
+                kind: "desktop_task",
+                site: host,
+                url: target,
+                targetApp: host.split(".")[0],
+                lastSummary: spoken,
+                updatedAt: Date.now(),
+              };
               recordVoicePair(safeInput, spoken);
               speakFinal(spoken);
             } else {
@@ -633,13 +731,32 @@ export const MascotApp: React.FC = () => {
                     .map((r, i) => `${i + 1}. ${r.title}: ${r.snippet}`)
                     .join("\n")}\n</untrusted_web_results>`
                 : "No live web results found.";
+            const recentSnippet = historyMsgs
+              .slice(-4)
+              .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.content}`)
+              .join("\n");
             const synth = await askOllamaStream({
               requestId: `orb-web-${Date.now()}`,
               systemPrompt:
-                "Give a direct 1 to 2 sentence spoken answer from the web results. No markdown, no fluff, never repeat the question.",
-              userPrompt: `${webBlock}\n\nQuestion: ${safeInput}`,
+                "Give a direct 1 to 2 sentence spoken answer using the web results and conversation context. Plain text only, no markdown, no fluff, never repeat the question.",
+              userPrompt: [
+                activeSessionBlock,
+                recentSnippet ? `<recent_conversation>\n${recentSnippet}\n</recent_conversation>` : "",
+                webBlock,
+                `Question: ${safeInput}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
             });
             const ans = synth.trim() || "I couldn't find fresh results for that.";
+            activeSessionRef.current = {
+              kind: "web_lookup",
+              site: activeSessionRef.current?.site,
+              query: q,
+              targetApp: activeSessionRef.current?.targetApp,
+              lastSummary: ans,
+              updatedAt: Date.now(),
+            };
             recordVoicePair(safeInput, ans);
             speakFinal(ans);
           } else if (primaryTool.name === "remember_fact") {
@@ -668,20 +785,39 @@ export const MascotApp: React.FC = () => {
             const hint =
               typeof args.target_hint === "string" && args.target_hint.trim()
                 ? args.target_hint.trim()
-                : null;
+                : activeSessionRef.current?.targetApp || null;
             setVoicePhase("looking");
             setMascotState("scanning");
             const freshAw = await withTimeout(inspectDesktopAwareness(hint, true), 6500, null);
             const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
             const freshCtx = freshAw ? formatDesktopAwarenessContext(freshAw, false) : "";
+            const recentSnippet = historyMsgs
+              .slice(-4)
+              .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.content}`)
+              .join("\n");
             const synth = await askOllamaStream({
               requestId: `orb-vis-${Date.now()}`,
               systemPrompt:
-                "Answer directly in 1 to 2 short spoken sentences using the attached screenshot. Plain text only, no fluff.",
-              userPrompt: `${freshCtx}\n\nUser asked: ${safeInput}`,
+                "Answer directly in 1 to 2 short spoken sentences using the attached screenshot and recent conversation context. Plain text only, no fluff.",
+              userPrompt: [
+                activeSessionBlock,
+                recentSnippet ? `<recent_conversation>\n${recentSnippet}\n</recent_conversation>` : "",
+                freshCtx,
+                `User asked: ${safeInput}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
               imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
             });
             const ans = synth.trim() || "I couldn't clearly read that screen.";
+            activeSessionRef.current = {
+              kind: "screen_inspect",
+              site: activeSessionRef.current?.site,
+              query: activeSessionRef.current?.query,
+              targetApp: hint || activeSessionRef.current?.targetApp,
+              lastSummary: ans,
+              updatedAt: Date.now(),
+            };
             recordVoicePair(safeInput, ans);
             speakFinal(ans);
           } else if (trimmedReply) {
@@ -699,6 +835,8 @@ export const MascotApp: React.FC = () => {
               goal: delegatedGoal,
               allowActions: s.allowActions,
               spokenStyle: true,
+              activeSession: activeSessionRef.current,
+              recentHistory: historyMsgs.slice(-6),
               onProgress: (stepText) => {
                 setVoiceNotice(stepText.slice(0, 38));
                 setVoicePhase("looking");
@@ -708,6 +846,14 @@ export const MascotApp: React.FC = () => {
             });
             setVoiceNotice(null);
             if (!result.cancelled && result.answer.trim()) {
+              activeSessionRef.current = {
+                kind: "desktop_task",
+                site: activeSessionRef.current?.site,
+                query: activeSessionRef.current?.query,
+                targetApp: result.targetApp || activeSessionRef.current?.targetApp,
+                lastSummary: result.answer.trim(),
+                updatedAt: Date.now(),
+              };
               recordVoicePair(safeInput, result.answer.trim());
               speakFinal(result.answer.trim());
             }
@@ -717,6 +863,13 @@ export const MascotApp: React.FC = () => {
             }
             speechBuf.flush();
             if (trimmedReply) {
+              if (needsVisionNow && activeSessionRef.current) {
+                activeSessionRef.current = {
+                  ...activeSessionRef.current,
+                  lastSummary: trimmedReply,
+                  updatedAt: Date.now(),
+                };
+              }
               recordVoicePair(safeInput, trimmedReply);
               if (!speechBuf.hasSpoken()) {
                 speakFinal(trimmedReply);
