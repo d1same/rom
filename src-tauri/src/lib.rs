@@ -429,7 +429,7 @@ async fn check_ollama_status(
             error: if has_gemini_key {
                 None
             } else {
-                Some("Paste your free Google Gemini API key in Settings -> Brain & Safety.".to_string())
+                Some("Paste your Google AI Studio API key in Settings -> Brain & Safety.".to_string())
             },
         });
     }

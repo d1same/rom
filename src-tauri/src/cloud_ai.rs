@@ -35,7 +35,7 @@ fn unsupported_thinking_models() -> &'static Mutex<HashSet<String>> {
 }
 
 /// Tracks Google Gemini models that recently returned HTTP 429 so we automatically rotate
-/// to a sibling Gemini model's separate free-tier quota bucket for 35 seconds.
+/// to a sibling GA Gemini model's quota bucket for 35 seconds.
 fn rate_limited_models() -> &'static Mutex<HashMap<String, Instant>> {
     static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -57,17 +57,14 @@ fn is_model_rate_limited(model: &str) -> bool {
     }
 }
 
-/// Builds a Google-Gemini-only candidate chain so an HTTP 429 on one model's free-tier bucket
-/// seamlessly rotates to Google's high-quota sibling models (e.g. Flash-Lite 30 RPM / 1500 RPD)
-/// without ever dropping back to Local AI.
+/// Builds a Google-Gemini-only GA candidate chain so an HTTP 429 on one model
+/// seamlessly rotates to GA Paid-tier siblings without ever switching to experimental models or Local AI.
 pub fn build_gemini_quota_chain(primary: &str) -> Vec<String> {
     let siblings = [
         primary,
-        "gemini-2.5-flash-lite",
         "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
     ];
     let mut active: Vec<String> = Vec::new();
     let mut cooled: Vec<String> = Vec::new();
@@ -145,7 +142,8 @@ fn gemini_model_rank(id: &str) -> i32 {
     score
 }
 
-/// Parses Google's `/v1beta/models` JSON response into usable chat/vision models, fastest/newest first.
+/// Parses Google's `/v1beta/models` JSON response into clean, production Paid/GA Gemini models only
+/// (filters out experimental/preview/dated clutter, Gemma, and non-chat models).
 pub fn parse_gemini_models_json(raw: &str) -> Vec<GeminiModelOption> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
@@ -161,7 +159,9 @@ pub fn parse_gemini_models_json(raw: &str) -> Vec<GeminiModelOption> {
         };
         let id = full_name.strip_prefix("models/").unwrap_or(full_name).trim();
         let low = id.to_ascii_lowercase();
-        if !(low.starts_with("gemini-") || low.starts_with("gemma-")) {
+
+        // Keep ONLY production Gemini chat/vision models (exclude Gemma, legacy 1.x, experimental/preview snapshots)
+        if !low.starts_with("gemini-") || low.starts_with("gemini-1.") {
             continue;
         }
         if low.contains("embedding")
@@ -170,6 +170,18 @@ pub fn parse_gemini_models_json(raw: &str) -> Vec<GeminiModelOption> {
             || low.contains("tts")
             || low.contains("aqa")
             || low.contains("robotics")
+            || low.contains("learnlm")
+            || low.contains("tuning")
+            || low.contains("live-")
+            || low.contains("computer-use")
+            || low.contains("audio")
+            || low.contains("image-generation")
+            || low.contains("-exp")
+            || low.contains("experimental")
+            || low.contains("preview")
+            || low.ends_with("-latest")
+            || low.ends_with("-001")
+            || low.ends_with("-002")
         {
             continue;
         }
@@ -209,15 +221,15 @@ pub fn parse_gemini_models_json(raw: &str) -> Vec<GeminiModelOption> {
             .cmp(&gemini_model_rank(&a.id))
             .then_with(|| a.id.cmp(&b.id))
     });
-    out.truncate(30);
+    out.truncate(12);
     out
 }
 
-/// Fetches the live list of Google Gemini models available for the user's API key.
+/// Fetches the live list of production Google Gemini models available for the user's API key.
 pub async fn list_gemini_models(api_key: &str) -> Result<Vec<GeminiModelOption>, String> {
     let key = api_key.trim();
     if key.is_empty() {
-        return Err("Paste your free Google Gemini API key first.".to_string());
+        return Err("Paste your Google AI Studio API key first.".to_string());
     }
     let client = shared_http_client()?;
     let resp = client
@@ -483,11 +495,11 @@ pub async fn stream_gemini(
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
         if code == 401 || code == 403 {
-            return Err("Google Gemini rejected the API key. Double-check your free key in Settings -> Brain & Safety.".to_string());
+            return Err("Google Gemini rejected the API key. Double-check your AI Studio key in Settings -> Brain & Safety.".to_string());
         }
         if code == 429 {
             mark_model_rate_limited(&model);
-            last_err = "Google Gemini free-tier per-minute limit reached across all Flash buckets. Wait ~15 seconds or enable pay-as-you-go on your AI Studio key.".to_string();
+            last_err = "Google Gemini rate limit reached. Make sure your AI Studio API key is linked to your Paid / Google AI Ultra billing project.".to_string();
             continue;
         }
         if code == 404 {
@@ -665,7 +677,7 @@ pub async fn test_gemini_connection(
 ) -> Result<GeminiTestResult, String> {
     let key = api_key.trim();
     if key.is_empty() {
-        return Err("Paste your free Google Gemini API key first.".to_string());
+        return Err("Paste your Google AI Studio API key first.".to_string());
     }
     let model = validate_gemini_model(if model_raw.trim().is_empty() {
         "gemini-3.8-flash"
@@ -730,10 +742,10 @@ pub async fn test_gemini_connection(
     if !status.is_success() {
         let code = status.as_u16();
         if code == 401 || code == 403 {
-            return Err("Invalid API key. Get a free key at aistudio.google.com/apikey.".to_string());
+            return Err("Invalid API key. Create a Paid / Ultra-linked key at aistudio.google.com/apikey.".to_string());
         }
         if code == 429 {
-            return Err("Free-tier rate limit hit — key works, just wait a few seconds.".to_string());
+            return Err("Rate limit hit — verify your AI Studio key is on a Billing / Ultra-credit project.".to_string());
         }
         let snippet: String = txt.chars().take(160).collect();
         return Err(format!("Gemini HTTP {}: {}", code, snippet));
@@ -776,6 +788,10 @@ mod tests {
         let raw = r#"{
             "models": [
                 {"name": "models/text-embedding-004", "displayName": "Embed", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-flash-preview-05-20", "displayName": "Preview Clutter", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash-exp", "displayName": "Experimental Clutter", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash-001", "displayName": "Snapshot Clutter", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemma-3-27b-it", "displayName": "Gemma", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"]}

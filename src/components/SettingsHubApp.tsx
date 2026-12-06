@@ -791,11 +791,11 @@ export const SettingsHubApp: React.FC = () => {
                 <div className="space-y-0.5">
                   <h1 className="text-base font-semibold tracking-tight">Brain &amp; Safety</h1>
                   <p style={{ color: "var(--rom-text-muted)" }} className="text-[11px]">
-                    Fast free Google Gemini AI (with local offline fallback), folder memory, and safety guardrails.
+                    Google Gemini AI (Paid / Ultra credits · zero training), local offline AI, folder memory, and safety guardrails.
                   </p>
                 </div>
 
-                {/* AI Brain Card: Google Gemini (Free) vs Built-In Local */}
+                {/* AI Brain Card: Google Gemini (AI Studio Paid/Ultra) vs Built-In Local */}
                 <div className="rom-panel p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
@@ -821,7 +821,7 @@ export const SettingsHubApp: React.FC = () => {
                       </div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
                         {settings.cloudProvider === "gemini"
-                          ? "Free Google AI Studio tier (no credit card) · Fast, smart, native Vision"
+                          ? "Paid / Google AI Ultra billing key · Zero training · Fast Vision"
                           : hardware
                             ? `${hardware.totalRamGb.toFixed(0)} GB RAM · Offline local fallback`
                             : "Offline local engine"}
@@ -850,9 +850,9 @@ export const SettingsHubApp: React.FC = () => {
                       }}
                       className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
                     >
-                      <div className="font-semibold text-[11px]">Google Gemini (Free)</div>
+                      <div className="font-semibold text-[11px]">Google Gemini (AI Studio)</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
-                        Fast · Smart · Native Vision
+                        Paid / Ultra Credits · Zero Training
                       </div>
                     </button>
                     <button
@@ -894,7 +894,7 @@ export const SettingsHubApp: React.FC = () => {
                           style={{ color: "var(--rom-accent)" }}
                           className="inline-flex items-center gap-1 text-[10px] font-medium hover:underline cursor-pointer"
                         >
-                          Get Free Key <ExternalLink className="w-2.5 h-2.5" />
+                          AI Studio Keys &amp; Billing <ExternalLink className="w-2.5 h-2.5" />
                         </button>
                       </div>
 
@@ -903,7 +903,7 @@ export const SettingsHubApp: React.FC = () => {
                           type="password"
                           value={geminiKeyDraft}
                           onChange={(e) => setGeminiKeyDraft(e.target.value)}
-                          placeholder="Paste your free Google AI Studio key (encrypted locally)"
+                          placeholder="Paste your Paid / Ultra-linked AI Studio key (encrypted locally)"
                           className="rom-input flex-1 px-2.5 py-1 text-[11px]"
                         />
                         <button
@@ -920,7 +920,7 @@ export const SettingsHubApp: React.FC = () => {
                               });
                               const res = await testGeminiConnection(
                                 keyTrim,
-                                settings.geminiModel || "gemini-3.8-flash"
+                                settings.geminiModel || "gemini-2.5-flash"
                               );
                               setGeminiMsg({
                                 ok: true,
@@ -939,6 +939,10 @@ export const SettingsHubApp: React.FC = () => {
                           {geminiTesting ? "Testing..." : "Save & Test"}
                         </button>
                       </div>
+
+                      <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px] leading-relaxed">
+                        Use an API key from a <strong>Paid / Google AI Ultra credit</strong> billing project so Google never trains on your work or personal data and rate limits stay high.
+                      </p>
 
                       {geminiMsg && (
                         <div
@@ -976,15 +980,15 @@ export const SettingsHubApp: React.FC = () => {
                         </div>
 
                         <select
-                          value={settings.geminiModel || "gemini-3.8-flash"}
+                          value={settings.geminiModel || "gemini-2.5-flash"}
                           onChange={(e) => void patch({ geminiModel: e.target.value })}
                           className="rom-input w-full px-2.5 py-1.5 text-[11px]"
                         >
                           {geminiModels.length > 0 ? (
                             <>
-                              {!geminiModels.some((m) => m.id === (settings.geminiModel || "gemini-3.8-flash")) && (
-                                <option value={settings.geminiModel || "gemini-3.8-flash"}>
-                                  {settings.geminiModel || "gemini-3.8-flash"} (current)
+                              {!geminiModels.some((m) => m.id === (settings.geminiModel || "gemini-2.5-flash")) && (
+                                <option value={settings.geminiModel || "gemini-2.5-flash"}>
+                                  {settings.geminiModel || "gemini-2.5-flash"} (current)
                                 </option>
                               )}
                               {geminiModels.map((m) => (
@@ -995,10 +999,11 @@ export const SettingsHubApp: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <option value="gemini-3.8-flash">Gemini 3.8 Flash — Instant Voice &amp; Actions (Recommended)</option>
-                              <option value="gemini-2.5-flash">Gemini 2.5 Flash — Fast &amp; Reliable</option>
-                              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite — Ultra-Fast Low Token</option>
-                              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen — Deep Reasoning (Slower)</option>
+                              <option value="gemini-2.5-flash">Gemini 2.5 Flash — Paid GA · Instant Voice &amp; Actions (Recommended)</option>
+                              <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite — Paid GA · Ultra-Fast &amp; Lowest Cost</option>
+                              <option value="gemini-2.5-pro">Gemini 2.5 Pro — Paid GA · Deep Reasoning</option>
+                              <option value="gemini-3.8-flash">Gemini 3.8 Flash — Latest Flash</option>
+                              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen — Flagship Reasoning</option>
                             </>
                           )}
                         </select>
