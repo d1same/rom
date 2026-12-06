@@ -127,6 +127,12 @@ pub fn match_window_by_hint<'a>(
         ("explorer", &["explorer.exe", "file explorer"]),
         ("mail", &["outlook", "thunderbird", "gmail"]),
         ("email", &["outlook", "thunderbird", "gmail"]),
+        ("it glue", &["itglue", "it glue"]),
+        ("itglue", &["itglue", "it glue"]),
+        ("n-able", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
+        ("nable", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
+        ("rmm", &["n-able", "nable", "n-sight", "n-central", "ninjaone", "datto", "rmm"]),
+        ("halo", &["halopsa", "halo"]),
     ];
 
     let mut needles: Vec<String> = vec![raw.clone()];
@@ -503,6 +509,29 @@ pub fn inspect_desktop_awareness(
                     | "halopsa"
                     | "halo"
                     | "jira"
+                    | "itglue"
+                    | "it glue"
+                    | "hudu"
+                    | "n-able"
+                    | "nable"
+                    | "n-sight"
+                    | "n-central"
+                    | "rmm"
+                    | "ninjaone"
+                    | "connectwise"
+                    | "autotask"
+                    | "datto"
+                    | "screenconnect"
+                    | "intune"
+                    | "entra"
+                    | "azure"
+                    | "m365"
+                    | "confluence"
+                    | "notion"
+                    | "sharepoint"
+                    | "servicenow"
+                    | "freshdesk"
+                    | "zendesk"
             );
             if looks_like_web {
                 matched_win = match_window_by_hint("browser", &open_windows);

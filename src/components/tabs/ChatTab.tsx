@@ -93,6 +93,7 @@ import {
   parseTroubleshootJson,
   sanitizeCliches,
 } from "../../lib/prompts";
+import { selectSkillPlaybooks } from "../../lib/skillPlaybooks";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 import { RichMessage } from "../ui/RichMessage";
@@ -1848,13 +1849,19 @@ export const ChatTab: React.FC<Props> = ({
             : "";
 
         const activeSessionBlock = formatActiveSessionContext(activeSessionRef.current);
+        const playbookBlock = selectSkillPlaybooks(
+          scan.redactedText,
+          desktopAwareness?.inspectedLabel || activeContext?.windowTitle || "",
+          activeSessionRef.current
+        );
         const convoBlock = [
+          playbookBlock,
           activeSessionBlock,
           recentChatTurns ? `<recent_conversation>\n${recentChatTurns}\n</recent_conversation>` : "",
         ]
           .filter(Boolean)
           .join("\n\n")
-          .concat(activeSessionBlock || recentChatTurns ? "\n\n" : "");
+          .concat(playbookBlock || activeSessionBlock || recentChatTurns ? "\n\n" : "");
 
         let systemPrompt = buildJarvisChatSystemPrompt(
           Boolean(

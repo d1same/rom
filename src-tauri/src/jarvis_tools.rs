@@ -118,6 +118,11 @@ pub fn build_site_search_url(site: &str, query: &str) -> Result<SiteSearchTarget
         "crates" | "crates.io" => ("crates.io", format!("https://crates.io/search?q={}", q_enc)),
         "microsoft learn" | "ms learn" | "mslearn" | "learn.microsoft.com" => ("Microsoft Learn", format!("https://learn.microsoft.com/en-us/search/?terms={}", q_enc)),
         "apple" | "apple.com" => ("Apple", format!("https://www.apple.com/us/search/{}", path_enc)),
+        "mdn" | "developer.mozilla.org" => ("MDN", format!("https://developer.mozilla.org/en-US/search?q={}", q_enc)),
+        "powershell gallery" | "psgallery" => ("PowerShell Gallery", format!("https://www.powershellgallery.com/packages?q={}", q_enc)),
+        "cve" | "nvd" => ("NVD CVE", format!("https://nvd.nist.gov/vuln/search/results?query={}", q_enc)),
+        "yelp" | "yelp.com" => ("Yelp", format!("https://www.yelp.com/search?find_desc={}", q_enc)),
+        "zillow" | "zillow.com" => ("Zillow", format!("https://www.zillow.com/homes/{}_rb/", path_enc)),
         other => {
             // If it looks like a real public domain (e.g. "ikea.com", "nike.com"), run a clean site-scoped Google search
             if other.contains('.')
@@ -164,6 +169,62 @@ pub fn ollama_jarvis_tools(allow_actions: bool) -> Value {
                         }
                     },
                     "required": ["site", "query"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "check_outlook",
+                "description": "Read unread Outlook emails, search Outlook emails, check today/upcoming Outlook calendar meetings, or create an unsent Outlook email draft directly without clicking pixels.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["unread_emails", "search_emails", "today_calendar", "create_draft"],
+                            "description": "Outlook operation to perform."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Search keywords when mode is 'search_emails'."
+                        },
+                        "to": {
+                            "type": "string",
+                            "description": "Recipient name or email when mode is 'create_draft'."
+                        },
+                        "subject": {
+                            "type": "string",
+                            "description": "Email subject when mode is 'create_draft'."
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "Plain-text email body when mode is 'create_draft'."
+                        }
+                    },
+                    "required": ["mode"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "network_check",
+                "description": "Run a fast, safe read-only Windows network diagnostic: ping a host, look up DNS records, inspect local IP/network info, or test a TCP port (e.g. 'example.com:443').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["ping", "dns", "ip", "port"],
+                            "description": "Diagnostic type."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Hostname, IP address, or host:port (optional for 'ip')."
+                        }
+                    },
+                    "required": ["kind"]
                 }
             }
         }),
@@ -524,11 +585,11 @@ mod tests {
     #[test]
     fn builds_ollama_and_gemini_tool_schemas() {
         let on = ollama_jarvis_tools(true);
-        assert_eq!(on.as_array().unwrap().len(), 8);
+        assert_eq!(on.as_array().unwrap().len(), 10);
         let off = ollama_jarvis_tools(false);
-        assert_eq!(off.as_array().unwrap().len(), 7);
+        assert_eq!(off.as_array().unwrap().len(), 9);
         let gem = gemini_jarvis_tools(true);
-        assert_eq!(gem[0]["functionDeclarations"].as_array().unwrap().len(), 8);
+        assert_eq!(gem[0]["functionDeclarations"].as_array().unwrap().len(), 10);
     }
 
     #[test]
