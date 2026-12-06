@@ -293,13 +293,17 @@ export const HudApp: React.FC = () => {
           <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0">
             <span
               title={
-                settings.cloudProvider === "gemini"
+                settings.cloudProvider === "lan_server"
                   ? ollama?.activeModelInstalled
-                    ? `Google Gemini ready (${settings.geminiModel || "gemini-3.8-flash"})`
-                    : "Paste your Google AI Studio API key in Settings"
-                  : ollama?.activeModelInstalled
-                    ? `Local AI ready (${settings.ollamaModel})`
-                    : "Setting up local model..."
+                    ? `Home GPU Server ready (${settings.lanServerModel || "LAN GPU"})`
+                    : "Configure your Home GPU Server URL in Settings"
+                  : settings.cloudProvider === "gemini"
+                    ? ollama?.activeModelInstalled
+                      ? `Google Gemini ready (${settings.geminiModel || "gemini-2.5-flash"})`
+                      : "Paste your Google AI Studio API key in Settings"
+                    : ollama?.activeModelInstalled
+                      ? `Local AI ready (${settings.ollamaModel})`
+                      : "Setting up local model..."
               }
               style={{
                 backgroundColor: ollama?.activeModelInstalled

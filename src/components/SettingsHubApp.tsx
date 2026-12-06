@@ -20,6 +20,7 @@ import type {
   ActiveWindowContext,
   GeminiModelOption,
   HardwareProfile,
+  LanModelOption,
   MascotState,
   ModelProgressEvent,
   OllamaStatus,
@@ -67,6 +68,7 @@ import {
   installUpdate,
   installWhisperStt,
   listGeminiModels,
+  listLanServerModels,
   listReminders,
   minimizeSettingsWindow,
   onRomEvent,
@@ -78,6 +80,7 @@ import {
   snoozeReminder,
   speakText,
   testGeminiConnection,
+  testLanServerConnection,
   triggerMascotTrick,
   unloadOllamaModel,
   updateSettings,
@@ -156,6 +159,11 @@ export const SettingsHubApp: React.FC = () => {
   const [geminiMsg, setGeminiMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [geminiModels, setGeminiModels] = useState<GeminiModelOption[]>([]);
   const [loadingGeminiModels, setLoadingGeminiModels] = useState(false);
+  const [lanUrlDraft, setLanUrlDraft] = useState("");
+  const [lanModels, setLanModels] = useState<LanModelOption[]>([]);
+  const [lanTesting, setLanTesting] = useState(false);
+  const [lanMsg, setLanMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [loadingLanModels, setLoadingLanModels] = useState(false);
   const [diagLogText, setDiagLogText] = useState<string>("");
   const [diagCopied, setDiagCopied] = useState(false);
 
@@ -199,8 +207,12 @@ export const SettingsHubApp: React.FC = () => {
       setSettings(s);
       setTokenDraft(s.githubUpdateToken || "");
       setGeminiKeyDraft(s.geminiApiKey || "");
+      setLanUrlDraft(s.lanServerUrl || "");
       if (s.geminiApiKey) {
         void listGeminiModels().then(setGeminiModels).catch(() => {});
+      }
+      if (s.lanServerUrl) {
+        void listLanServerModels(s.lanServerUrl).then(setLanModels).catch(() => {});
       }
     });
     void getAppVersion().then(setAppVersion);
@@ -214,6 +226,7 @@ export const SettingsHubApp: React.FC = () => {
       setSettings(s);
       setTokenDraft(s.githubUpdateToken || "");
       setGeminiKeyDraft(s.geminiApiKey || "");
+      setLanUrlDraft(s.lanServerUrl || "");
     }).then((u) => unlisteners.push(u));
     void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
       unlisteners.push(u)
@@ -797,11 +810,11 @@ export const SettingsHubApp: React.FC = () => {
                 <div className="space-y-0.5">
                   <h1 className="text-base font-semibold tracking-tight">Brain &amp; Safety</h1>
                   <p style={{ color: "var(--rom-text-muted)" }} className="text-[11px]">
-                    Google Gemini AI (Paid / Ultra credits · zero training), local offline AI, folder memory, and safety guardrails.
+                    Private Home GPU Server (LAN / Tailscale), Google Gemini (Paid / Ultra), local offline AI, folder memory, and safety guardrails.
                   </p>
                 </div>
 
-                {/* AI Brain Card: Google Gemini (AI Studio Paid/Ultra) vs Built-In Local */}
+                {/* AI Brain Card: Home GPU Server (LAN) vs Google Gemini vs Built-In Local */}
                 <div className="rom-panel p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
@@ -809,34 +822,66 @@ export const SettingsHubApp: React.FC = () => {
                         <span>AI Brain</span>
                         <span
                           className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
-                            settings.cloudProvider === "gemini" && settings.geminiApiKey
+                            settings.cloudProvider === "lan_server" && settings.lanServerUrl && settings.lanServerModel
                               ? "bg-emerald-500/20 text-emerald-300"
-                              : ollama?.activeModelInstalled
+                              : settings.cloudProvider === "gemini" && settings.geminiApiKey
                                 ? "bg-emerald-500/20 text-emerald-300"
-                                : "bg-amber-500/20 text-amber-300"
+                                : ollama?.activeModelInstalled
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-amber-500/20 text-amber-300"
                           }`}
                         >
-                          {settings.cloudProvider === "gemini" && settings.geminiApiKey
-                            ? `Google ${settings.geminiModel || "gemini-2.5-flash"}`
-                            : settings.cloudProvider === "gemini"
-                              ? "Paste Free Key"
-                              : ollama?.activeModelInstalled
-                                ? "Local Ready"
-                                : "Setup Needed"}
+                          {settings.cloudProvider === "lan_server"
+                            ? settings.lanServerModel
+                              ? `LAN ${settings.lanServerModel}`
+                              : "Set Server URL"
+                            : settings.cloudProvider === "gemini" && settings.geminiApiKey
+                              ? `Google ${settings.geminiModel || "gemini-2.5-flash"}`
+                              : settings.cloudProvider === "gemini"
+                                ? "Paste API Key"
+                                : ollama?.activeModelInstalled
+                                  ? "Local Ready"
+                                  : "Setup Needed"}
                         </span>
                       </div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        {settings.cloudProvider === "gemini"
-                          ? "Paid / Google AI Ultra billing key · Zero training · Fast Vision"
-                          : hardware
-                            ? `${hardware.totalRamGb.toFixed(0)} GB RAM · Offline local fallback`
-                            : "Offline local engine"}
+                        {settings.cloudProvider === "lan_server"
+                          ? "Private Home GPU Server (LAN / Tailscale) · Zero Tokens · Model Kept Warm (30m)"
+                          : settings.cloudProvider === "gemini"
+                            ? "Paid / Google AI Ultra billing key · Zero training · Fast Vision"
+                            : hardware
+                              ? `${hardware.totalRamGb.toFixed(0)} GB RAM · Offline local fallback`
+                              : "Offline local engine"}
                       </div>
                     </div>
                   </div>
 
-                  {/* 2-Option AI Switcher */}
-                  <div className="grid grid-cols-2 gap-2">
+                  {/* 3-Option AI Switcher */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void patch({ cloudProvider: "lan_server" })}
+                      style={{
+                        backgroundColor:
+                          settings.cloudProvider === "lan_server"
+                            ? "var(--rom-accent-soft)"
+                            : "var(--rom-bg-input)",
+                        borderColor:
+                          settings.cloudProvider === "lan_server"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-border)",
+                        color:
+                          settings.cloudProvider === "lan_server"
+                            ? "var(--rom-accent)"
+                            : "var(--rom-text)",
+                      }}
+                      className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
+                    >
+                      <div className="font-semibold text-[11px]">Home GPU Server</div>
+                      <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                        Private LAN · Zero Limits
+                      </div>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void patch({ cloudProvider: "gemini" })}
@@ -856,9 +901,9 @@ export const SettingsHubApp: React.FC = () => {
                       }}
                       className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
                     >
-                      <div className="font-semibold text-[11px]">Google Gemini (AI Studio)</div>
+                      <div className="font-semibold text-[11px]">Google Gemini</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
-                        Paid / Ultra Credits · Zero Training
+                        Paid / Ultra · Zero Training
                       </div>
                     </button>
                     <button
@@ -866,29 +911,153 @@ export const SettingsHubApp: React.FC = () => {
                       onClick={() => void patch({ cloudProvider: "local" })}
                       style={{
                         backgroundColor:
-                          settings.cloudProvider !== "gemini"
+                          settings.cloudProvider === "local"
                             ? "var(--rom-accent-soft)"
                             : "var(--rom-bg-input)",
                         borderColor:
-                          settings.cloudProvider !== "gemini"
+                          settings.cloudProvider === "local"
                             ? "var(--rom-accent)"
                             : "var(--rom-border)",
                         color:
-                          settings.cloudProvider !== "gemini"
+                          settings.cloudProvider === "local"
                             ? "var(--rom-accent)"
                             : "var(--rom-text)",
                       }}
                       className="rounded-[7px] border px-2.5 py-2 text-left transition cursor-pointer"
                     >
-                      <div className="font-semibold text-[11px]">Built-In Local</div>
+                      <div className="font-semibold text-[11px]">This PC Local</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
-                        100% offline ({settings.ollamaModel})
+                        Offline ({settings.ollamaModel})
                       </div>
                     </button>
                   </div>
 
-                  {/* Google Gemini Key + Model Controls */}
-                  {settings.cloudProvider === "gemini" ? (
+                  {/* Home GPU Server (LAN / Tailscale) Controls */}
+                  {settings.cloudProvider === "lan_server" ? (
+                    <div className="space-y-2.5 pt-1 border-t border-[var(--rom-border)]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[11px]">Server URL (Ollama or llama-server)</span>
+                        <span style={{ color: "var(--rom-text-muted)" }} className="text-[9px]">
+                          LAN / Tailscale only
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={lanUrlDraft}
+                          onChange={(e) => setLanUrlDraft(e.target.value)}
+                          placeholder="http://10.1.20.2:11434"
+                          className="rom-input flex-1 px-2.5 py-1 text-[11px] font-mono"
+                        />
+                        <button
+                          type="button"
+                          disabled={lanTesting}
+                          onClick={async () => {
+                            setLanMsg(null);
+                            setLanTesting(true);
+                            try {
+                              const urlTrim = lanUrlDraft.trim().replace(/\/+$/, "");
+                              const res = await testLanServerConnection(
+                                urlTrim,
+                                settings.lanServerModel || undefined
+                              );
+                              setLanModels(res.models);
+                              await patch({
+                                cloudProvider: "lan_server",
+                                lanServerUrl: urlTrim,
+                                lanServerModel: res.model,
+                              });
+                              setLanMsg({
+                                ok: true,
+                                text: `Connected (${res.latencyMs}ms) · ${res.model} warm in VRAM · ${res.reply}`,
+                              });
+                              void refreshDiagnostics();
+                            } catch (e) {
+                              setLanMsg({ ok: false, text: String(e) });
+                            } finally {
+                              setLanTesting(false);
+                            }
+                          }}
+                          className="rom-btn-primary px-2.5 py-1 text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {lanTesting ? "Warming..." : "Save & Test"}
+                        </button>
+                      </div>
+
+                      <p style={{ color: "var(--rom-text-muted)" }} className="text-[10px] leading-relaxed">
+                        Connects directly to your own GPU server (e.g. Tesla P40 running Ollama or llama-server). Screenshots and voice turns never leave your private network, and Rom keeps your model warm in VRAM (30m) with instant non-thinking replies.
+                      </p>
+
+                      {lanMsg && (
+                        <div
+                          className={`text-[10px] ${
+                            lanMsg.ok ? "text-emerald-300" : "text-rose-400"
+                          }`}
+                        >
+                          {lanMsg.text}
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[11px]">Server Model</span>
+                          <button
+                            type="button"
+                            disabled={loadingLanModels}
+                            onClick={async () => {
+                              setLoadingLanModels(true);
+                              setLanMsg(null);
+                              try {
+                                const urlTrim = lanUrlDraft.trim().replace(/\/+$/, "");
+                                const list = await listLanServerModels(urlTrim || undefined);
+                                setLanModels(list);
+                                if (list.length > 0 && !settings.lanServerModel) {
+                                  await patch({
+                                    cloudProvider: "lan_server",
+                                    lanServerUrl: urlTrim || settings.lanServerUrl,
+                                    lanServerModel: list[0].id,
+                                  });
+                                }
+                              } catch (e) {
+                                setLanMsg({ ok: false, text: String(e) });
+                              } finally {
+                                setLoadingLanModels(false);
+                              }
+                            }}
+                            style={{ color: "var(--rom-accent)" }}
+                            className="inline-flex items-center gap-1 text-[10px] hover:underline cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-2.5 h-2.5 ${loadingLanModels ? "animate-spin" : ""}`} />
+                            {loadingLanModels ? "Loading..." : "Refresh Models"}
+                          </button>
+                        </div>
+
+                        <select
+                          value={settings.lanServerModel || lanModels[0]?.id || ""}
+                          onChange={(e) => void patch({ lanServerModel: e.target.value })}
+                          className="rom-input w-full px-2.5 py-1.5 text-[11px]"
+                        >
+                          {lanModels.length === 0 && !settings.lanServerModel && (
+                            <option value="">Click Save &amp; Test to load models from your server</option>
+                          )}
+                          {settings.lanServerModel &&
+                            !lanModels.some((m) => m.id === settings.lanServerModel) && (
+                              <option value={settings.lanServerModel}>
+                                {settings.lanServerModel} (current)
+                              </option>
+                            )}
+                          {lanModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id}
+                              {m.parameterSize ? ` · ${m.parameterSize}` : ""}
+                              {m.sizeGb > 0 ? ` (${m.sizeGb} GB)` : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  ) : settings.cloudProvider === "gemini" ? (
                     <div className="space-y-2.5 pt-1 border-t border-[var(--rom-border)]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-[11px]">Google AI Studio API Key</span>

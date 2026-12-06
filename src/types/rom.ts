@@ -106,9 +106,11 @@ export interface RomSettings {
   doubleCopyEnabled: boolean;
   clipboardSecretAutoClearSec: number;
   aiBackend: "builtin_llama" | "external_ollama";
-  cloudProvider: "local" | "gemini";
+  cloudProvider: "local" | "gemini" | "lan_server";
   geminiModel: string;
   geminiApiKey: string;
+  lanServerUrl: string;
+  lanServerModel: string;
   ollamaUrl: string;
   ollamaModel: string;
   ollamaKeepAlive: string;
@@ -536,6 +538,23 @@ export interface GeminiModelOption {
   id: string;
   displayName: string;
   description: string;
+}
+
+export interface LanModelOption {
+  id: string;
+  sizeGb: number;
+  family: string;
+  parameterSize: string;
+  quantization: string;
+}
+
+export interface LanServerTestResult {
+  ok: boolean;
+  serverKind: string;
+  model: string;
+  latencyMs: number;
+  reply: string;
+  models: LanModelOption[];
 }
 
 export interface DesktopAwareness {

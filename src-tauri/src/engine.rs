@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::diag;
 use crate::ollama::{AiChunkEvent, AiErrorEvent, ModelProgressEvent};
 use crate::security;
 use crate::state::{app_data_dir, AppState};
@@ -765,6 +766,8 @@ pub async fn stream_chat_builtin(
     num_ctx: u32,
     request_id: &str,
 ) -> Result<String, String> {
+    let started = Instant::now();
+    diag::log_line("LOCAL_AI", &format!("stream_chat_builtin start req={} model={}", request_id, model_id));
     ensure_server_running(app, model_id, num_ctx).await?;
 
     let user_content = if let Some(imgs) = images_base64.filter(|v| !v.is_empty()) {
@@ -876,6 +879,7 @@ pub async fn stream_chat_builtin(
         }
     }
 
+    diag::log_line("LOCAL_AI", &format!("stream_chat_builtin done req={} total={}ms chars={}", request_id, started.elapsed().as_millis(), full_text.len()));
     Ok(full_text)
 }
 
@@ -913,8 +917,11 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
                 });
             res
         };
-        // Skip auto-downloading the 2.7 GB local LLM when the user is on Google Gemini!
-        if backend == "builtin_llama" && !(cloud_provider == "gemini" && has_gemini_key) {
+        // Skip auto-downloading the 2.7 GB local LLM when the user is on Google Gemini or Home GPU Server!
+        if backend == "builtin_llama"
+            && !(cloud_provider == "gemini" && has_gemini_key)
+            && cloud_provider != "lan_server"
+        {
             let _ = ensure_model_downloaded(&app_boot, &model_id).await;
         }
         if stt_backend == "whisper_builtin" {

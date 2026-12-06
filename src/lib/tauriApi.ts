@@ -18,6 +18,8 @@ import type {
   GeminiModelOption,
   GeminiTestResult,
   HardwareProfile,
+  LanModelOption,
+  LanServerTestResult,
   LaunchResult,
   MascotState,
   MemoryCategory,
@@ -59,8 +61,10 @@ export const DEFAULT_SETTINGS: RomSettings = {
   clipboardSecretAutoClearSec: 30,
   aiBackend: "builtin_llama",
   cloudProvider: "local",
-  geminiModel: "gemini-3.8-flash",
+  geminiModel: "gemini-2.5-flash",
   geminiApiKey: "",
+  lanServerUrl: "",
+  lanServerModel: "",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "qwen3.5:4b",
   ollamaKeepAlive: "3m",
@@ -439,6 +443,23 @@ export async function listGeminiModels(apiKeyOverride?: string): Promise<GeminiM
   if (!isTauriRuntime()) return [];
   return invoke<GeminiModelOption[]>("list_gemini_models", {
     apiKeyOverride: apiKeyOverride ?? null,
+  });
+}
+
+export async function testLanServerConnection(
+  urlOverride?: string,
+  modelOverride?: string
+): Promise<LanServerTestResult> {
+  return invoke<LanServerTestResult>("test_lan_server_connection", {
+    urlOverride: urlOverride ?? null,
+    modelOverride: modelOverride ?? null,
+  });
+}
+
+export async function listLanServerModels(urlOverride?: string): Promise<LanModelOption[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LanModelOption[]>("list_lan_server_models", {
+    urlOverride: urlOverride ?? null,
   });
 }
 

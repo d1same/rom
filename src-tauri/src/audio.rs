@@ -612,6 +612,36 @@ $outFile = $env:ROM_MIC_WAV
     Ok(cleaned)
 }
 
+/// Helper that runs a child command with a hard timeout so local STT can never hang indefinitely.
+#[cfg(target_os = "windows")]
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Local speech transcription timed out.".to_string());
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// Transcribes a short ephemeral 16kHz mono PCM WAV uploaded from WebAudio Live Voice Mode
 /// directly through built-in `whisper.cpp` (zero cloud, immediately deletes temp clip).
 pub fn transcribe_wav_base64(app: &AppHandle, wav_b64: &str) -> Result<String, String> {
@@ -683,10 +713,9 @@ pub fn transcribe_wav_base64(app: &AppHandle, wav_b64: &str) -> Result<String, S
                         args.push("auto".into());
                     }
                 }
-                let out = Command::new(&cli)
-                    .args(&args)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                let mut wcmd = Command::new(&cli);
+                wcmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+                let out = run_command_with_timeout(wcmd, Duration::from_secs(12));
                 let _ = fs::remove_file(&wav_path);
 
                 let out = out.map_err(|e| format!("Whisper failed: {}", e))?;
@@ -722,11 +751,11 @@ while ($true) {
 $r.Dispose()
 Write-Output ($parts -join ' ')
 "#;
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        let mut pcmd = Command::new("powershell.exe");
+        pcmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
             .env("ROM_LIVE_WAV", wav_path.to_string_lossy().to_string())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = run_command_with_timeout(pcmd, Duration::from_secs(10));
         let _ = fs::remove_file(&wav_path);
         let out = out.map_err(|e| format!("Windows Speech failed: {}", e))?;
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());

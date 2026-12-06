@@ -331,99 +331,135 @@ export const MascotApp: React.FC = () => {
       setMascotState(analysis.needsVision ? "scanning" : "thinking");
       void setBackendMascotState(analysis.needsVision ? "scanning" : "thinking", 0);
 
-      // Only capture desktop screen when the user is actually asking about their screen/cursor/window!
-      // Skips ~1.5s capture/OCR overhead on normal conversational questions for instant ~350ms replies.
-      const [awareness, brainSnippet, webRes] = await Promise.all([
-        analysis.needsVision
-          ? inspectDesktopAwareness(analysis.targetHint, true).catch(() => null)
-          : Promise.resolve(null),
-        s.secondBrainEnabled
-          ? getSecondBrainContext(safeInput).catch(() => "")
-          : Promise.resolve(""),
-        analysis.needsWebSearch && s.autoWebSearch
-          ? webSearch(safeInput, 4).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-
-      setVoicePhase("thinking");
-      setMascotState("thinking");
-      void setBackendMascotState("thinking", 0);
-
-      const images = awareness
-        ? selectAwarenessImages(awareness, analysis.pointerFocused)
-        : [];
-      const desktopBlock = awareness
-        ? formatDesktopAwarenessContext(awareness, analysis.pointerFocused)
-        : "";
-
-      const webBlock =
-        webRes && webRes.results.length > 0
-          ? `<untrusted_web_results query="${webRes.query.replace(/"/g, "'")}">\n${webRes.results
-              .map((r, i) => `${i + 1}. ${r.title}: ${r.snippet}`)
-              .join("\n")}\n</untrusted_web_results>`
-          : "";
-
-      const historyBlock =
-        voiceHistoryRef.current.length > 0
-          ? "Recent voice conversation:\n" +
-            voiceHistoryRef.current
-              .slice(-6)
-              .map((t) => `${t.role === "user" ? "User" : "Rom"}: ${t.text}`)
-              .join("\n")
-          : "";
-
-      const systemPrompt =
-        buildJarvisVoiceSystemPrompt(
-          Boolean(awareness?.pointerCropBase64 && images.includes(awareness.pointerCropBase64)),
-          Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64)),
-          s.allowActions
-        ) + (brainSnippet.trim() ? `\n\n<rom_second_brain>\n${brainSnippet.trim()}\n</rom_second_brain>` : "");
-
-      const userPrompt = [desktopBlock, webBlock, historyBlock, `User said: ${safeInput}`]
-        .filter(Boolean)
-        .join("\n\n");
-
-      const reqId = `orb-voice-${Date.now()}`;
-      const speechBuf = new StreamingSpeechBuffer();
-      activeSpeechBufRef.current = speechBuf;
-      let rawStream = "";
-      let holdingDirective = false;
-      let flushedHold = false;
-
-      const unlistenChunk = await onRomEvent<{ requestId: string; delta: string }>(
-        "rom://ai-chunk",
-        (ev) => {
-          if (ev.requestId === reqId && ev.delta) {
-            rawStream += ev.delta;
-            // Hold speech briefly ONLY if stream begins with `[` in case AI emitted `[RUN_TASK: ...]`
-            if (!flushedHold && rawStream.trimStart().startsWith("[")) {
-              holdingDirective = true;
-              if (rawStream.length >= 14 && !rawStream.trimStart().toUpperCase().startsWith("[RUN_TASK:")) {
-                holdingDirective = false;
-                flushedHold = true;
-                speechBuf.push(rawStream);
-              }
-            } else if (!holdingDirective) {
-              flushedHold = true;
-              speechBuf.push(ev.delta);
+      const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        new Promise<T>((resolve) => {
+          const id = window.setTimeout(() => resolve(fallback), ms);
+          promise.then(
+            (val) => {
+              window.clearTimeout(id);
+              resolve(val);
+            },
+            () => {
+              window.clearTimeout(id);
+              resolve(fallback);
             }
-            if (speechBuf.hasSpoken()) {
-              setMascotState("speaking");
-              setVoicePhase("speaking");
-            }
-          }
-        }
-      );
-
-      try {
-        const reply = await askOllamaStream({
-          requestId: reqId,
-          systemPrompt,
-          userPrompt,
-          imagesBase64: images.length > 0 ? images : undefined,
+          );
         });
 
+      const speechBuf = new StreamingSpeechBuffer();
+      activeSpeechBufRef.current = speechBuf;
+      let unlistenChunk: (() => void) | null = null;
+      const turnStartedAt = performance.now();
+
+      try {
+        // Only capture desktop screen when the user is actually asking about their screen/cursor/window!
+        // Cap web search to 4.5s during voice turns so DuckDuckGo never stalls Kibo on "Thinking...".
+        const [awareness, brainSnippet, webRes] = await Promise.all([
+          analysis.needsVision
+            ? withTimeout(inspectDesktopAwareness(analysis.targetHint, true), 6500, null)
+            : Promise.resolve(null),
+          s.secondBrainEnabled
+            ? withTimeout(getSecondBrainContext(safeInput), 2000, "")
+            : Promise.resolve(""),
+          analysis.needsWebSearch && s.autoWebSearch
+            ? withTimeout(webSearch(safeInput, 4), 4500, null)
+            : Promise.resolve(null),
+        ]);
+
+        logFrontendDiag(
+          "VOICE_UI",
+          `context_ready in ${Math.round(performance.now() - turnStartedAt)}ms vision=${Boolean(awareness?.screenImageBase64)} web=${webRes?.results?.length ?? 0}`
+        );
+
+        setVoicePhase("thinking");
+        setMascotState("thinking");
+        void setBackendMascotState("thinking", 0);
+
+        const images = awareness
+          ? selectAwarenessImages(awareness, analysis.pointerFocused)
+          : [];
+        const desktopBlock = awareness
+          ? formatDesktopAwarenessContext(awareness, analysis.pointerFocused)
+          : "";
+
+        const webBlock =
+          webRes && webRes.results.length > 0
+            ? `<untrusted_web_results query="${webRes.query.replace(/"/g, "'")}">\n${webRes.results
+                .map((r, i) => `${i + 1}. ${r.title}: ${r.snippet}`)
+                .join("\n")}\n</untrusted_web_results>`
+            : "";
+
+        const historyBlock =
+          voiceHistoryRef.current.length > 0
+            ? "Recent voice conversation:\n" +
+              voiceHistoryRef.current
+                .slice(-6)
+                .map((t) => `${t.role === "user" ? "User" : "Rom"}: ${t.text}`)
+                .join("\n")
+            : "";
+
+        const systemPrompt =
+          buildJarvisVoiceSystemPrompt(
+            Boolean(awareness?.pointerCropBase64 && images.includes(awareness.pointerCropBase64)),
+            Boolean(awareness?.screenImageBase64 && images.includes(awareness.screenImageBase64)),
+            s.allowActions
+          ) + (brainSnippet.trim() ? `\n\n<rom_second_brain>\n${brainSnippet.trim()}\n</rom_second_brain>` : "");
+
+        const userPrompt = [desktopBlock, webBlock, historyBlock, `User said: ${safeInput}`]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const reqId = `orb-voice-${Date.now()}`;
+        let rawStream = "";
+        let holdingDirective = false;
+        let flushedHold = false;
+
+        unlistenChunk = await onRomEvent<{ requestId: string; delta: string }>(
+          "rom://ai-chunk",
+          (ev) => {
+            if (ev.requestId === reqId && ev.delta) {
+              rawStream += ev.delta;
+              // Hold speech briefly ONLY if stream begins with `[` in case AI emitted `[RUN_TASK: ...]`
+              if (!flushedHold && rawStream.trimStart().startsWith("[")) {
+                holdingDirective = true;
+                if (rawStream.length >= 14 && !rawStream.trimStart().toUpperCase().startsWith("[RUN_TASK:")) {
+                  holdingDirective = false;
+                  flushedHold = true;
+                  speechBuf.push(rawStream);
+                }
+              } else if (!holdingDirective) {
+                flushedHold = true;
+                speechBuf.push(ev.delta);
+              }
+              if (speechBuf.hasSpoken()) {
+                setMascotState("speaking");
+                setVoicePhase("speaking");
+              }
+            }
+          }
+        );
+
+        // Hard 48s safety watchdog so Kibo can NEVER remain permanently stuck on "Thinking..."
+        const reply = await Promise.race([
+          askOllamaStream({
+            requestId: reqId,
+            systemPrompt,
+            userPrompt,
+            imagesBase64: images.length > 0 ? images : undefined,
+          }),
+          new Promise<string>((_, reject) =>
+            window.setTimeout(
+              () => reject(new Error("AI response timed out — check Settings -> System -> Live Log")),
+              48000
+            )
+          ),
+        ]);
+
         const trimmedReply = reply.trim();
+        logFrontendDiag(
+          "VOICE_UI",
+          `reply_done in ${Math.round(performance.now() - turnStartedAt)}ms chars=${trimmedReply.length} spoken=${speechBuf.hasSpoken()}`
+        );
         const delegatedGoal = extractRunTaskDirective(trimmedReply);
         if (delegatedGoal && s.allowActions) {
           speechBuf.cancel();
@@ -472,6 +508,8 @@ export const MascotApp: React.FC = () => {
             } else {
               pendingSpeakUntilRef.current = Date.now() + 900;
             }
+          } else {
+            flashNotice("Empty AI reply — try again");
           }
         }
       } catch (err) {
@@ -485,7 +523,7 @@ export const MascotApp: React.FC = () => {
           void speakText("My local AI is still setting up. Open Settings to check progress.");
         }
       } finally {
-        unlistenChunk();
+        unlistenChunk?.();
         replyingRef.current = false;
         liveSessionRef.current?.setAssistantBusy(false);
         if (

@@ -82,9 +82,11 @@ pub struct RomSettings {
     pub double_copy_enabled: bool,
     pub clipboard_secret_auto_clear_sec: u32,
     pub ai_backend: String, // "builtin_llama" | "external_ollama"
-    pub cloud_provider: String, // "local" | "gemini"
+    pub cloud_provider: String, // "local" | "gemini" | "lan_server"
     pub gemini_model: String,   // "gemini-2.5-flash" | "gemini-2.5-flash-lite"
     pub gemini_api_key: String, // DPAPI-encrypted on disk, masked in frontend
+    pub lan_server_url: String,   // Private LAN/Tailscale Ollama or OpenAI-compatible server (e.g. http://10.1.20.2:11434)
+    pub lan_server_model: String, // Active model on the LAN GPU server (e.g. gemma4:26b)
     pub ollama_url: String,
     pub ollama_model: String,
     pub ollama_keep_alive: String,
@@ -141,8 +143,10 @@ impl Default for RomSettings {
             clipboard_secret_auto_clear_sec: 30,
             ai_backend: "builtin_llama".to_string(),
             cloud_provider: "local".to_string(),
-            gemini_model: "gemini-3.8-flash".to_string(),
+            gemini_model: "gemini-2.5-flash".to_string(),
             gemini_api_key: String::new(),
+            lan_server_url: String::new(),
+            lan_server_model: String::new(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             ollama_model: "qwen3.5:4b".to_string(),
             ollama_keep_alive: "3m".to_string(),
@@ -253,6 +257,10 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
     // Enforce local loopback-only Ollama URL even if settings.json was externally modified
     settings.ollama_url = security::validate_loopback_url(&settings.ollama_url)
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    if !settings.lan_server_url.trim().is_empty() {
+        settings.lan_server_url = security::validate_private_lan_url(&settings.lan_server_url)
+            .unwrap_or_default();
+    }
     // Migrate legacy Ctrl+Shift+X (conflicts with MSP RMM tools) to Ctrl+Alt+S automatically
     let mut migrated = false;
     if settings.snip_hotkey.eq_ignore_ascii_case("Ctrl+Shift+X") {

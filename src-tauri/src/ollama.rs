@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::diag;
 use crate::security;
 use crate::state::AppState;
+use std::time::{Duration, Instant};
 
 static MODEL_PULL_IN_PROGRESS: OnceLock<AtomicBool> = OnceLock::new();
 
@@ -70,6 +72,8 @@ struct ChatMessage {
 struct ChatOptions {
     num_ctx: u32,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_predict: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -608,6 +612,7 @@ pub async fn stream_chat(
         options: ChatOptions {
             num_ctx: num_ctx.clamp(2048, 8192),
             temperature: 0.35,
+            num_predict: None,
         },
     };
 
@@ -698,4 +703,770 @@ pub async fn unload_model(base_url: &str, model: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// =========================================================================
+// HOME GPU SERVER (PRIVATE LAN / TAILSCALE OLLAMA & OPENAI-COMPATIBLE)
+// =========================================================================
+
+fn shared_lan_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(6)
+                .tcp_nodelay(true)
+                .build()
+                .map_err(|e| format!("LAN HTTP client error: {}", e))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanModelOption {
+    pub id: String,
+    pub size_gb: f64,
+    pub family: String,
+    pub parameter_size: String,
+    pub quantization: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanServerTestResult {
+    pub ok: bool,
+    pub server_kind: String, // "ollama" | "openai_compat"
+    pub model: String,
+    pub latency_ms: u64,
+    pub reply: String,
+    pub models: Vec<LanModelOption>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RichTagsResponse {
+    models: Vec<RichTagModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RichTagModel {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    details: Option<RichTagDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RichTagDetails {
+    #[serde(default)]
+    family: String,
+    #[serde(default)]
+    parameter_size: String,
+    #[serde(default)]
+    quantization_level: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelsResponse {
+    data: Vec<OpenAiModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelEntry {
+    id: String,
+}
+
+fn should_disable_thinking_for_lan_model(model: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    low.starts_with("gemma4")
+        || low.starts_with("gemma-4")
+        || low.starts_with("qwen3")
+        || low.starts_with("qwen-3")
+        || low.contains("deepseek-r1")
+        || low.starts_with("qwq")
+        || low.starts_with("gpt-oss")
+}
+
+fn strip_image_data_prefix(raw: &str) -> (&'static str, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:image/jpeg;base64,") {
+        return ("image/jpeg", rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:image/jpg;base64,") {
+        return ("image/jpeg", rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:image/webp;base64,") {
+        return ("image/webp", rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:image/png;base64,") {
+        return ("image/png", rest.to_string());
+    }
+    let mime = if trimmed.starts_with("/9j/") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    (mime, trimmed.to_string())
+}
+
+/// Discovers models on a private LAN Ollama (`:11434`) or OpenAI-compatible (`llama-server` / LM Studio) server.
+/// Returns `(server_kind, models)`.
+pub async fn probe_lan_server_models(base_url: &str) -> Result<(String, Vec<LanModelOption>), String> {
+    let safe_base = security::validate_private_lan_url(base_url)?;
+    let client = shared_lan_client()?;
+
+    // 1. Try native Ollama `/api/tags` first
+    let ollama_url = format!("{}/api/tags", safe_base);
+    if let Ok(resp) = client
+        .get(&ollama_url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(tags) = resp.json::<RichTagsResponse>().await {
+                let models = tags
+                    .models
+                    .into_iter()
+                    .map(|m| {
+                        let d = m.details.as_ref();
+                        LanModelOption {
+                            id: m.name,
+                            size_gb: ((m.size as f64 / 1_073_741_824.0) * 10.0).round() / 10.0,
+                            family: d.map(|x| x.family.clone()).unwrap_or_default(),
+                            parameter_size: d.map(|x| x.parameter_size.clone()).unwrap_or_default(),
+                            quantization: d
+                                .map(|x| x.quantization_level.clone())
+                                .unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                return Ok(("ollama".to_string(), models));
+            }
+        }
+    }
+
+    // 2. Fallback: OpenAI-compatible `/v1/models` (`llama-server`, LM Studio, vLLM)
+    let oai_url = format!("{}/v1/models", safe_base);
+    let resp = client
+        .get(&oai_url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GPU server at {} returned HTTP {}.",
+            safe_base,
+            resp.status().as_u16()
+        ));
+    }
+
+    let parsed: OpenAiModelsResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid /v1/models response from GPU server: {}", e))?;
+    let models = parsed
+        .data
+        .into_iter()
+        .map(|m| LanModelOption {
+            id: m.id,
+            size_gb: 0.0,
+            family: "openai".to_string(),
+            parameter_size: String::new(),
+            quantization: String::new(),
+        })
+        .collect();
+    Ok(("openai_compat".to_string(), models))
+}
+
+pub async fn check_lan_server_status(base_url: &str, active_model: &str) -> OllamaStatus {
+    if base_url.trim().is_empty() {
+        return OllamaStatus {
+            reachable: false,
+            installed_locally: false,
+            installed_models: vec![],
+            active_model: active_model.to_string(),
+            active_model_installed: false,
+            error: Some("Enter your Home GPU Server URL (e.g. http://10.1.20.2:11434).".to_string()),
+        };
+    }
+
+    match probe_lan_server_models(base_url).await {
+        Ok((kind, models)) => {
+            let names: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+            let chosen = if !active_model.trim().is_empty() {
+                active_model.to_string()
+            } else {
+                names.first().cloned().unwrap_or_default()
+            };
+            let installed = !chosen.is_empty() && model_matches(&names, &chosen);
+            OllamaStatus {
+                reachable: true,
+                installed_locally: true,
+                installed_models: names,
+                active_model: format!("LAN {} ({})", chosen, if kind == "ollama" { "Ollama" } else { "GPU" }),
+                active_model_installed: installed,
+                error: if installed {
+                    None
+                } else {
+                    Some("Select a model installed on your GPU server.".to_string())
+                },
+            }
+        }
+        Err(e) => OllamaStatus {
+            reachable: false,
+            installed_locally: false,
+            installed_models: vec![],
+            active_model: active_model.to_string(),
+            active_model_installed: false,
+            error: Some(e),
+        },
+    }
+}
+
+/// Tests connectivity, lists models, and warms the selected model in GPU VRAM (`keep_alive: "30m"`).
+pub async fn test_lan_server_connection(
+    base_url: &str,
+    model_override: Option<&str>,
+) -> Result<LanServerTestResult, String> {
+    let safe_base = security::validate_private_lan_url(base_url)?;
+    let (server_kind, models) = probe_lan_server_models(&safe_base).await?;
+    let chosen_model = model_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && (models.is_empty() || model_matches(&models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), s)))
+        .or_else(|| models.first().map(|m| m.id.clone()))
+        .ok_or_else(|| "Connected to GPU server, but no models are installed yet (e.g. run `ollama pull gemma4:26b`).".to_string())?;
+
+    let client = shared_lan_client()?;
+    let started = Instant::now();
+
+    let reply = if server_kind == "ollama" {
+        let mut req_body = ChatRequest {
+            model: chosen_model.clone(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Reply in 4 words: Rom is online.".to_string(),
+                images: None,
+            }],
+            stream: false,
+            keep_alive: "30m".to_string(),
+            think: if should_disable_thinking_for_lan_model(&chosen_model) {
+                Some(false)
+            } else {
+                None
+            },
+            options: ChatOptions {
+                num_ctx: 4096,
+                temperature: 0.2,
+                num_predict: Some(32),
+            },
+        };
+        let url = format!("{}/api/chat", safe_base);
+        let mut resp = client
+            .post(&url)
+            .timeout(Duration::from_secs(45))
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| format!("GPU server test failed ({})", e))?;
+
+        if resp.status().as_u16() == 400 && req_body.think.is_some() {
+            req_body.think = None;
+            resp = client
+                .post(&url)
+                .timeout(Duration::from_secs(45))
+                .json(&req_body)
+                .send()
+                .await
+                .map_err(|e| format!("GPU server test failed ({})", e))?;
+        }
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let err = resp.text().await.unwrap_or_default();
+            return Err(format!("Ollama HTTP {}: {}", code, err.chars().take(160).collect::<String>()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        v.get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("Connected!")
+            .trim()
+            .to_string()
+    } else {
+        let url = format!("{}/v1/chat/completions", safe_base);
+        let body = serde_json::json!({
+            "model": chosen_model,
+            "stream": false,
+            "max_tokens": 32,
+            "temperature": 0.2,
+            "messages": [
+                { "role": "user", "content": "Reply in 4 words: Rom is online." }
+            ]
+        });
+        let resp = client
+            .post(&url)
+            .timeout(Duration::from_secs(45))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("GPU server test failed ({})", e))?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let err = resp.text().await.unwrap_or_default();
+            return Err(format!("GPU server HTTP {}: {}", code, err.chars().take(160).collect::<String>()));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        v.get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("Connected!")
+            .trim()
+            .to_string()
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    diag::log_line(
+        "LAN_AI",
+        &format!(
+            "test OK kind={} model={} latency={}ms models={}",
+            server_kind,
+            chosen_model,
+            latency_ms,
+            models.len()
+        ),
+    );
+
+    Ok(LanServerTestResult {
+        ok: true,
+        server_kind,
+        model: chosen_model,
+        latency_ms,
+        reply,
+        models,
+    })
+}
+
+/// Silently pre-warms the configured Home GPU Server model in VRAM on app launch so even turn #1 is instant (~150ms).
+pub fn spawn_lan_server_prewarm(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (provider, url, model) = {
+            let st = app.state::<AppState>();
+            let Ok(s) = st.settings.lock() else { return; };
+            (s.cloud_provider.clone(), s.lan_server_url.clone(), s.lan_server_model.clone())
+        };
+        if provider != "lan_server" || url.trim().is_empty() || model.trim().is_empty() {
+            return;
+        }
+        let Ok(safe_base) = security::validate_private_lan_url(&url) else { return; };
+        let Ok(client) = shared_lan_client() else { return; };
+        let started = Instant::now();
+        // Ollama empty generate with keep_alive loads weights directly into VRAM without generating tokens
+        let payload = serde_json::json!({
+            "model": model,
+            "keep_alive": "30m"
+        });
+        if let Ok(resp) = client
+            .post(format!("{}/api/generate", safe_base))
+            .timeout(Duration::from_secs(45))
+            .json(&payload)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                diag::log_line(
+                    "LAN_AI",
+                    &format!("pre-warmed '{}' in VRAM in {}ms", model, started.elapsed().as_millis()),
+                );
+            }
+        }
+    });
+}
+
+/// Streams chat & Vision responses from a private LAN/Tailscale GPU server (Ollama or OpenAI-compatible)
+/// with persistent socket pooling, `keep_alive: "30m"`, `think: false` for instant voice/agent replies,
+/// and strict per-chunk stall timeouts so Kibo NEVER hangs on "Thinking...".
+pub async fn stream_lan_chat(
+    app: &AppHandle,
+    base_url: &str,
+    model_raw: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    images_base64: Option<Vec<String>>,
+    num_ctx: u32,
+    request_id: &str,
+) -> Result<String, String> {
+    let safe_base = security::validate_private_lan_url(base_url)?;
+    let model = model_raw.trim();
+    if model.is_empty() {
+        return Err("Select a model on your Home GPU Server in Settings -> Brain & Safety.".to_string());
+    }
+
+    let is_fast_turn = request_id.starts_with("orb-voice-")
+        || request_id.starts_with("agent-")
+        || request_id.starts_with("locate-");
+    let max_tokens = if is_fast_turn { 420 } else { 1024 };
+    let img_count = images_base64.as_ref().map(|v| v.len()).unwrap_or(0);
+    let img_kb: usize = images_base64
+        .as_ref()
+        .map(|v| v.iter().map(|s| s.len() / 1024).sum())
+        .unwrap_or(0);
+
+    let total_started = Instant::now();
+    diag::log_line(
+        "LAN_AI",
+        &format!(
+            "stream start req={} host={} model={} imgs={}({}KB) prompt_chars={}",
+            request_id,
+            safe_base,
+            model,
+            img_count,
+            img_kb,
+            user_prompt.len()
+        ),
+    );
+
+    let client = shared_lan_client()?;
+    let cleaned_images: Option<Vec<String>> = images_base64
+        .map(|imgs| {
+            imgs.into_iter()
+                .map(|s| strip_image_data_prefix(&s).1)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    // 1. Try native Ollama `/api/chat`
+    let ollama_url = format!("{}/api/chat", safe_base);
+    let mut req_body = ChatRequest {
+        model: model.to_string(),
+        messages: vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: system_prompt.to_string(),
+                images: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: user_prompt.to_string(),
+                images: cleaned_images.clone(),
+            },
+        ],
+        stream: true,
+        keep_alive: "30m".to_string(),
+        think: if should_disable_thinking_for_lan_model(model) {
+            Some(false)
+        } else {
+            None
+        },
+        options: ChatOptions {
+            num_ctx: num_ctx.clamp(2048, 8192),
+            temperature: 0.4,
+            num_predict: Some(max_tokens),
+        },
+    };
+
+    let mut resp = client
+        .post(&ollama_url)
+        .timeout(Duration::from_secs(45))
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(|e| {
+            diag::log_line("LAN_AI", &format!("connect ERR in {}ms: {}", total_started.elapsed().as_millis(), e));
+            format!("Could not reach Home GPU Server at {} ({})", safe_base, e)
+        })?;
+
+    // If an older Ollama rejects `think`, retry once cleanly without `think`
+    if resp.status().as_u16() == 400 && req_body.think.is_some() {
+        let err_txt = resp.text().await.unwrap_or_default();
+        if err_txt.to_ascii_lowercase().contains("think") {
+            req_body.think = None;
+            resp = client
+                .post(&ollama_url)
+                .timeout(Duration::from_secs(45))
+                .json(&req_body)
+                .send()
+                .await
+                .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
+        } else {
+            return Err(format!(
+                "Home GPU Server HTTP 400: {}",
+                err_txt.chars().take(180).collect::<String>()
+            ));
+        }
+    }
+
+    // If `/api/chat` returned 404, seamlessly route to OpenAI-compatible `/v1/chat/completions` (`llama-server` / LM Studio)!
+    if resp.status().as_u16() == 404 {
+        return stream_lan_openai_compat(
+            app,
+            client,
+            &safe_base,
+            model,
+            system_prompt,
+            user_prompt,
+            cleaned_images,
+            max_tokens,
+            request_id,
+            total_started,
+        )
+        .await;
+    }
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        diag::log_line("LAN_AI", &format!("Ollama HTTP {} in {}ms: {}", code, total_started.elapsed().as_millis(), body.chars().take(140).collect::<String>()));
+        return Err(format!(
+            "Home GPU Server HTTP {}: {}",
+            code,
+            body.chars().take(180).collect::<String>()
+        ));
+    }
+
+    let mut full_text = String::new();
+    let mut buffer = String::new();
+    let mut stream = resp.bytes_stream();
+    let mut first_chunk_ms: Option<u128> = None;
+
+    loop {
+        let wait_limit = if first_chunk_ms.is_none() {
+            Duration::from_secs(40) // Allow cold load into 24 GB VRAM on very first turn
+        } else {
+            Duration::from_secs(15)
+        };
+        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                diag::log_line("LAN_AI", &format!("stream TIMEOUT req={} after {}ms", request_id, total_started.elapsed().as_millis()));
+                return Err("Home GPU Server timed out while streaming. Check that the GPU server is awake.".to_string());
+            }
+        };
+        let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(newline_idx) = buffer.find('\n') {
+            let line = buffer[..newline_idx].trim().to_string();
+            buffer.drain(..=newline_idx);
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<StreamChunk>(&line) {
+                if let Some(err) = parsed.error {
+                    let _ = app.emit(
+                        "rom://ai-error",
+                        AiErrorEvent {
+                            request_id: request_id.to_string(),
+                            message: err.clone(),
+                        },
+                    );
+                    return Err(err);
+                }
+                let delta = parsed.message.map(|m| m.content).unwrap_or_default();
+                let done = parsed.done.unwrap_or(false);
+                if !delta.is_empty() {
+                    if first_chunk_ms.is_none() {
+                        first_chunk_ms = Some(total_started.elapsed().as_millis());
+                    }
+                    full_text.push_str(&delta);
+                }
+                if !delta.is_empty() || done {
+                    let _ = app.emit(
+                        "rom://ai-chunk",
+                        AiChunkEvent {
+                            request_id: request_id.to_string(),
+                            delta,
+                            done,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    diag::log_line(
+        "LAN_AI",
+        &format!(
+            "stream done req={} model={} first_chunk={}ms total={}ms chars={}",
+            request_id,
+            model,
+            first_chunk_ms.unwrap_or(0),
+            total_started.elapsed().as_millis(),
+            full_text.len()
+        ),
+    );
+    Ok(full_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_lan_openai_compat(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    safe_base: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    images_base64: Option<Vec<String>>,
+    max_tokens: u32,
+    request_id: &str,
+    total_started: Instant,
+) -> Result<String, String> {
+    let user_content = if let Some(imgs) = images_base64.filter(|v| !v.is_empty()) {
+        let mut parts = vec![serde_json::json!({ "type": "text", "text": user_prompt })];
+        for raw in imgs {
+            let (mime, clean) = strip_image_data_prefix(&raw);
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{};base64,{}", mime, clean) }
+            }));
+        }
+        serde_json::Value::Array(parts)
+    } else {
+        serde_json::Value::String(user_prompt.to_string())
+    };
+
+    let body = serde_json::json!({
+        "model": model,
+        "stream": true,
+        "temperature": 0.4,
+        "max_tokens": max_tokens,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_content }
+        ]
+    });
+
+    let url = format!("{}/v1/chat/completions", safe_base);
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(45))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let err = resp.text().await.unwrap_or_default();
+        return Err(format!("GPU server HTTP {}: {}", code, err.chars().take(180).collect::<String>()));
+    }
+
+    let mut full_text = String::new();
+    let mut buffer = String::new();
+    let mut stream = resp.bytes_stream();
+    let mut first_chunk_ms: Option<u128> = None;
+
+    loop {
+        let wait_limit = if first_chunk_ms.is_none() {
+            Duration::from_secs(40)
+        } else {
+            Duration::from_secs(15)
+        };
+        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                return Err("Home GPU Server timed out while streaming.".to_string());
+            }
+        };
+        let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buffer.find('\n') {
+            let line = buffer[..nl].trim().to_string();
+            buffer.drain(..=nl);
+            let Some(payload) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let json_str = payload.trim();
+            if json_str.is_empty() || json_str == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                if let Some(delta) = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|t| t.as_str())
+                {
+                    if !delta.is_empty() {
+                        if first_chunk_ms.is_none() {
+                            first_chunk_ms = Some(total_started.elapsed().as_millis());
+                        }
+                        full_text.push_str(delta);
+                        let _ = app.emit(
+                            "rom://ai-chunk",
+                            AiChunkEvent {
+                                request_id: request_id.to_string(),
+                                delta: delta.to_string(),
+                                done: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = app.emit(
+        "rom://ai-chunk",
+        AiChunkEvent {
+            request_id: request_id.to_string(),
+            delta: String::new(),
+            done: true,
+        },
+    );
+    diag::log_line(
+        "LAN_AI",
+        &format!(
+            "openai-compat done req={} model={} first_chunk={}ms total={}ms chars={}",
+            request_id,
+            model,
+            first_chunk_ms.unwrap_or(0),
+            total_started.elapsed().as_millis(),
+            full_text.len()
+        ),
+    );
+    Ok(full_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disables_thinking_for_gemma4_and_qwen3_lan_models() {
+        assert!(should_disable_thinking_for_lan_model("gemma4:26b"));
+        assert!(should_disable_thinking_for_lan_model("qwen3-vl:8b"));
+        assert!(should_disable_thinking_for_lan_model("deepseek-r1:14b"));
+        assert!(!should_disable_thinking_for_lan_model("qwen2.5vl:7b"));
+        assert!(!should_disable_thinking_for_lan_model("llama3.2-vision:11b"));
+    }
+
+    #[test]
+    fn strips_data_url_prefixes_and_detects_jpeg() {
+        assert_eq!(
+            strip_image_data_prefix("data:image/jpeg;base64,/9j/abc"),
+            ("image/jpeg", "/9j/abc".to_string())
+        );
+        assert_eq!(
+            strip_image_data_prefix("/9j/rawjpeg"),
+            ("image/jpeg", "/9j/rawjpeg".to_string())
+        );
+        assert_eq!(
+            strip_image_data_prefix("data:image/png;base64,iVBORw0"),
+            ("image/png", "iVBORw0".to_string())
+        );
+    }
 }

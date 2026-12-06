@@ -64,9 +64,15 @@ fn update_settings(
 ) -> Result<RomSettings, String> {
     let clamped_size = new_settings.mascot_size.clamp(64, 200);
     let validated_ollama_url = security::validate_loopback_url(&new_settings.ollama_url)?;
+    let validated_lan_url = if new_settings.lan_server_url.trim().is_empty() {
+        String::new()
+    } else {
+        security::validate_private_lan_url(&new_settings.lan_server_url)?
+    };
     let mut updated = new_settings;
     updated.mascot_size = clamped_size;
     updated.ollama_url = validated_ollama_url;
+    updated.lan_server_url = validated_lan_url;
 
     let hotkeys_changed = {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
@@ -85,8 +91,10 @@ fn update_settings(
         changed
     };
     save_settings_to_disk(&updated)?;
-    // If user switched to Google Gemini, cleanly unload local llama-server to free RAM & prevent confusion
-    if updated.cloud_provider == "gemini" && !updated.gemini_api_key.trim().is_empty() {
+    // If user switched to Google Gemini or Home GPU Server, cleanly unload local llama-server to free RAM
+    if (updated.cloud_provider == "gemini" && !updated.gemini_api_key.trim().is_empty())
+        || (updated.cloud_provider == "lan_server" && !updated.lan_server_url.trim().is_empty())
+    {
         engine::stop_llama_server();
     }
     if hotkeys_changed {
@@ -404,7 +412,7 @@ fn get_hardware_profile(state: tauri::State<'_, AppState>) -> win32::HardwarePro
 async fn check_ollama_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<ollama::OllamaStatus, String> {
-    let (backend, url, model, cloud_provider, gemini_model, has_gemini_key) = {
+    let (backend, url, model, cloud_provider, gemini_model, has_gemini_key, lan_url, lan_model) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
             s.ai_backend.clone(),
@@ -413,11 +421,16 @@ async fn check_ollama_status(
             s.cloud_provider.clone(),
             s.gemini_model.clone(),
             !s.gemini_api_key.trim().is_empty(),
+            s.lan_server_url.clone(),
+            s.lan_server_model.clone(),
         )
     };
+    if cloud_provider == "lan_server" {
+        return Ok(ollama::check_lan_server_status(&lan_url, &lan_model).await);
+    }
     if cloud_provider == "gemini" {
         let gm = if gemini_model.trim().is_empty() {
-            "gemini-3.8-flash".to_string()
+            "gemini-2.5-flash".to_string()
         } else {
             gemini_model
         };
@@ -505,6 +518,43 @@ async fn list_gemini_models(
 }
 
 #[tauri::command]
+async fn test_lan_server_connection(
+    state: tauri::State<'_, AppState>,
+    url_override: Option<String>,
+    model_override: Option<String>,
+) -> Result<ollama::LanServerTestResult, String> {
+    let (saved_url, saved_model) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.lan_server_url.clone(), s.lan_server_model.clone())
+    };
+    let url = url_override
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(saved_url);
+    let model = model_override
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| if saved_model.trim().is_empty() { None } else { Some(saved_model) });
+    ollama::test_lan_server_connection(&url, model.as_deref()).await
+}
+
+#[tauri::command]
+async fn list_lan_server_models(
+    state: tauri::State<'_, AppState>,
+    url_override: Option<String>,
+) -> Result<Vec<ollama::LanModelOption>, String> {
+    let saved_url = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .lan_server_url
+        .clone();
+    let url = url_override
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(saved_url);
+    let (_, models) = ollama::probe_lan_server_models(&url).await?;
+    Ok(models)
+}
+
+#[tauri::command]
 async fn ask_ollama_stream(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
@@ -514,7 +564,19 @@ async fn ask_ollama_stream(
     images_base64: Option<Vec<String>>,
     force_bypass_ram_guard: Option<bool>,
 ) -> Result<String, String> {
-    let (backend, url, model, keep_alive, num_ctx, min_free, cloud_provider, gemini_model, gemini_key) = {
+    let (
+        backend,
+        url,
+        model,
+        keep_alive,
+        num_ctx,
+        min_free,
+        cloud_provider,
+        gemini_model,
+        gemini_key,
+        lan_url,
+        lan_model,
+    ) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
             s.ai_backend.clone(),
@@ -526,6 +588,8 @@ async fn ask_ollama_stream(
             s.cloud_provider.clone(),
             s.gemini_model.clone(),
             s.gemini_api_key.clone(),
+            s.lan_server_url.clone(),
+            s.lan_server_model.clone(),
         )
     };
 
@@ -536,7 +600,27 @@ async fn ask_ollama_stream(
     };
     let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
 
-    // Strictly honor the user's selected AI provider — NEVER silently jump between Google Gemini and Local AI!
+    // Strictly honor the user's selected AI provider — NEVER silently jump between providers!
+    if cloud_provider == "lan_server" {
+        let res = ollama::stream_lan_chat(
+            &app,
+            &lan_url,
+            &lan_model,
+            &system_prompt,
+            &user_prompt,
+            images_base64,
+            num_ctx,
+            &request_id,
+        )
+        .await;
+        if !request_id.starts_with("agent-")
+            && !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+        }
+        return res;
+    }
+
     if cloud_provider == "gemini" {
         let res = cloud_ai::stream_gemini(
             &app,
@@ -1285,9 +1369,11 @@ fn get_diagnostic_log(
         .lock()
         .map(|s| {
             format!(
-                "=== Rom v{} Diagnostics ===\nprovider={} | gemini_model={} | key_set={} | voice={}/{} (piper_ready={}) | allow_actions={} | auto_follow={}\nlog_file={}\n--- Recent Events ---\n",
+                "=== Rom v{} Diagnostics ===\nprovider={} | lan_server={} ({}) | gemini_model={} | key_set={} | voice={}/{} (piper_ready={}) | allow_actions={} | auto_follow={}\nlog_file={}\n--- Recent Events ---\n",
                 ver,
                 s.cloud_provider,
+                if s.lan_server_url.is_empty() { "unset" } else { s.lan_server_url.as_str() },
+                if s.lan_server_model.is_empty() { "unset" } else { s.lan_server_model.as_str() },
                 s.gemini_model,
                 !s.gemini_api_key.trim().is_empty(),
                 s.voice_backend,
@@ -1690,6 +1776,7 @@ pub fn run() {
             observer::spawn_background_observer(handle.clone());
             ocr::spawn_pinned_ocr_watcher(handle.clone());
             engine::spawn_builtin_bootstrap_and_idle_watchdog(handle.clone());
+            ollama::spawn_lan_server_prewarm(handle.clone());
             voice::spawn_neural_voice_bootstrap(handle.clone());
 
             if auto_updates {
@@ -1729,6 +1816,8 @@ pub fn run() {
             check_ollama_status,
             test_gemini_connection,
             list_gemini_models,
+            test_lan_server_connection,
+            list_lan_server_models,
             get_model_progress,
             ask_ollama_stream,
             unload_ollama_model,

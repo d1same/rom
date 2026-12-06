@@ -17,10 +17,11 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
-                .timeout(Duration::from_secs(45))
-                .connect_timeout(Duration::from_secs(10))
-                .pool_idle_timeout(Duration::from_secs(90))
+                .timeout(Duration::from_secs(24))
+                .connect_timeout(Duration::from_secs(8))
+                .pool_idle_timeout(Duration::from_secs(45))
                 .pool_max_idle_per_host(6)
+                .tcp_keepalive(Duration::from_secs(15))
                 .tcp_nodelay(true)
                 .build()
                 .map_err(|e| format!("HTTP client error: {}", e))
@@ -418,7 +419,7 @@ pub async fn stream_gemini(
         return Err("Google Gemini API key is not set. Add your free key in Settings -> Brain & Safety.".to_string());
     }
     let primary_model = validate_gemini_model(if model_raw.trim().is_empty() {
-        "gemini-3.8-flash"
+        "gemini-2.5-flash"
     } else {
         model_raw
     })?;
@@ -426,7 +427,7 @@ pub async fn stream_gemini(
     let is_fast_turn = request_id.starts_with("orb-voice-")
         || request_id.starts_with("agent-")
         || request_id.starts_with("locate-");
-    let max_tokens = if is_fast_turn { 420 } else { 960 };
+    let base_max_tokens = if is_fast_turn { 420 } else { 960 };
 
     let candidates = build_gemini_quota_chain(&primary_model);
     let client = shared_http_client()?;
@@ -451,6 +452,14 @@ pub async fn stream_gemini(
     );
 
     for model in candidates {
+        // Hard 22-second wall-clock cap across candidate retries so Kibo never sits in "Thinking..." for minutes!
+        if total_started.elapsed() > Duration::from_secs(22) {
+            diag::log_line("AI", &format!("stream_gemini budget exceeded ({}ms) req={}", total_started.elapsed().as_millis(), request_id));
+            if last_err.is_empty() {
+                last_err = "Google Gemini timed out before responding.".to_string();
+            }
+            break;
+        }
         let skip_thinking_cfg = unsupported_thinking_models()
             .lock()
             .map(|s| s.contains(&model))
@@ -459,6 +468,11 @@ pub async fn stream_gemini(
             ThinkingMode::None
         } else {
             recommended_thinking_mode(&model)
+        };
+        // Gemini's maxOutputTokens includes hidden thinking tokens; give thinking models headroom so visible text isn't starved!
+        let max_tokens = match thinking_mode {
+            ThinkingMode::Level(_) | ThinkingMode::Budget(1..) => base_max_tokens.max(1024),
+            _ => base_max_tokens,
         };
 
         let attempt_started = Instant::now();
@@ -473,6 +487,7 @@ pub async fn stream_gemini(
             );
             match client
                 .post(&url)
+                .timeout(Duration::from_secs(16))
                 .header("x-goog-api-key", key)
                 .header("content-type", "application/json")
                 .json(&body)
@@ -640,7 +655,13 @@ pub async fn stream_gemini(
     let mut stream = resp.bytes_stream();
     let mut first_chunk_ms: Option<u128> = None;
 
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = match tokio::time::timeout(Duration::from_secs(18), stream.next()).await {
+        Ok(opt) => opt,
+        Err(_) => {
+            diag::log_line("AI", &format!("stream_gemini chunk TIMEOUT req={} model={} after {}ms", request_id, active_model, total_started.elapsed().as_millis()));
+            return Err("Google Gemini stream timed out while waiting for tokens.".to_string());
+        }
+    } {
         let bytes = chunk_res.map_err(|e| format!("NETWORK_ERROR: Stream interrupted ({})", e))?;
         let text = String::from_utf8_lossy(&bytes);
         line_buf.push_str(&text);
@@ -709,7 +730,7 @@ pub async fn transcribe_audio_with_gemini(
     // Always route lightweight voice STT to Google's highest-quota Flash-Lite bucket first
     // (30 RPM / 1500 RPD!) so voice transcription doesn't burn the main model's per-minute quota!
     let preferred = validate_gemini_model(if model_raw.trim().is_empty() {
-        "gemini-3.8-flash"
+        "gemini-2.5-flash"
     } else {
         model_raw
     })?;
@@ -838,7 +859,7 @@ pub async fn test_gemini_connection(
         return Err("Paste your Google AI Studio API key first.".to_string());
     }
     let model = validate_gemini_model(if model_raw.trim().is_empty() {
-        "gemini-3.8-flash"
+        "gemini-2.5-flash"
     } else {
         model_raw
     })?;
