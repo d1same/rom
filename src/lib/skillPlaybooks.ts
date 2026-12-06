@@ -11,6 +11,7 @@
  */
 
 import type { ActiveSessionContext } from "./jarvisBrain";
+import { matchUserSkills } from "./tauriApi";
 
 export interface SkillPlaybook {
   id: string;
@@ -100,12 +101,26 @@ const SKILL_PLAYBOOKS: SkillPlaybook[] = [
     guidance:
       "SKILL (Daily Focus & Planning): Check calendar/inbox when helpful via check_outlook, then give a crisp top-3 priority order (most urgent first) — never dump a wall of text.",
   },
+  {
+    id: "meeting_notes_prep",
+    label: "Meeting Prep & Action Items",
+    trigger:
+      /\b(meeting\s+notes?|meeting\s+prep|action\s+items?|follow-?ups?\s+from|agenda|recap\s+(?:the\s+)?call|who\s+owns)\b/i,
+    guidance:
+      "SKILL (Meeting Prep & Notes): Extract concrete decisions, owners, and due dates directly — skip filler recap and highlight only what needs action next.",
+  },
+  {
+    id: "document_research_compare",
+    label: "Document Comparison & Deep Research",
+    trigger:
+      /\b(compare\s+(?:these|those|the\s+two|both|options|plans|quotes|vendors)|pros\s+and\s+cons|difference\s+between|research\s+|deep\s+dive|file\s+organizer|downloads?\s+folder)\b/i,
+    guidance:
+      "SKILL (Compare & Research): Give the clearest side-by-side takeaway (price, key difference, recommendation) in 2 concise sentences unless asked for a deeper breakdown.",
+  },
 ];
 
 /**
- * Matches up to 2 relevant compact skill playbooks based on the user's message,
- * active window/app title, and rolling ActiveSessionContext.
- * Returns empty string when no specialized playbook is needed (zero latency overhead!).
+ * Synchronous matcher for built-in dynamic playbooks (up to 2).
  */
 export function selectSkillPlaybooks(
   userText: string,
@@ -134,5 +149,53 @@ export function selectSkillPlaybooks(
 
   return matched.length > 0
     ? `<active_skill_playbooks>\n${matched.join("\n")}\n</active_skill_playbooks>`
+    : "";
+}
+
+/**
+ * Unified skill resolver: merges relevant built-in dynamic playbooks with any user-dropped
+ * `SKILL.md` / `.md` skills in `%APPDATA%\Rom\skills\` (safety-scanned & hot-reloaded in Rust).
+ * Adds zero tokens when nothing matches.
+ */
+export async function resolveActiveSkills(
+  userText: string,
+  windowLabel = "",
+  activeSession?: ActiveSessionContext | null
+): Promise<string> {
+  const lines: string[] = [];
+  const haystack = [
+    userText,
+    windowLabel,
+    activeSession?.site ?? "",
+    activeSession?.targetApp ?? "",
+    activeSession?.query ?? "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
+
+  if (!haystack.trim()) return "";
+
+  // 1. User-dropped SKILL.md files take top priority (up to 2, already safety-scanned in Rust)
+  try {
+    const customSkills = await matchUserSkills(userText, windowLabel);
+    for (const sk of customSkills.slice(0, 2)) {
+      lines.push(`- USER SKILL (${sk.name}): ${sk.instructions}`);
+    }
+  } catch {
+    // Non-fatal: continue with built-in playbooks
+  }
+
+  // 2. Fill remaining slots (max 2 total skills per turn to keep KV-cache latency sharp)
+  if (lines.length < 2) {
+    for (const pb of SKILL_PLAYBOOKS) {
+      if (pb.trigger.test(haystack)) {
+        lines.push(`- ${pb.guidance}`);
+        if (lines.length >= 2) break;
+      }
+    }
+  }
+
+  return lines.length > 0
+    ? `<active_skill_playbooks>\n${lines.join("\n")}\n</active_skill_playbooks>`
     : "";
 }

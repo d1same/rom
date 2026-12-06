@@ -24,6 +24,7 @@ import type {
   LanServerTestResult,
   LaunchResult,
   MascotState,
+  MatchedUserSkill,
   MemoryCategory,
   MemoryEntry,
   MemoryStats,
@@ -520,6 +521,36 @@ export async function buildSiteSearchUrl(
   query: string
 ): Promise<SiteSearchTarget> {
   return invoke<SiteSearchTarget>("build_site_search_url", { site, query });
+}
+
+export async function matchUserSkills(
+  query: string,
+  windowLabel = ""
+): Promise<MatchedUserSkill[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MatchedUserSkill[]>("match_user_skills", {
+    query,
+    windowLabel: windowLabel || null,
+  });
+}
+
+export function recordExecutionTrace(params: {
+  domainKey: string;
+  goal: string;
+  toolName: string;
+  actionSummary: string;
+  success: boolean;
+  latencyMs: number;
+}): void {
+  if (!isTauriRuntime()) return;
+  void invoke("record_execution_trace", {
+    domainKey: params.domainKey,
+    goal: params.goal,
+    toolName: params.toolName,
+    actionSummary: params.actionSummary,
+    success: params.success,
+    latencyMs: Math.max(0, Math.round(params.latencyMs)),
+  }).catch(() => {});
 }
 
 export async function appendConversationTurn(

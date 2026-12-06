@@ -14,6 +14,7 @@ mod ollama;
 mod policy;
 mod scheduler;
 mod security;
+mod skills;
 mod state;
 mod tray;
 mod uia;
@@ -835,6 +836,28 @@ fn evaluate_math(expression: String) -> Result<String, String> {
 #[tauri::command]
 fn build_site_search_url(site: String, query: String) -> Result<jarvis_tools::SiteSearchTarget, String> {
     jarvis_tools::build_site_search_url(&site, &query)
+}
+
+#[tauri::command]
+fn match_user_skills(query: String, window_label: Option<String>) -> Vec<skills::MatchedSkill> {
+    skills::match_user_skills(&query, window_label.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+fn list_user_skills() -> Vec<skills::UserSkillSummary> {
+    skills::list_user_skills()
+}
+
+#[tauri::command]
+fn record_execution_trace(
+    domain_key: String,
+    goal: String,
+    tool_name: String,
+    action_summary: String,
+    success: bool,
+    latency_ms: i64,
+) -> Result<(), String> {
+    db::record_execution_trace(&domain_key, &goal, &tool_name, &action_summary, success, latency_ms)
 }
 
 #[tauri::command]
@@ -2026,6 +2049,9 @@ pub fn run() {
             ask_jarvis_turn,
             evaluate_math,
             build_site_search_url,
+            match_user_skills,
+            list_user_skills,
+            record_execution_trace,
             append_conversation_turn,
             load_recent_conversation_turns,
             get_core_memory_block,

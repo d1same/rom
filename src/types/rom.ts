@@ -587,6 +587,13 @@ export interface SiteSearchTarget {
   query: string;
 }
 
+export interface MatchedUserSkill {
+  name: string;
+  description: string;
+  instructions: string;
+  score: number;
+}
+
 export interface JarvisChatMessage {
   role: "user" | "assistant";
   content: string;

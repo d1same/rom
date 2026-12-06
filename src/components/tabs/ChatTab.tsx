@@ -93,7 +93,7 @@ import {
   parseTroubleshootJson,
   sanitizeCliches,
 } from "../../lib/prompts";
-import { selectSkillPlaybooks } from "../../lib/skillPlaybooks";
+import { resolveActiveSkills } from "../../lib/skillPlaybooks";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 import { RichMessage } from "../ui/RichMessage";
@@ -1849,7 +1849,7 @@ export const ChatTab: React.FC<Props> = ({
             : "";
 
         const activeSessionBlock = formatActiveSessionContext(activeSessionRef.current);
-        const playbookBlock = selectSkillPlaybooks(
+        const playbookBlock = await resolveActiveSkills(
           scan.redactedText,
           desktopAwareness?.inspectedLabel || activeContext?.windowTitle || "",
           activeSessionRef.current

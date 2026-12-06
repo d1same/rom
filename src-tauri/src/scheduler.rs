@@ -61,6 +61,16 @@ pub fn spawn_quiet_memory_consolidator(app: AppHandle) {
                 continue;
             }
 
+            // Trace-driven procedural skill learning (zero-cost local SQLite distillation)
+            if let Ok(learned) = db::distill_execution_traces() {
+                if learned > 0 {
+                    diag::log_line(
+                        "LEARNING",
+                        &format!("distilled execution traces -> {} procedural skill updates", learned),
+                    );
+                }
+            }
+
             let turns = db::get_unconsolidated_turns(12);
             if turns.len() < 4 {
                 continue;

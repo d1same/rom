@@ -7,7 +7,7 @@
  */
 
 import type { DesktopActionRequest, DesktopAwareness } from "../types/rom";
-import { selectSkillPlaybooks } from "./skillPlaybooks";
+import { resolveActiveSkills } from "./skillPlaybooks";
 import {
   askOllamaStream,
   buildSiteSearchUrl,
@@ -15,6 +15,7 @@ import {
   inspectDesktopAwareness,
   openExternalUrl,
   recallProceduralSkills,
+  recordExecutionTrace,
   recordProceduralSkill,
   showScreenOverlay,
 } from "./tauriApi";
@@ -594,6 +595,7 @@ export async function runDesktopAgentTask(
   }
 
   const MAX_STEPS = 5;
+  const agentStartedAt = performance.now();
   let agentHint = inferAgentWindowHint(goal);
   if (agentHint === "__agent__" && isActiveSessionFresh(activeSession) && activeSession.targetApp) {
     agentHint = `__agent__:${activeSession.targetApp.toLowerCase()}`;
@@ -797,7 +799,7 @@ RULES:
         : "";
 
     const playbookText =
-      step === 1 ? selectSkillPlaybooks(goal, awareness.inspectedLabel, activeSession) : "";
+      step === 1 ? await resolveActiveSkills(goal, awareness.inspectedLabel, activeSession) : "";
 
     const userPrompt = [
       `Goal: ${goal}`,
@@ -853,13 +855,22 @@ RULES:
     }
 
     if (decision.action === "done") {
+      const doneAns =
+        (decision.answer && decision.answer.trim()) ||
+        (stepsTaken > 0 ? "Done." : "Finished checking the screen.");
+      recordExecutionTrace({
+        domainKey,
+        goal,
+        toolName: "act_on_screen",
+        actionSummary: stepHistory.slice(-2).join(" -> ") || "inspected screen",
+        success: true,
+        latencyMs: performance.now() - agentStartedAt,
+      });
       return {
         ok: true,
         stepsTaken,
         targetApp: domainKey !== "desktop" ? domainKey : undefined,
-        answer:
-          (decision.answer && decision.answer.trim()) ||
-          (stepsTaken > 0 ? "Done." : "Finished checking the screen."),
+        answer: doneAns,
       };
     }
 
@@ -876,6 +887,14 @@ RULES:
             : "";
     const actionSig = `${decision.action}|${sigTarget}|${postFp.slice(0, 24)}`;
     if (recentActionSigs.includes(actionSig)) {
+      recordExecutionTrace({
+        domainKey,
+        goal,
+        toolName: "act_on_screen",
+        actionSummary: `loop guard triggered on ${decision.action} (${sigTarget})`,
+        success: false,
+        latencyMs: performance.now() - agentStartedAt,
+      });
       return {
         ok: stepsTaken > 0,
         stepsTaken,

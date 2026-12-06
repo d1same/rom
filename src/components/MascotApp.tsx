@@ -32,6 +32,7 @@ import {
   readClassicOutlookCalendar,
   readClassicOutlookEmails,
   recallMemories,
+  recordExecutionTrace,
   runSafeNetDiag,
   saveMascotPosition,
   searchClassicOutlookEmails,
@@ -63,7 +64,7 @@ import {
   runDesktopAgentTask,
   selectAwarenessImages,
 } from "../lib/jarvisBrain";
-import { selectSkillPlaybooks } from "../lib/skillPlaybooks";
+import { resolveActiveSkills } from "../lib/skillPlaybooks";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 
@@ -529,10 +530,10 @@ export const MascotApp: React.FC = () => {
         }));
 
         const activeSessionBlock = formatActiveSessionContext(activeSessionRef.current);
-        const playbookBlock = selectSkillPlaybooks(
-          safeInput,
-          awareness?.inspectedLabel || "",
-          activeSessionRef.current
+        const playbookBlock = await withTimeout(
+          resolveActiveSkills(safeInput, awareness?.inspectedLabel || "", activeSessionRef.current),
+          350,
+          ""
         );
 
         const userPrompt = [
@@ -626,6 +627,14 @@ export const MascotApp: React.FC = () => {
                 updatedAt: Date.now(),
               };
               recordVoicePair(safeInput, spoken);
+              recordExecutionTrace({
+                domainKey: target.siteName.toLowerCase(),
+                goal: safeInput,
+                toolName: "search_website",
+                actionSummary: `Opened ${target.siteName} search for "${target.query}"`,
+                success: true,
+                latencyMs: performance.now() - turnStartedAt,
+              });
               speakFinal(spoken);
             } catch {
               // Unknown/custom internal website -> hand off cleanly to Document-first UIA desktop agent
@@ -830,6 +839,14 @@ export const MascotApp: React.FC = () => {
                 updatedAt: Date.now(),
               };
               recordVoicePair(safeInput, spoken);
+              recordExecutionTrace({
+                domainKey: "math",
+                goal: safeInput,
+                toolName: "calculate",
+                actionSummary: `${expr} = ${val}`,
+                success: true,
+                latencyMs: performance.now() - turnStartedAt,
+              });
               speakFinal(spoken);
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
@@ -850,11 +867,27 @@ export const MascotApp: React.FC = () => {
                 updatedAt: Date.now(),
               };
               recordVoicePair(safeInput, spoken);
+              recordExecutionTrace({
+                domainKey: host.split(".")[0] || "web",
+                goal: safeInput,
+                toolName: "open_app_or_url",
+                actionSummary: `Opened ${host}`,
+                success: true,
+                latencyMs: performance.now() - turnStartedAt,
+              });
               speakFinal(spoken);
             } else {
               const launched = await launchAppOrTool(target);
               const spoken = launched.launched ? `Opening ${launched.target}.` : launched.message;
               recordVoicePair(safeInput, spoken);
+              recordExecutionTrace({
+                domainKey: target.toLowerCase(),
+                goal: safeInput,
+                toolName: "open_app_or_url",
+                actionSummary: spoken,
+                success: launched.launched,
+                latencyMs: performance.now() - turnStartedAt,
+              });
               speakFinal(spoken);
             }
           } else if (primaryTool.name === "web_lookup") {

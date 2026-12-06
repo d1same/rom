@@ -295,6 +295,19 @@ pub fn init_db() -> Result<(), String> {
             updated_at TEXT NOT NULL,
             UNIQUE(domain_key, goal_pattern)
         );
+
+        CREATE TABLE IF NOT EXISTS execution_traces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain_key TEXT NOT NULL,
+            goal TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            action_summary TEXT NOT NULL,
+            success INTEGER NOT NULL DEFAULT 1,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            distilled INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_traces_distilled ON execution_traces(distilled, id);
         "#,
     )
     .map_err(|e| e.to_string())?;
@@ -1805,4 +1818,210 @@ pub fn recall_procedural_skills(domain_hint: &str, limit: usize) -> Vec<Procedur
         }
     }
     out
+}
+
+/// Records a compact local execution trace (inspired by OpenJarvis trace-driven learning).
+/// Auto-prunes to the latest 240 rows so SQLite stays tiny and fast.
+pub fn record_execution_trace(
+    domain_key: &str,
+    goal: &str,
+    tool_name: &str,
+    action_summary: &str,
+    success: bool,
+    latency_ms: i64,
+) -> Result<(), String> {
+    let conn = open_conn()?;
+    record_execution_trace_on(&conn, domain_key, goal, tool_name, action_summary, success, latency_ms)
+}
+
+fn record_execution_trace_on(
+    conn: &Connection,
+    domain_key: &str,
+    goal: &str,
+    tool_name: &str,
+    action_summary: &str,
+    success: bool,
+    latency_ms: i64,
+) -> Result<(), String> {
+    let dk = {
+        let s = domain_key.trim().to_ascii_lowercase();
+        if s.is_empty() { "desktop".to_string() } else { s.chars().take(40).collect() }
+    };
+    let g: String = goal.trim().chars().take(120).collect();
+    let t: String = tool_name.trim().chars().take(40).collect();
+    let a: String = action_summary.trim().chars().take(200).collect();
+    if g.is_empty() || t.is_empty() {
+        return Ok(());
+    }
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    conn.execute(
+        "INSERT INTO execution_traces (domain_key, goal, tool_name, action_summary, success, latency_ms, distilled, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+        params![dk, g, t, a, if success { 1 } else { 0 }, latency_ms.max(0), now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let _ = conn.execute(
+        "DELETE FROM execution_traces WHERE id NOT IN (SELECT id FROM execution_traces ORDER BY id DESC LIMIT 240)",
+        [],
+    );
+    Ok(())
+}
+
+/// Distills undistilled local execution traces into reusable `procedural_skills` during quiet idle cycles.
+/// - Repeated successful tool/action patterns are reinforced.
+/// - Repeated failures on the same domain/tool record a concise `Avoid:` hint so Rom adapts automatically.
+pub fn distill_execution_traces() -> Result<usize, String> {
+    let conn = open_conn()?;
+    distill_execution_traces_on(&conn)
+}
+
+fn distill_execution_traces_on(conn: &Connection) -> Result<usize, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, domain_key, goal, tool_name, action_summary, success
+             FROM execution_traces
+             WHERE distilled = 0
+             ORDER BY id ASC
+             LIMIT 40",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows: Vec<(i64, String, String, String, String, i64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let max_id = rows.last().map(|r| r.0).unwrap_or(0);
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut learned = 0usize;
+
+    // Group failures by (domain_key, tool_name) so recurring friction becomes an explicit avoidance lesson
+    let mut fail_counts: std::collections::HashMap<(String, String), (usize, String)> =
+        std::collections::HashMap::new();
+
+    for (_, dk, goal, tool, summary, success) in &rows {
+        if *success == 1 && !summary.trim().is_empty() {
+            let pattern: String = goal.chars().take(80).collect();
+            let hint: String = format!("{}: {}", tool, summary).chars().take(220).collect();
+            let _ = conn.execute(
+                "INSERT INTO procedural_skills (domain_key, goal_pattern, action_hint, success_count, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(domain_key, goal_pattern) DO UPDATE SET
+                   action_hint = excluded.action_hint,
+                   success_count = procedural_skills.success_count + 1,
+                   updated_at = excluded.updated_at",
+                params![dk, pattern, hint, now],
+            );
+            learned += 1;
+        } else if *success == 0 {
+            let entry = fail_counts
+                .entry((dk.clone(), tool.clone()))
+                .or_insert_with(|| (0, summary.clone()));
+            entry.0 += 1;
+            if !summary.trim().is_empty() {
+                entry.1 = summary.clone();
+            }
+        }
+    }
+
+    for ((dk, tool), (cnt, last_err)) in fail_counts {
+        if cnt >= 2 {
+            let pattern = format!("avoid_retry_{}", tool);
+            let hint: String = format!(
+                "Avoid repeating failed {} ({}) — switch strategy or use direct URL/keyboard.",
+                tool,
+                last_err.chars().take(90).collect::<String>()
+            )
+            .chars()
+            .take(220)
+            .collect();
+            let _ = conn.execute(
+                "INSERT INTO procedural_skills (domain_key, goal_pattern, action_hint, success_count, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(domain_key, goal_pattern) DO UPDATE SET
+                   action_hint = excluded.action_hint,
+                   success_count = procedural_skills.success_count + 1,
+                   updated_at = excluded.updated_at",
+                params![dk, pattern, hint, now],
+            );
+            learned += 1;
+        }
+    }
+
+    conn.execute(
+        "UPDATE execution_traces SET distilled = 1 WHERE id <= ?1",
+        params![max_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(learned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_and_distills_execution_traces_into_procedural_skills() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE procedural_skills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain_key TEXT NOT NULL,
+                goal_pattern TEXT NOT NULL,
+                action_hint TEXT NOT NULL,
+                success_count INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                UNIQUE(domain_key, goal_pattern)
+            );
+            CREATE TABLE execution_traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain_key TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                action_summary TEXT NOT NULL,
+                success INTEGER NOT NULL DEFAULT 1,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                distilled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+        record_execution_trace_on(&conn, "amazon", "search mac mini", "search_website", "Opened direct Amazon search", true, 180).unwrap();
+        record_execution_trace_on(&conn, "halopsa", "click ticket reply", "act_on_screen", "no visual delta", false, 900).unwrap();
+        record_execution_trace_on(&conn, "halopsa", "click ticket reply", "act_on_screen", "no visual delta", false, 850).unwrap();
+
+        let learned = distill_execution_traces_on(&conn).unwrap();
+        assert_eq!(learned, 2);
+
+        // Second pass should find 0 undistilled rows
+        assert_eq!(distill_execution_traces_on(&conn).unwrap(), 0);
+
+        let avoid_hint: String = conn
+            .query_row(
+                "SELECT action_hint FROM procedural_skills WHERE domain_key = 'halopsa' AND goal_pattern = 'avoid_retry_act_on_screen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(avoid_hint.starts_with("Avoid repeating failed act_on_screen"));
+    }
 }
