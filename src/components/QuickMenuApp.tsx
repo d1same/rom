@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { Camera, EyeOff, MessageSquare, Mic, Settings } from "lucide-react";
+import { Bell, Camera, EyeOff, MessageSquare, Mic, Settings } from "lucide-react";
 import type { OrbColorPreset, RomSettings } from "../types/rom";
 import {
   DEFAULT_SETTINGS,
+  getActiveAlertCount,
   getSettings,
   hideAllToTray,
   hideQuickMenu,
@@ -18,10 +19,13 @@ import { ORB_COLOR_PRESETS } from "../skins/registry";
 
 export const QuickMenuApp: React.FC = () => {
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
+  const [alertCount, setAlertCount] = useState<number>(0);
 
   useEffect(() => {
     void getSettings().then(setSettings);
+    void getActiveAlertCount().then(setAlertCount);
     const unlisten = onRomEvent<RomSettings>("rom://settings-updated", setSettings);
+    const unlistenAlerts = onRomEvent<number>("rom://alert-count", setAlertCount);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") void hideQuickMenu();
     };
@@ -34,6 +38,7 @@ export const QuickMenuApp: React.FC = () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onBlur);
       void unlisten.then((u) => u());
+      void unlistenAlerts.then((u) => u());
     };
   }, []);
 
@@ -58,21 +63,31 @@ export const QuickMenuApp: React.FC = () => {
     {
       label: "Talk to Rom",
       icon: <Mic className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      badge: 0,
       onClick: () => runAction(() => toggleDirectVoice()),
     },
     {
       label: "Type / Chat",
       icon: <MessageSquare className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      badge: 0,
       onClick: () => runAction(() => toggleHud("chat")),
+    },
+    {
+      label: "Notifications",
+      icon: <Bell className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      badge: alertCount,
+      onClick: () => runAction(() => toggleHud("notifications")),
     },
     {
       label: "Snip Screen",
       icon: <Camera className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      badge: 0,
       onClick: () => runAction(() => startRegionSnip("vision")),
     },
     {
       label: "Settings",
       icon: <Settings className="w-3.5 h-3.5" strokeWidth={1.75} />,
+      badge: 0,
       onClick: () => runAction(() => openSettingsWindow("appearance")),
     },
   ];
@@ -97,7 +112,18 @@ export const QuickMenuApp: React.FC = () => {
               className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[6px] text-left text-xs font-medium hover:bg-[var(--rom-bg-hover)] transition cursor-pointer"
             >
               <span style={{ color: "var(--rom-accent)" }}>{item.icon}</span>
-              <span className="truncate">{item.label}</span>
+              <span className="truncate flex-1">{item.label}</span>
+              {item.badge > 0 && (
+                <span
+                  style={{
+                    backgroundColor: "#ffb347",
+                    color: "#161209",
+                  }}
+                  className="rounded-full px-1.5 py-0.5 text-[9px] font-bold leading-none"
+                >
+                  {item.badge > 9 ? "9+" : item.badge}
+                </span>
+              )}
             </button>
           ))}
 

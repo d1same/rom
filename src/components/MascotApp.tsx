@@ -14,6 +14,7 @@ import {
   askJarvisTurn,
   askOllamaStream,
   buildSiteSearchUrl,
+  completeAllRadarItems,
   createClassicOutlookDraft,
   evaluateMath,
   executeDesktopAction,
@@ -25,6 +26,7 @@ import {
   inspectDesktopAwareness,
   isTauriRuntime,
   launchAppOrTool,
+  listRadarItems,
   loadRecentConversationTurns,
   logFrontendDiag,
   onRomEvent,
@@ -176,6 +178,74 @@ export const MascotApp: React.FC = () => {
           return;
         }
         pendingVoiceActionRef.current = null;
+      }
+
+      // 0A. Direct voice notifications check / clear ("check my notifications", "what are my alerts", "clear notifications")
+      const lowClean = safeInput.trim().toLowerCase();
+      if (
+        /\b(clear|dismiss|mark)\b.*\b(all\s+)?(notifications?|alerts?)\b/i.test(lowClean)
+      ) {
+        try {
+          await completeAllRadarItems();
+          setAlertCount(0);
+          const spoken = "Cleared all notifications.";
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 900;
+          void speakText(spoken);
+        } catch (err) {
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+        }
+        return;
+      }
+
+      if (
+        /\b(check|show|open|read|list|what(?:'s| are)|any|do i have)\b.*\b(notifications?|alerts?)\b/i.test(
+          lowClean
+        ) &&
+        !/\b(n-?able|rmm|halo|outlook|settings?)\b/i.test(lowClean)
+      ) {
+        try {
+          const items = await listRadarItems(false);
+          setAlertCount(items.length);
+          void toggleHud("notifications");
+          const spoken =
+            items.length === 0
+              ? "You have no unread notifications."
+              : items.length === 1
+                ? `You have 1 notification: ${items[0].title}${items[0].detail ? ` — ${items[0].detail.slice(0, 80)}` : ""}.`
+                : `You have ${items.length} notifications. Top ones: ${items
+                    .slice(0, 3)
+                    .map((it) => it.title)
+                    .join("; ")}.`;
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 900;
+          void speakText(spoken);
+        } catch (err) {
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+        }
+        return;
       }
 
       // 0. API/URL-first instant direct website search ("search for mac mini on amazon", "search youtube for ...")
@@ -1318,6 +1388,10 @@ export const MascotApp: React.FC = () => {
           trickSignal={trickSignal}
           enableIdleTricks
           interactive
+          onAlertBadgeClick={() => {
+            void hideQuickMenu();
+            void toggleHud("notifications");
+          }}
         />
       </div>
 

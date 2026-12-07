@@ -208,7 +208,7 @@ fn toggle_hud(app: AppHandle, tab: Option<String>) -> Result<bool, String> {
         win32::mark_hud_hidden();
         let _ = hud.hide();
         Ok(false)
-    } else if !is_vis && win32::hud_hidden_recently_ms(260) {
+    } else if !is_vis && tab.is_none() && win32::hud_hidden_recently_ms(260) {
         // Clicking mascot immediately after focus-blur hid the HUD should stay closed (no bounce)
         Ok(false)
     } else {

@@ -12,6 +12,7 @@ interface MascotRendererProps {
   alertCount?: number;
   size?: number;
   interactive?: boolean;
+  onAlertBadgeClick?: () => void;
   render3d?: boolean;
   orbitDrag?: boolean;
   audioLevel?: number;
@@ -27,6 +28,7 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
   alertCount = 0,
   size = 136,
   interactive = false,
+  onAlertBadgeClick,
   render3d = true,
   orbitDrag = false,
   audioLevel = 0,
@@ -93,16 +95,41 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
       )}
 
       {use3D && alertCount > 0 && (state === "alert" || enableIdleTricks) && (
-        <span
-          style={{
-            backgroundColor: "#ffb347",
-            color: "#161209",
-            boxShadow: "0 2px 8px rgba(0,0,0,0.45)",
-          }}
-          className="pointer-events-none absolute top-1.5 right-1.5 min-w-[20px] h-[20px] px-1 rounded-full flex items-center justify-center text-[10px] font-bold border border-black/30"
-        >
-          {alertCount > 9 ? "9+" : alertCount}
-        </span>
+        onAlertBadgeClick ? (
+          <button
+            type="button"
+            title={`${alertCount} notification${alertCount === 1 ? "" : "s"} — click to open inbox`}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              onAlertBadgeClick();
+            }}
+            style={{
+              backgroundColor: "#ffb347",
+              color: "#161209",
+              boxShadow: "0 2px 10px rgba(0,0,0,0.48)",
+            }}
+            className="absolute top-1.5 right-1.5 min-w-[22px] h-[22px] px-1.5 rounded-full flex items-center justify-center text-[10px] font-bold border border-black/30 cursor-pointer hover:scale-110 active:scale-95 transition-transform z-10"
+          >
+            {alertCount > 9 ? "9+" : alertCount}
+          </button>
+        ) : (
+          <span
+            style={{
+              backgroundColor: "#ffb347",
+              color: "#161209",
+              boxShadow: "0 2px 8px rgba(0,0,0,0.45)",
+            }}
+            className="pointer-events-none absolute top-1.5 right-1.5 min-w-[20px] h-[20px] px-1 rounded-full flex items-center justify-center text-[10px] font-bold border border-black/30"
+          >
+            {alertCount > 9 ? "9+" : alertCount}
+          </span>
+        )
       )}
     </div>
   );

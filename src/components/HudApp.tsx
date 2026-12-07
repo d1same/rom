@@ -163,6 +163,14 @@ export const HudApp: React.FC = () => {
     void onRomEvent<number>("rom://radar-updated", () => {
       void refreshNotifications();
     }).then((u) => unlisteners.push(u));
+    void onRomEvent<string>("rom://switch-tab", (tab) => {
+      if (tab === "notifications") {
+        void refreshNotifications();
+        setShowNotifs(true);
+      } else if (tab === "chat") {
+        setShowNotifs(false);
+      }
+    }).then((u) => unlisteners.push(u));
     void onRomEvent<MonitorInfo[]>("rom://monitors-updated", (list) => {
       setMonitors(list);
       setSelectedMonitorIdx(null);

@@ -64,7 +64,7 @@
         "title": "Rom — Quick Menu",
         "url": "menu.html",
         "width": 224,
-        "height": 252,
+        "height": 286,
         "resizable": false,
         "decorations": false,
         "transparent": true,
