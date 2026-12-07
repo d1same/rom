@@ -17,13 +17,17 @@ use crate::win32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopActionRequest {
-    pub kind: String, // "click" | "double_click" | "right_click" | "type_text" | "press_key" | "scroll"
+    pub kind: String, // "click" | "double_click" | "right_click" | "click_and_type" | "type_text" | "press_key" | "scroll"
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub text: Option<String>,
     pub key_combo: Option<String>,
     pub scroll_delta: Option<i32>,
     pub label: Option<String>,
+    #[serde(default)]
+    pub clear_first: Option<bool>,
+    #[serde(default)]
+    pub press_enter: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +125,24 @@ pub fn validate_action_policy(
         "click" | "double_click" | "right_click" => {
             if req.x.is_none() || req.y.is_none() {
                 return Err("Click action requires both x and y coordinates.".to_string());
+            }
+        }
+        "click_and_type" => {
+            if req.x.is_none() || req.y.is_none() {
+                return Err("click_and_type requires both x and y coordinates.".to_string());
+            }
+            let txt = req.text.as_deref().unwrap_or("").trim();
+            if txt.is_empty() {
+                return Err("Nothing to type.".to_string());
+            }
+            if txt.chars().count() > 500 {
+                return Err("Text length capped at 500 characters per safe action.".to_string());
+            }
+            if policy::is_forbidden_system_command(txt) {
+                return Err(
+                    "Blocked by Tier-0 safety policy: refusing to type restricted system/registry commands."
+                        .to_string(),
+                );
             }
         }
         "type_text" => {
@@ -275,7 +297,7 @@ fn ensure_window_focused(hwnd: windows::Win32::Foundation::HWND) {
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    std::thread::sleep(std::time::Duration::from_millis(25));
 }
 
 pub fn execute_desktop_action(
@@ -372,8 +394,101 @@ fn execute_windows_input(
         SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
     };
 
+    let send_vk_combo = |vks: &[VIRTUAL_KEY]| {
+        let mut seq: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+        for &vk in vks {
+            seq.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        for &vk in vks.iter().rev() {
+            seq.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        send_inputs(&seq);
+    };
+
+    // Atomic instant typing: uses clipboard Ctrl+V + restore for >= 16 chars or multiline text
+    // so full messages appear in ONE single flash (~50ms) instead of stuttering character-by-character.
+    let send_text_fast = |raw_text: &str| {
+        let normalized = raw_text.replace("\r\n", "\n");
+        let use_clipboard_paste = normalized.chars().count() >= 16 || normalized.contains('\n');
+        if use_clipboard_paste {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let prev = cb.get_text().ok();
+                if cb.set_text(normalized.clone()).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    send_vk_combo(&[VK_CONTROL, VIRTUAL_KEY(b'V' as u16)]);
+                    std::thread::sleep(std::time::Duration::from_millis(55));
+                    if let Some(old) = prev {
+                        let _ = cb.set_text(old);
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Fast single-batch Unicode SendInput for short strings (zero chunk sleeps!)
+        let mut batch: Vec<INPUT> = Vec::with_capacity(normalized.len() * 2 + 8);
+        let flush_batch = |buf: &mut Vec<INPUT>| {
+            if !buf.is_empty() {
+                send_inputs(buf);
+                buf.clear();
+            }
+        };
+
+        for ch in normalized.chars() {
+            if ch == '\n' {
+                flush_batch(&mut batch);
+                send_vk_combo(&[VK_SHIFT, VK_RETURN]);
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                continue;
+            }
+            let mut utf16 = [0u16; 2];
+            for unit in ch.encode_utf16(&mut utf16).iter().copied() {
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            ..Default::default()
+                        },
+                    },
+                });
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+        }
+        flush_batch(&mut batch);
+    };
+
     match req.kind.as_str() {
-        "click" | "double_click" | "right_click" => {
+        "click" | "double_click" | "right_click" | "click_and_type" => {
             let rx = req.x.unwrap_or(0.5);
             let ry = req.y.unwrap_or(0.5);
 
@@ -406,7 +521,7 @@ fn execute_windows_input(
                         label: req.label.clone().or_else(|| Some("Rom Click".to_string())),
                         color: Some("#7ca396".to_string()),
                     }],
-                    duration_ms: Some(1500),
+                    duration_ms: Some(1200),
                 },
             );
 
@@ -417,7 +532,7 @@ fn execute_windows_input(
             unsafe {
                 let _ = SetCursorPos(px, py);
             }
-            std::thread::sleep(std::time::Duration::from_millis(55));
+            std::thread::sleep(std::time::Duration::from_millis(22));
 
             let (down_flag, up_flag) = if req.kind == "right_click" {
                 (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
@@ -425,7 +540,7 @@ fn execute_windows_input(
                 (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
             };
 
-            // Separate down + 28ms hold + up so Electron/Chromium/HaloPSA/Teams never drop 0ms clicks!
+            // Separate down + 18ms hold + up so Electron/Chromium/HaloPSA/Teams register every click cleanly
             let click_once = || {
                 let down = [INPUT {
                     r#type: INPUT_MOUSE,
@@ -446,14 +561,41 @@ fn execute_windows_input(
                     },
                 }];
                 send_inputs(&down);
-                std::thread::sleep(std::time::Duration::from_millis(28));
+                std::thread::sleep(std::time::Duration::from_millis(18));
                 send_inputs(&up);
             };
 
             click_once();
             if req.kind == "double_click" {
-                std::thread::sleep(std::time::Duration::from_millis(55));
+                std::thread::sleep(std::time::Duration::from_millis(45));
                 click_once();
+            }
+
+            if req.kind == "click_and_type" {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                if req.clear_first.unwrap_or(false) {
+                    send_vk_combo(&[VK_CONTROL, VIRTUAL_KEY(b'A' as u16)]);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    send_vk_combo(&[VK_BACK]);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let raw_text = req.text.as_deref().unwrap_or("");
+                if !raw_text.is_empty() {
+                    send_text_fast(raw_text);
+                }
+                if req.press_enter.unwrap_or(false) {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    send_vk_combo(&[VK_RETURN]);
+                }
+                return Ok(DesktopActionResult {
+                    ok: true,
+                    message: format!(
+                        "Clicked and typed {} characters at ({}, {}).",
+                        raw_text.chars().count(),
+                        px,
+                        py
+                    ),
+                });
             }
 
             Ok(DesktopActionResult {
@@ -466,96 +608,7 @@ fn execute_windows_input(
                 ensure_window_focused(hwnd);
             }
             let raw_text = req.text.as_deref().unwrap_or("");
-            let normalized = raw_text.replace("\r\n", "\n");
-            let mut batch: Vec<INPUT> = Vec::with_capacity(32);
-
-            let flush_batch = |buf: &mut Vec<INPUT>| {
-                if !buf.is_empty() {
-                    send_inputs(buf);
-                    buf.clear();
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            };
-
-            for ch in normalized.chars() {
-                if ch == '\n' {
-                    flush_batch(&mut batch);
-                    // Use Shift+Enter for embedded newlines so chat apps don't prematurely send mid-message
-                    let nl_seq = [
-                        INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: VK_SHIFT,
-                                    ..Default::default()
-                                },
-                            },
-                        },
-                        INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: VK_RETURN,
-                                    ..Default::default()
-                                },
-                            },
-                        },
-                        INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: VK_RETURN,
-                                    dwFlags: KEYEVENTF_KEYUP,
-                                    ..Default::default()
-                                },
-                            },
-                        },
-                        INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: VK_SHIFT,
-                                    dwFlags: KEYEVENTF_KEYUP,
-                                    ..Default::default()
-                                },
-                            },
-                        },
-                    ];
-                    send_inputs(&nl_seq);
-                    std::thread::sleep(std::time::Duration::from_millis(12));
-                    continue;
-                }
-
-                let mut utf16 = [0u16; 2];
-                for unit in ch.encode_utf16(&mut utf16).iter().copied() {
-                    batch.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE,
-                                ..Default::default()
-                            },
-                        },
-                    });
-                    batch.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                ..Default::default()
-                            },
-                        },
-                    });
-                }
-                if batch.len() >= 24 {
-                    flush_batch(&mut batch);
-                }
-            }
-            flush_batch(&mut batch);
+            send_text_fast(raw_text);
 
             Ok(DesktopActionResult {
                 ok: true,
@@ -688,6 +741,8 @@ mod tests {
             key_combo: None,
             scroll_delta: None,
             label: None,
+            clear_first: None,
+            press_enter: None,
         };
         let res = validate_action_policy(false, &req, "notepad.exe", "Notes.txt");
         assert!(res.is_err());
@@ -704,10 +759,25 @@ mod tests {
             key_combo: None,
             scroll_delta: None,
             label: None,
+            clear_first: None,
+            press_enter: None,
         };
         assert!(validate_action_policy(true, &req, "1Password.exe", "1Password Vault").is_err());
         assert!(validate_action_policy(true, &req, "regedit.exe", "Registry Editor").is_err());
         assert!(validate_action_policy(true, &req, "notepad.exe", "Scratchpad").is_ok());
+
+        let cat = DesktopActionRequest {
+            kind: "click_and_type".to_string(),
+            x: Some(300.0),
+            y: Some(200.0),
+            text: Some("Hi John, checking this now.".to_string()),
+            key_combo: None,
+            scroll_delta: None,
+            label: Some("Reply".to_string()),
+            clear_first: Some(false),
+            press_enter: Some(false),
+        };
+        assert!(validate_action_policy(true, &cat, "OUTLOOK.EXE", "RE: VPN").is_ok());
     }
 
     #[test]

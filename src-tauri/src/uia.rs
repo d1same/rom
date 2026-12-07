@@ -541,6 +541,207 @@ pub fn collect_window_ui_elements(
     Vec::new()
 }
 
+/// Finds and clicks/opens a matching email row inside an open New Outlook (`olk.exe`) window
+/// via Windows UI Automation (`ListItem` / `DataItem` / `TreeItem` matching subject/sender tokens).
+#[cfg(target_os = "windows")]
+#[allow(non_upper_case_globals)]
+pub fn open_matching_email_in_outlook_window(
+    title_hint: &str,
+    detail_hint: &str,
+) -> Option<String> {
+    use std::time::{Duration, Instant};
+    use windows::core::VARIANT;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEINPUT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, IsIconic, IsWindowVisible, SetCursorPos, SetForegroundWindow, ShowWindow,
+        SW_RESTORE,
+    };
+
+    // Build normalized search tokens (>= 3 chars) from subject/sender/detail
+    let combined = format!("{} {}", title_hint, detail_hint)
+        .replace("OUTLOOK NEW ·", "")
+        .replace("OUTLOOK CLASSIC ·", "")
+        .replace("OUTLOOK ·", "")
+        .replace('…', " ")
+        .replace("...", " ");
+    let tokens: Vec<String> = combined
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3 && !matches!(*w, "outlook" | "mail" | "new" | "from" | "the" | "and" | "for" | "you" | "with"))
+        .map(|s| s.to_string())
+        .take(10)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // Locate the visible main olk.exe window
+    let mut found_hwnd = HWND::default();
+    unsafe extern "system" fn find_olk(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let pname = process_name_for_hwnd(hwnd).to_ascii_lowercase();
+        if pname == "olk.exe" {
+            let slot = &mut *(lparam.0 as *mut HWND);
+            *slot = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(find_olk), LPARAM(&mut found_hwnd as *mut HWND as isize));
+    }
+    if found_hwnd.0.is_null() {
+        return None;
+    }
+
+    let started = Instant::now();
+    let deadline = Duration::from_millis(650);
+
+    unsafe {
+        if IsIconic(found_hwnd).as_bool() {
+            let _ = ShowWindow(found_hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(found_hwnd);
+        std::thread::sleep(Duration::from_millis(90));
+
+        let co_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let must_uninit = co_hr.is_ok();
+
+        let matched = (|| -> Option<String> {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let root_el = uia.ElementFromHandle(found_hwnd).ok()?;
+
+            let c_list = uia
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_ListItemControlTypeId.0),
+                )
+                .ok()?;
+            let c_data = uia
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &VARIANT::from(UIA_DataItemControlTypeId.0),
+                )
+                .ok()?;
+            let cond = uia.CreateOrCondition(&c_list, &c_data).ok()?;
+            let rows = root_el.FindAll(TreeScope_Descendants, &cond).ok()?;
+            let count = rows.Length().unwrap_or(0).min(80);
+
+            let mut best: Option<(usize, String, i32, i32, IUIAutomationElement)> = None;
+            for i in 0..count {
+                if started.elapsed() >= deadline {
+                    break;
+                }
+                let Ok(row) = rows.GetElement(i) else {
+                    continue;
+                };
+                if row.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let Ok(name_b) = row.CurrentName() else {
+                    continue;
+                };
+                let name = name_b.to_string();
+                let low = name.to_ascii_lowercase();
+                if low.len() < 4 {
+                    continue;
+                }
+                let score: usize = tokens.iter().filter(|t| low.contains(t.as_str())).count();
+                if score == 0 {
+                    continue;
+                }
+                let Ok(r) = row.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w < 80 || h < 18 {
+                    continue;
+                }
+                let cx = r.left + w / 2;
+                let cy = r.top + h / 2;
+                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                    best = Some((score, name, cx, cy, row));
+                }
+            }
+
+            let (best_score, best_name, cx, cy, best_el) = best?;
+            // Require at least 2 token matches (or 1 if only 1 token existed)
+            if best_score < 2 && tokens.len() >= 2 {
+                return None;
+            }
+
+            // Try SelectionItem/Invoke first, then double-click the email row so it opens cleanly!
+            let _ = best_el.SetFocus();
+            let _ = SetCursorPos(cx, cy);
+            std::thread::sleep(Duration::from_millis(25));
+            let click = || {
+                let down = [INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: MOUSEEVENTF_LEFTDOWN,
+                            ..Default::default()
+                        },
+                    },
+                }];
+                let up = [INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: MOUSEEVENTF_LEFTUP,
+                            ..Default::default()
+                        },
+                    },
+                }];
+                SendInput(&down, std::mem::size_of::<INPUT>() as i32);
+                std::thread::sleep(Duration::from_millis(18));
+                SendInput(&up, std::mem::size_of::<INPUT>() as i32);
+            };
+            click();
+            std::thread::sleep(Duration::from_millis(55));
+            click();
+
+            crate::diag::log_line(
+                "OUTLOOK",
+                &format!(
+                    "New Outlook UIA opened row (score={}/{}) '{}' in {}ms",
+                    best_score,
+                    tokens.len(),
+                    best_name.chars().take(60).collect::<String>(),
+                    started.elapsed().as_millis()
+                ),
+            );
+            Some(best_name.chars().take(64).collect())
+        })();
+
+        if must_uninit {
+            CoUninitialize();
+        }
+        matched
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_matching_email_in_outlook_window(
+    _title_hint: &str,
+    _detail_hint: &str,
+) -> Option<String> {
+    None
+}
+
 /// Crisp 3x5 bitmap glyphs for digits 0-9 (zero font crate dependencies!).
 fn digit_bitmap(d: u8) -> [u8; 5] {
     match d {

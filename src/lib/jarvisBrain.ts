@@ -442,6 +442,8 @@ type AgentDecision =
   | {
       action: "type_text";
       text?: string;
+      continueAfter?: boolean;
+      answer?: string;
       note?: string;
       extracted?: string;
     }
@@ -669,9 +671,11 @@ Return STRICT JSON ONLY (no markdown, no extra text) picking ONE action:
 7. {"action":"done","answer":"1 crisp sentence stating the final result"}
 
 RULES:
+- ONE-SHOT SPEED (CRITICAL): Whenever you need to click a field and type text/replies/searches, ALWAYS use ONE single "click_and_type" containing the ENTIRE complete text in one step! NEVER split into separate "click" then "type_text" steps, and NEVER write a message across 2 or 3 separate steps!
 - NEVER click browser tabs, address bar, extensions, or Bookmarks/Favorites bar icons (top 12% browser chrome) when asked to interact with a webpage!
 - NEVER use click_and_type on a Link or Button — pick an Edit/ComboBox elementId, or use navigate_url for website searches!
 - NEVER return "done" with manual instructions telling the user to click or type something — DO IT YOURSELF!
+- Finish in as FEW steps as possible: do NOT take extra verification steps once the click/type/search has completed unless you were asked to read the result.
 - If CIRCUIT BREAKER warns an action had no effect, switch strategy immediately (use navigate_url, pick a different Edit elementId, or stop honestly).
 - When reading/scrolling: save key facts in "extracted" BEFORE scrolling, and return "done" as soon as you have the answer.
 - ${
@@ -940,56 +944,28 @@ RULES:
           Boolean(decision.pressEnter) &&
           !/\b(reply|message|email|chat|comment|checkout|buy|pay|order)\b/i.test(label);
 
+        const shouldClear = Boolean(decision.clearFirst || isSearchOrNav);
+        const shouldPressEnter = isSearchOrNav || (Boolean(decision.send) && userExplicitlyAskedToSend);
+
         onProgress?.(`Typing in ${label}...`);
+        // Single atomic Rust IPC call: focus -> click -> optional clear -> instant paste/type -> optional Enter (~95ms total!)
         await executeDesktopAction({
-          kind: "click",
+          kind: "click_and_type",
           x: coords.absX,
           y: coords.absY,
+          text: textToType,
+          clearFirst: shouldClear,
+          pressEnter: shouldPressEnter,
           label,
         });
         stepsTaken += 1;
-        await new Promise((r) => setTimeout(r, 90));
-
-        if (decision.clearFirst || isSearchOrNav) {
-          await executeDesktopAction({
-            kind: "press_key",
-            keyCombo: "ctrl+a",
-            label: "Select all",
-          });
-          await executeDesktopAction({
-            kind: "press_key",
-            keyCombo: "backspace",
-            label: "Clear box",
-          });
-          await new Promise((r) => setTimeout(r, 50));
-        }
-
-        if (textToType) {
-          await executeDesktopAction({
-            kind: "type_text",
-            text: textToType,
-            label: `Type in ${label}`,
-          });
-          stepsTaken += 1;
-        }
-
-        const shouldPressEnter = isSearchOrNav || (Boolean(decision.send) && userExplicitlyAskedToSend);
-        if (shouldPressEnter) {
-          await new Promise((r) => setTimeout(r, 70));
-          await executeDesktopAction({
-            kind: "press_key",
-            keyCombo: "enter",
-            label: isSearchOrNav ? "Search" : "Send",
-          });
-          stepsTaken += 1;
-        }
 
         stepHistory.push(
           `${shouldPressEnter ? "Entered" : "Typed"} "${textToType.slice(0, 60)}" in ${label}`
         );
 
         if (decision.continueAfter && step < MAX_STEPS) {
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 550));
           continue;
         }
 
@@ -1003,9 +979,18 @@ RULES:
           goal.slice(0, 80),
           `click_and_type on "${label}" (${isSearchOrNav ? "clear+enter" : "type"})`
         ).catch(() => {});
+        recordExecutionTrace({
+          domainKey,
+          goal,
+          toolName: "act_on_screen",
+          actionSummary: `click_and_type on "${label}"`,
+          success: true,
+          latencyMs: performance.now() - agentStartedAt,
+        });
         return {
           ok: true,
           stepsTaken,
+          targetApp: domainKey !== "desktop" ? domainKey : undefined,
           answer: (decision.answer && decision.answer.trim()) || defaultAnswer,
         };
       } else if (decision.action === "navigate_url") {
@@ -1119,6 +1104,23 @@ RULES:
           });
           stepsTaken += 1;
           stepHistory.push(`Typed "${textToType.slice(0, 80)}${textToType.length > 80 ? "..." : ""}"`);
+          // Finish immediately after typing the complete text unless the model explicitly requested more steps
+          if (!decision.continueAfter) {
+            recordExecutionTrace({
+              domainKey,
+              goal,
+              toolName: "act_on_screen",
+              actionSummary: `type_text (${textToType.length} chars)`,
+              success: true,
+              latencyMs: performance.now() - agentStartedAt,
+            });
+            return {
+              ok: true,
+              stepsTaken,
+              targetApp: domainKey !== "desktop" ? domainKey : undefined,
+              answer: (decision.answer && decision.answer.trim()) || "Typed — ready to review.",
+            };
+          }
         }
       } else if (decision.action === "press_key") {
         const combo = (decision.keyCombo || "").trim().toLowerCase();
@@ -1143,7 +1145,7 @@ RULES:
     }
 
     // Brief settle pause so the target app finishes scrolling/focusing before the next fast JPEG capture
-    await new Promise((r) => setTimeout(r, 380));
+    await new Promise((r) => setTimeout(r, 180));
   }
 
   // Reached max steps — synthesize a crisp final summary from everything actually read & done

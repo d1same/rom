@@ -428,17 +428,23 @@ fn open_classic_outlook_message(title: Option<&str>, detail: Option<&str>) -> Re
         }
 
         // Use local Outlook.Application COM via safe env vars (zero shell injection risk!)
+        // Handles truncated toast previews ("..."), newline/dash separators, subfolders, and pops the exact message to front!
         let ps_script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $title = ($env:ROM_MAIL_TITLE + '').Trim()
 $detail = ($env:ROM_MAIL_DETAIL + '').Trim()
+# Strip source badge prefix like "OUTLOOK CLASSIC · " or "OUTLOOK · "
+if ($title -match '·\s*(.+)$') { $title = $Matches[1].Trim() }
+# Normalize ellipsis and split detail cleanly on em-dash, newline, or pipe
+$cleanDetail = ($detail -replace '(\.\.\.|…)+$', '').Trim()
 $parts = @()
-if ($detail) { $parts = $detail -split ' — ' }
-$subjHint = if ($parts.Count -ge 1 -and $parts[0].Trim().Length -ge 3) { $parts[0].Trim() } else { '' }
-$bodyHint = if ($parts.Count -ge 2 -and $parts[1].Trim().Length -ge 6) { $parts[1].Trim() } else { '' }
-$senderHint = $title
-# Strip prefix like "OUTLOOK_CLASSIC · " if present
-if ($senderHint -match '·\s*(.+)$') { $senderHint = $Matches[1].Trim() }
+if ($cleanDetail) { $parts = $cleanDetail -split '\s+—\s+|\r?\n|\s+\|\s+' }
+$subjHint = if ($parts.Count -ge 1 -and $parts[0].Trim().Length -ge 3) { ($parts[0].Trim() -replace '(\.\.\.|…)+$', '').Trim() } else { '' }
+$bodyHint = if ($parts.Count -ge 2 -and $parts[1].Trim().Length -ge 5) { ($parts[1].Trim() -replace '(\.\.\.|…)+$', '').Trim() } else { '' }
+$senderHint = ($title -replace '(\.\.\.|…)+$', '').Trim()
+# Build meaningful word tokens (>= 3 chars) for resilient fuzzy matching even when toasts truncate subjects
+$allText = ($senderHint + ' ' + $subjHint + ' ' + $bodyHint).ToLower()
+$tokens = @($allText -split '[^a-z0-9]+' | Where-Object { $_.Length -ge 3 -and $_ -notin @('outlook','classic','new','mail','from','the','and','for','you','with','this','that') } | Select-Object -Unique -First 10)
 
 $ol = $null
 try { $ol = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application') } catch {}
@@ -456,25 +462,40 @@ function Score-Items($folder) {
   $items = $folder.Items
   if (-not $items -or $items.Count -eq 0) { return }
   try { $items.Sort('[ReceivedTime]', $true) } catch {}
-  $max = [Math]::Min(45, $items.Count)
+  $max = [Math]::Min(60, $items.Count)
   for ($i = 1; $i -le $max; $i++) {
     $it = $items.Item($i)
     if (-not $it) { continue }
     $subj = ($it.Subject + '').Trim()
     $from = ($it.SenderName + '').Trim()
+    $fromEmail = ($it.SenderEmailAddress + '').Trim()
+    $subjLow = $subj.ToLower()
+    $fromLow = ($from + ' ' + $fromEmail).ToLower()
     $score = 0
     if ($subjHint -and $subj) {
-      if ($subj -ieq $subjHint) { $score += 10 }
-      elseif ($subj.ToLower().Contains($subjHint.ToLower()) -or $subjHint.ToLower().Contains($subj.ToLower())) { $score += 6 }
+      $sh = $subjHint.ToLower()
+      if ($subjLow -eq $sh) { $score += 12 }
+      elseif ($subjLow.Contains($sh) -or ($sh.Length -ge 6 -and $sh.Contains($subjLow))) { $score += 8 }
     }
     if ($senderHint -and $from) {
-      if ($from -ieq $senderHint) { $score += 5 }
-      elseif ($from.ToLower().Contains($senderHint.ToLower()) -or $senderHint.ToLower().Contains($from.ToLower())) { $score += 3 }
+      $fh = $senderHint.ToLower()
+      if ($from.ToLower() -eq $fh) { $score += 6 }
+      elseif ($fromLow.Contains($fh) -or ($fh.Length -ge 4 -and $fh.Contains($from.ToLower()))) { $score += 4 }
+      if ($subjLow.Contains($fh)) { $score += 5 }
     }
-    if ($senderHint -and $subj -and $subj.ToLower().Contains($senderHint.ToLower())) { $score += 4 }
+    # Word-overlap fallback handles truncated toasts or swapped title/subject cleanly
+    if ($tokens.Count -gt 0) {
+      $metaLow = $subjLow + ' ' + $fromLow
+      $tokHits = 0
+      foreach ($tk in $tokens) {
+        if ($metaLow.Contains($tk)) { $tokHits++ }
+      }
+      $score += ($tokHits * 2)
+    }
     if ($bodyHint -and $score -gt 0) {
       $b = ($it.Body + '')
-      if ($b.Length -gt 0 -and $b.ToLower().Contains($bodyHint.Substring(0, [Math]::Min(24, $bodyHint.Length)).ToLower())) { $score += 2 }
+      $probe = $bodyHint.Substring(0, [Math]::Min(24, $bodyHint.Length)).ToLower()
+      if ($b.Length -gt 0 -and $b.ToLower().Contains($probe)) { $score += 3 }
     }
     if ($score -gt $script:bestScore) {
       $script:bestScore = $score
@@ -485,7 +506,19 @@ function Score-Items($folder) {
 
 try {
   foreach ($store in $ns.Stores) {
-    try { Score-Items ($store.GetDefaultFolder(6)) } catch {}
+    try {
+      $inbox = $store.GetDefaultFolder(6)
+      Score-Items $inbox
+      # Check first-level Inbox subfolders too if no high-confidence match yet
+      if ($script:bestScore -lt 8 -and $inbox -and $inbox.Folders) {
+        $sfIdx = 0
+        foreach ($sub in $inbox.Folders) {
+          $sfIdx++
+          if ($sfIdx -gt 8) { break }
+          try { Score-Items $sub } catch {}
+        }
+      }
+    } catch {}
   }
 } catch {}
 if (-not $bestItem) {
@@ -494,9 +527,19 @@ if (-not $bestItem) {
 
 if ($bestItem -and $bestScore -ge 3) {
   try {
-    $bestItem.Display()
+    try {
+      $exp = $ol.ActiveExplorer()
+      if ($exp) {
+        $exp.ClearSelection()
+        $exp.AddToSelection($bestItem)
+      }
+    } catch {}
+    $bestItem.Display($false)
     $insp = $bestItem.GetInspector
-    if ($insp) { $insp.Activate() }
+    if ($insp) {
+      try { $insp.WindowState = 2 } catch {}
+      $insp.Activate()
+    }
     Write-Output ("OPENED:" + ($bestItem.Subject + ''))
     exit 0
   } catch {}
@@ -506,7 +549,7 @@ try {
   $exp = $ol.ActiveExplorer()
   if ($exp) { $exp.Activate() }
 } catch {}
-Write-Output 'FOCUSED_INBOX'
+Write-Output ("FOCUSED_INBOX:score=" + $bestScore)
 "#;
 
         let out = Command::new("powershell.exe")
@@ -518,8 +561,17 @@ Write-Output 'FOCUSED_INBOX'
 
         if let Ok(o) = out {
             let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            crate::diag::log_line(
+                "OUTLOOK",
+                &format!(
+                    "classic open title='{}' -> '{}'",
+                    raw_title.chars().take(40).collect::<String>(),
+                    stdout.chars().take(80).collect::<String>()
+                ),
+            );
             if let Some(opened_subj) = stdout.strip_prefix("OPENED:") {
                 let s = opened_subj.trim();
+                std::thread::sleep(Duration::from_millis(80));
                 let _ = win32::focus_window_by_process("outlook.exe", if s.is_empty() { None } else { Some(s) });
                 return Ok(format!(
                     "Opened message in Classic Outlook{}",
@@ -545,16 +597,35 @@ Write-Output 'FOCUSED_INBOX'
     }
 }
 
-/// Focuses New Outlook (`olk.exe`) — preferring a popped-out window matching the email subject if open.
+/// Focuses New Outlook (`olk.exe`) and opens the matching email message row via Windows UIA!
 fn open_new_outlook_message(title: Option<&str>, detail: Option<&str>) -> Result<String, String> {
+    let raw_t = title.unwrap_or("").trim();
+    let raw_d = detail.unwrap_or("").trim();
     let hint = detail
         .and_then(|d| d.split(" — ").next())
         .map(|s| s.trim())
         .filter(|s| s.len() >= 4)
         .or(title);
-    if win32::focus_window_by_process("olk.exe", hint) {
-        return Ok("Switched to New Outlook".to_string());
+
+    if win32::is_process_window_open("olk.exe") {
+        // First check if the message is already popped out in its own New Outlook window
+        if let Some(h) = hint {
+            if !h.is_empty() && win32::focus_window_by_process("olk.exe", Some(h)) {
+                // Also try clicking the matching row inside the main list if that focused the main window
+                if let Some(opened) = crate::uia::open_matching_email_in_outlook_window(raw_t, raw_d) {
+                    return Ok(format!("Opened email in New Outlook: {}", opened));
+                }
+                return Ok("Switched to New Outlook".to_string());
+            }
+        }
+        if let Some(opened) = crate::uia::open_matching_email_in_outlook_window(raw_t, raw_d) {
+            return Ok(format!("Opened email in New Outlook: {}", opened));
+        }
+        if win32::focus_window_by_process("olk.exe", None) {
+            return Ok("Switched to New Outlook".to_string());
+        }
     }
+
     launch_via_shell_start("ms-outlook:")?;
     Ok("Opened New Outlook".to_string())
 }

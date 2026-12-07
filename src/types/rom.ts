@@ -181,13 +181,15 @@ export interface SecondBrainStatus {
 }
 
 export interface DesktopActionRequest {
-  kind: "click" | "double_click" | "right_click" | "type_text" | "press_key" | "scroll";
+  kind: "click" | "double_click" | "right_click" | "click_and_type" | "type_text" | "press_key" | "scroll";
   x?: number;
   y?: number;
   text?: string;
   keyCombo?: string;
   scrollDelta?: number;
   label?: string;
+  clearFirst?: boolean;
+  pressEnter?: boolean;
 }
 
 export interface DesktopActionResult {
