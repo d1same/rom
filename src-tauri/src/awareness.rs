@@ -106,44 +106,14 @@ pub fn parse_monitor_hint(hint: &str, monitors: &[MonitorInfo]) -> Option<usize>
     None
 }
 
-/// Matches a natural user target hint (e.g. "chrome", "discord", "youtube", "excel") to an open visible window.
+/// Matches a natural user target hint (e.g. "chrome", "discord", "youtube", "halo") to an open visible window.
 pub fn match_window_by_hint<'a>(
     hint: &str,
     windows: &'a [OpenWindowSummary],
 ) -> Option<&'a OpenWindowSummary> {
-    let raw = hint.trim().to_lowercase();
-    if raw.len() < 2 {
+    let needles = uia::expand_target_aliases(hint);
+    if needles.is_empty() {
         return None;
-    }
-
-    // Friendly aliases for common apps people speak naturally
-    let aliases: &[(&str, &[&str])] = &[
-        ("browser", &["chrome", "msedge", "firefox", "brave", "arc", "opera"]),
-        ("edge", &["msedge", "edge"]),
-        ("vscode", &["code.exe", "visual studio code"]),
-        ("vs code", &["code.exe", "visual studio code"]),
-        ("terminal", &["windowsterminal", "powershell", "cmd.exe", "wt.exe"]),
-        ("files", &["explorer.exe", "file explorer"]),
-        ("explorer", &["explorer.exe", "file explorer"]),
-        ("mail", &["outlook", "thunderbird", "gmail"]),
-        ("email", &["outlook", "thunderbird", "gmail"]),
-        ("it glue", &["itglue", "it glue"]),
-        ("itglue", &["itglue", "it glue"]),
-        ("it clue", &["itglue", "it glue"]),
-        ("n-able", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
-        ("nable", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
-        ("enable rmm", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
-        ("rmm", &["n-able", "nable", "n-sight", "n-central", "ninjaone", "datto", "rmm"]),
-        ("halo", &["halopsa", "halo"]),
-    ];
-
-    let mut needles: Vec<String> = vec![raw.clone()];
-    for (k, vals) in aliases {
-        if raw.contains(k) {
-            for v in *vals {
-                needles.push((*v).to_string());
-            }
-        }
     }
 
     let mut best: Option<(&OpenWindowSummary, i32)> = None;

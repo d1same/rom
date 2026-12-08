@@ -750,8 +750,24 @@ pub fn expand_target_aliases(hint: &str) -> Vec<String> {
         return Vec::new();
     }
     let aliases: &[(&str, &[&str])] = &[
-        ("halo", &["halopsa", "halo"]),
-        ("halopsa", &["halopsa", "halo"]),
+        (
+            "halo",
+            &[
+                "halopsa",
+                "halo",
+                "cordon",
+                "tickets >",
+                "my open",
+                "followed tickets",
+            ],
+        ),
+        (
+            "halopsa",
+            &["halopsa", "halo", "cordon", "tickets >", "my open"],
+        ),
+        ("cordon", &["cordon", "halopsa", "halo", "tickets >"]),
+        ("tickets", &["cordon", "halopsa", "halo", "tickets >", "ticket"]),
+        ("ticket", &["cordon", "halopsa", "halo", "tickets >", "ticket"]),
         ("it glue", &["itglue", "it glue"]),
         ("itglue", &["itglue", "it glue"]),
         ("it clue", &["itglue", "it glue"]),
@@ -759,16 +775,24 @@ pub fn expand_target_aliases(hint: &str) -> Vec<String> {
         ("nable", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
         ("enable rmm", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
         ("rmm", &["n-able", "nable", "n-sight", "n-central", "ninjaone", "datto", "rmm"]),
-        ("outlook", &["outlook", "olk.exe", "outlook.exe"]),
-        ("mail", &["outlook", "gmail", "mail"]),
+        ("outlook", &["outlook", "olk.exe", "outlook.exe", "inbox -"]),
+        ("mail", &["outlook", "olk.exe", "gmail", "mail"]),
+        ("email", &["outlook", "olk.exe", "gmail", "mail"]),
         ("gmail", &["gmail", "mail.google"]),
         ("teams", &["microsoft teams", "ms-teams", "teams"]),
         ("browser", &["chrome", "msedge", "edge", "brave", "firefox", "arc"]),
+        ("brave", &["brave"]),
+        ("chrome", &["chrome"]),
         ("edge", &["msedge", "edge"]),
+        ("rdp", &["mstsc", "remote desktop"]),
+        ("remote desktop", &["mstsc", "remote desktop"]),
         ("vscode", &["code.exe", "visual studio code"]),
         ("vs code", &["code.exe", "visual studio code"]),
         ("intune", &["intune", "endpoint", "microsoft intune"]),
         ("m365", &["microsoft 365", "admin center", "m365"]),
+        ("terminal", &["windowsterminal", "powershell", "cmd.exe", "wt.exe"]),
+        ("files", &["explorer.exe", "file explorer"]),
+        ("explorer", &["explorer.exe", "file explorer"]),
     ];
     let mut out = vec![raw.clone()];
     for (k, vals) in aliases {
@@ -784,14 +808,29 @@ pub fn expand_target_aliases(hint: &str) -> Vec<String> {
     out
 }
 
-/// Reliably restores (if minimized) and brings a Windows HWND to the foreground,
-/// bypassing Windows foreground-lock restrictions via `AttachThreadInput`.
+#[cfg(target_os = "windows")]
+fn read_hwnd_title(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string()
+    }
+}
+
+/// Reliably restores (if minimized) and brings a Windows HWND to the foreground across monitors,
+/// bypassing Windows foreground-lock restrictions via `AttachThreadInput` + Z-order nudge fallback.
 #[cfg(target_os = "windows")]
 pub fn bring_hwnd_to_front(hwnd: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        SetForegroundWindow, ShowWindow, SW_RESTORE,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
     if hwnd.0.is_null() {
         return false;
@@ -799,6 +838,8 @@ pub fn bring_hwnd_to_front(hwnd: windows::Win32::Foundation::HWND) -> bool {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let fg = GetForegroundWindow();
         if fg == hwnd {
@@ -810,10 +851,31 @@ pub fn bring_hwnd_to_front(hwnd: windows::Win32::Foundation::HWND) -> bool {
         } else {
             0
         };
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
         let _ = BringWindowToTop(hwnd);
-        let ok = SetForegroundWindow(hwnd).as_bool();
-        if attached {
+        let mut ok = SetForegroundWindow(hwnd).as_bool();
+
+        // Multi-monitor / RDP foreground-lock fallback: momentary topmost Z-order lift
+        if !ok && GetForegroundWindow() != hwnd {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = BringWindowToTop(hwnd);
+            ok = SetForegroundWindow(hwnd).as_bool();
+        }
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
         ok || GetForegroundWindow() == hwnd
@@ -823,15 +885,15 @@ pub fn bring_hwnd_to_front(hwnd: windows::Win32::Foundation::HWND) -> bool {
 /// Smart Window & Browser Tab Switcher:
 /// 1. Scans ALL top-level windows (even minimized or buried behind other windows!) for a process/title match
 ///    and brings it cleanly to the foreground.
-/// 2. If not matched as a top-level window, scans background tabs (`UIA_TabItemControlTypeId`) inside EVERY
-///    open browser window (Chrome, Edge, Brave, Firefox, Opera, Vivaldi, Arc), brings that browser to front,
-///    and activates the exact matching tab natively via UIA (`SelectionItemPattern` / `InvokePattern` / click)!
+/// 2. If not matched as a top-level window, walks ONLY the browser chrome UIA tree (explicitly skipping
+///    `UIA_DocumentControlTypeId` web page DOMs!) across EVERY open browser window (Chrome, Edge, Brave,
+///    Firefox, Opera, Vivaldi, Arc) in ~15-40ms per browser, brings that browser to front, and activates the
+///    exact matching background tab via `SelectionItemPattern` -> `InvokePattern` -> `LegacyIAccessible` -> click!
 /// Strictly skips private/incognito/password-manager windows.
 #[cfg(target_os = "windows")]
 #[allow(non_upper_case_globals)]
 pub fn focus_window_or_browser_tab(target_hint: &str) -> Option<String> {
     use std::time::{Duration, Instant};
-    use windows::core::VARIANT;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -883,6 +945,7 @@ pub fn focus_window_or_browser_tab(target_hint: &str) -> Option<String> {
             || title_low.starts_with("rom —")
             || title_low == "rom"
             || title_low == "program manager"
+            || title_low == "windows input experience"
             || crate::policy::is_private_window(&app, &title)
         {
             return BOOL(1);
@@ -919,33 +982,46 @@ pub fn focus_window_or_browser_tab(target_hint: &str) -> Option<String> {
     }
 
     if let Some((w, _)) = best_win {
-        bring_hwnd_to_front(w.hwnd);
-        std::thread::sleep(Duration::from_millis(140));
+        let fg_ok = bring_hwnd_to_front(w.hwnd);
+        std::thread::sleep(Duration::from_millis(150));
         crate::diag::log_line(
             "WINDOW_SWITCH",
             &format!(
-                "focused window '{}' ({}) for '{}' in {}ms",
-                w.title.chars().take(55).collect::<String>(),
-                w.app,
+                "hit target='{}' -> '{} — {}' fg_ok={} in {}ms",
                 target_hint,
+                w.app,
+                w.title.chars().take(55).collect::<String>(),
+                fg_ok,
                 started.elapsed().as_millis()
             ),
         );
         return Some(format!("{} — {}", w.app, w.title));
     }
 
-    // PASS 2: Scan background tabs (UIA_TabItemControlTypeId) across EVERY open browser window!
+    // PASS 2: Fast browser-chrome-only BFS for background tabs across EVERY open browser window!
+    // Explicitly SKIPS `UIA_DocumentControlTypeId` so webpage DOMs never slow down or block tab discovery.
     let browsers: Vec<&WinItem> = col
         .windows
         .iter()
         .filter(|w| is_browser_process(&w.app))
-        .take(6)
+        .take(10)
         .collect();
     if browsers.is_empty() {
+        crate::diag::log_line(
+            "WINDOW_SWITCH",
+            &format!(
+                "miss target='{}' needles={:?} wins={} browsers=0 in {}ms",
+                target_hint,
+                needles,
+                col.windows.len(),
+                started.elapsed().as_millis()
+            ),
+        );
         return None;
     }
 
-    let deadline = Duration::from_millis(320);
+    let deadline = Duration::from_millis(750);
+    let mut tabs_seen_preview: Vec<String> = Vec::new();
     unsafe {
         let co_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let must_uninit = co_hr.is_ok();
@@ -953,111 +1029,178 @@ pub fn focus_window_or_browser_tab(target_hint: &str) -> Option<String> {
         let tab_res = (|| -> Option<String> {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let tab_cond = uia
-                .CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &VARIANT::from(UIA_TabItemControlTypeId.0),
-                )
-                .ok()?;
+            let walker = uia.ControlViewWalker().ok()?;
 
-            for b in browsers {
+            for b in &browsers {
                 if started.elapsed() >= deadline {
                     break;
                 }
                 let Ok(root) = uia.ElementFromHandle(b.hwnd) else {
                     continue;
                 };
-                let Ok(tabs) = root.FindAll(TreeScope_Descendants, &tab_cond) else {
-                    continue;
-                };
-                let count = tabs.Length().unwrap_or(0).min(45);
-                for i in 0..count {
-                    if started.elapsed() >= deadline {
+
+                // Bounded shallow BFS through browser chrome only (skips Document/Menu subtrees!)
+                // Depth 16 safely covers Chrome, Edge, Brave (including Vertical Tabs & Tab Groups), and Firefox.
+                let mut queue: std::collections::VecDeque<(IUIAutomationElement, u8, bool)> =
+                    std::collections::VecDeque::new();
+                queue.push_back((root, 0, false));
+                let mut visited = 0usize;
+
+                while let Some((node, depth, inside_tab_strip)) = queue.pop_front() {
+                    if started.elapsed() >= deadline || visited >= 700 {
                         break;
                     }
-                    let Ok(tab) = tabs.GetElement(i) else {
-                        continue;
-                    };
-                    let Ok(name_b) = tab.CurrentName() else {
-                        continue;
-                    };
-                    let tab_name = name_b.to_string().trim().to_string();
-                    if tab_name.is_empty() || crate::policy::is_private_window(&b.app, &tab_name) {
+                    visited += 1;
+
+                    let ctype = node.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+                    // Never descend into webpage HTML Document trees — tabs are ALWAYS in browser chrome!
+                    if ctype == UIA_DocumentControlTypeId
+                        || ctype == UIA_MenuBarControlTypeId
+                        || ctype == UIA_MenuControlTypeId
+                    {
                         continue;
                     }
-                    let tab_low = tab_name.to_ascii_lowercase();
-                    if needles.iter().any(|n| tab_low.contains(n.as_str())) {
-                        // Found the exact background tab! Bring browser to front and activate it natively.
-                        bring_hwnd_to_front(b.hwnd);
-                        std::thread::sleep(Duration::from_millis(75));
 
-                        let mut activated = false;
-                        if let Ok(sel) =
-                            tab.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                                UIA_SelectionItemPatternId,
-                            )
-                        {
-                            if sel.Select().is_ok() {
-                                activated = true;
+                    let is_tab_strip = inside_tab_strip || ctype == UIA_TabControlTypeId;
+                    let is_tab_candidate = ctype == UIA_TabItemControlTypeId
+                        || (inside_tab_strip
+                            && matches!(ctype, UIA_ButtonControlTypeId | UIA_TreeItemControlTypeId));
+
+                    if is_tab_candidate {
+                        let name = node
+                            .CurrentName()
+                            .map(|s| s.to_string().trim().to_string())
+                            .unwrap_or_default();
+                        let help = node
+                            .CurrentHelpText()
+                            .map(|s| s.to_string().trim().to_string())
+                            .unwrap_or_default();
+                        let combined = if help.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{} {}", name, help)
+                        };
+                        if !name.is_empty() && !crate::policy::is_private_window(&b.app, &combined) {
+                            if tabs_seen_preview.len() < 12 {
+                                tabs_seen_preview.push(name.chars().take(28).collect());
+                            }
+                            let low_comb = combined.to_ascii_lowercase();
+                            if needles.iter().any(|n| low_comb.contains(n.as_str())) {
+                                let before_title = read_hwnd_title(b.hwnd);
+                                let fg_ok = bring_hwnd_to_front(b.hwnd);
+                                std::thread::sleep(Duration::from_millis(85));
+
+                                let mut method = "none";
+                                let mut title_changed = false;
+
+                                if let Ok(sel) =
+                                    node.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                                        UIA_SelectionItemPatternId,
+                                    )
+                                {
+                                    if sel.Select().is_ok() {
+                                        method = "Select";
+                                        std::thread::sleep(Duration::from_millis(90));
+                                        title_changed = read_hwnd_title(b.hwnd) != before_title;
+                                    }
+                                }
+                                if !title_changed {
+                                    if let Ok(inv) = node
+                                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(
+                                            UIA_InvokePatternId,
+                                        )
+                                    {
+                                        if inv.Invoke().is_ok() {
+                                            method = "Invoke";
+                                            std::thread::sleep(Duration::from_millis(90));
+                                            title_changed = read_hwnd_title(b.hwnd) != before_title;
+                                        }
+                                    }
+                                }
+                                if !title_changed {
+                                    if let Ok(leg) = node
+                                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                                            UIA_LegacyIAccessiblePatternId,
+                                        )
+                                    {
+                                        if leg.DoDefaultAction().is_ok() {
+                                            method = "Legacy";
+                                            std::thread::sleep(Duration::from_millis(90));
+                                            title_changed = read_hwnd_title(b.hwnd) != before_title;
+                                        }
+                                    }
+                                }
+                                if !title_changed {
+                                    if let Ok(r) = node.CurrentBoundingRectangle() {
+                                        let w = r.right - r.left;
+                                        let h = r.bottom - r.top;
+                                        if w >= 12 && h >= 12 {
+                                            let cx = r.left + w / 2;
+                                            let cy = r.top + h / 2;
+                                            let _ = SetCursorPos(cx, cy);
+                                            std::thread::sleep(Duration::from_millis(25));
+                                            let down = [INPUT {
+                                                r#type: INPUT_MOUSE,
+                                                Anonymous: INPUT_0 {
+                                                    mi: MOUSEINPUT {
+                                                        dwFlags: MOUSEEVENTF_LEFTDOWN,
+                                                        ..Default::default()
+                                                    },
+                                                },
+                                            }];
+                                            let up = [INPUT {
+                                                r#type: INPUT_MOUSE,
+                                                Anonymous: INPUT_0 {
+                                                    mi: MOUSEINPUT {
+                                                        dwFlags: MOUSEEVENTF_LEFTUP,
+                                                        ..Default::default()
+                                                    },
+                                                },
+                                            }];
+                                            SendInput(&down, std::mem::size_of::<INPUT>() as i32);
+                                            std::thread::sleep(Duration::from_millis(20));
+                                            SendInput(&up, std::mem::size_of::<INPUT>() as i32);
+                                            method = "Click";
+                                            std::thread::sleep(Duration::from_millis(120));
+                                            title_changed = read_hwnd_title(b.hwnd) != before_title;
+                                        }
+                                    }
+                                }
+
+                                std::thread::sleep(Duration::from_millis(150));
+                                crate::diag::log_line(
+                                    "TAB_SWITCH",
+                                    &format!(
+                                        "hit target='{}' browser='{}' tab='{}' method={} fg_ok={} title_changed={} in {}ms",
+                                        target_hint,
+                                        b.app,
+                                        name.chars().take(55).collect::<String>(),
+                                        method,
+                                        fg_ok,
+                                        title_changed,
+                                        started.elapsed().as_millis()
+                                    ),
+                                );
+                                return Some(format!("{} — {}", b.app, name));
                             }
                         }
-                        if !activated {
-                            if let Ok(inv) = tab
-                                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(
-                                    UIA_InvokePatternId,
-                                )
-                            {
-                                if inv.Invoke().is_ok() {
-                                    activated = true;
+                    }
+
+                    if depth < 16 {
+                        if let Ok(mut child) = walker.GetFirstChildElement(&node) {
+                            let mut siblings = 0usize;
+                            loop {
+                                if started.elapsed() >= deadline || siblings >= 64 {
+                                    break;
+                                }
+                                siblings += 1;
+                                queue.push_back((child.clone(), depth + 1, is_tab_strip));
+                                match walker.GetNextSiblingElement(&child) {
+                                    Ok(next) => child = next,
+                                    Err(_) => break,
                                 }
                             }
                         }
-                        if !activated {
-                            if let Ok(r) = tab.CurrentBoundingRectangle() {
-                                let w = r.right - r.left;
-                                let h = r.bottom - r.top;
-                                if w >= 12 && h >= 12 {
-                                    let cx = r.left + w / 2;
-                                    let cy = r.top + h / 2;
-                                    let _ = SetCursorPos(cx, cy);
-                                    std::thread::sleep(Duration::from_millis(20));
-                                    let down = [INPUT {
-                                        r#type: INPUT_MOUSE,
-                                        Anonymous: INPUT_0 {
-                                            mi: MOUSEINPUT {
-                                                dwFlags: MOUSEEVENTF_LEFTDOWN,
-                                                ..Default::default()
-                                            },
-                                        },
-                                    }];
-                                    let up = [INPUT {
-                                        r#type: INPUT_MOUSE,
-                                        Anonymous: INPUT_0 {
-                                            mi: MOUSEINPUT {
-                                                dwFlags: MOUSEEVENTF_LEFTUP,
-                                                ..Default::default()
-                                            },
-                                        },
-                                    }];
-                                    SendInput(&down, std::mem::size_of::<INPUT>() as i32);
-                                    std::thread::sleep(Duration::from_millis(18));
-                                    SendInput(&up, std::mem::size_of::<INPUT>() as i32);
-                                }
-                            }
-                        }
-
-                        std::thread::sleep(Duration::from_millis(220));
-                        crate::diag::log_line(
-                            "TAB_SWITCH",
-                            &format!(
-                                "switched {} to background tab '{}' for '{}' in {}ms",
-                                b.app,
-                                tab_name.chars().take(55).collect::<String>(),
-                                target_hint,
-                                started.elapsed().as_millis()
-                            ),
-                        );
-                        return Some(format!("{} — {}", b.app, tab_name));
                     }
                 }
             }
@@ -1066,6 +1209,26 @@ pub fn focus_window_or_browser_tab(target_hint: &str) -> Option<String> {
 
         if must_uninit {
             CoUninitialize();
+        }
+        if tab_res.is_none() {
+            let win_preview: Vec<String> = col
+                .windows
+                .iter()
+                .take(8)
+                .map(|w| format!("{}:{}", w.app, w.title.chars().take(24).collect::<String>()))
+                .collect();
+            crate::diag::log_line(
+                "WINDOW_SWITCH",
+                &format!(
+                    "miss target='{}' wins={} browsers={} sample_wins=[{}] tabs_seen=[{}] in {}ms",
+                    target_hint,
+                    col.windows.len(),
+                    browsers.len(),
+                    win_preview.join(" | "),
+                    tabs_seen_preview.join(" | "),
+                    started.elapsed().as_millis()
+                ),
+            );
         }
         tab_res
     }
@@ -1242,6 +1405,8 @@ mod tests {
     fn expands_portal_and_app_target_aliases() {
         let halo = expand_target_aliases("halo");
         assert!(halo.contains(&"halopsa".to_string()));
+        assert!(halo.contains(&"cordon".to_string()));
+        assert!(halo.contains(&"tickets >".to_string()));
         let nable = expand_target_aliases("enable rmm");
         assert!(nable.contains(&"n-able".to_string()));
         let gmail = expand_target_aliases("gmail");

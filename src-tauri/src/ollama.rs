@@ -1578,12 +1578,16 @@ pub async fn stream_lan_jarvis_turn(
     .await
     .map_err(|e| format!("Could not reach Home GPU Server at {} ({})", safe_base, e))?;
 
-    // Self-heal if model doesn't support `tools` or `think` on an older Ollama build
-    if resp.status().as_u16() == 400 {
+    // Self-heal if model doesn't support `tools`/`think` (HTTP 400) OR Ollama's Gemma 4 tool-call JSON parser
+    // hits an internal HTTP 500 ("expected '{' in tool call") on a long utterance — retry ONCE cleanly without `tools`!
+    let initial_code = resp.status().as_u16();
+    if initial_code == 400 || initial_code == 500 {
         let err_txt = resp.text().await.unwrap_or_default();
         let low_err = err_txt.to_ascii_lowercase();
         let mut retried = false;
-        if low_err.contains("tool") && body.get("tools").is_some() {
+        if (low_err.contains("tool") || low_err.contains("expected '{'") || low_err.contains("parse"))
+            && body.get("tools").is_some()
+        {
             body.as_object_mut().map(|m| m.remove("tools"));
             retried = true;
         }
@@ -1592,6 +1596,14 @@ pub async fn stream_lan_jarvis_turn(
             retried = true;
         }
         if retried {
+            diag::log_line(
+                "LAN_AI",
+                &format!(
+                    "auto-retry without tools after HTTP {} ({})",
+                    initial_code,
+                    err_txt.chars().take(90).collect::<String>()
+                ),
+            );
             resp = with_optional_bearer(
                 client.post(&ollama_url).timeout(Duration::from_secs(45)).json(&body),
                 api_key,
@@ -1601,7 +1613,8 @@ pub async fn stream_lan_jarvis_turn(
             .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
         } else {
             return Err(format!(
-                "Home GPU Server HTTP 400: {}",
+                "Home GPU Server HTTP {}: {}",
+                initial_code,
                 err_txt.chars().take(180).collect::<String>()
             ));
         }
@@ -1669,6 +1682,36 @@ pub async fn stream_lan_jarvis_turn(
             }
             if let Ok(parsed) = serde_json::from_str::<StreamChunk>(&line) {
                 if let Some(err) = parsed.error {
+                    let low_err = err.to_ascii_lowercase();
+                    if enable_tools
+                        && full_text.is_empty()
+                        && (low_err.contains("tool")
+                            || low_err.contains("expected '{'")
+                            || low_err.contains("parse"))
+                    {
+                        diag::log_line(
+                            "LAN_AI",
+                            &format!(
+                                "auto-retry without tools after stream error ({})",
+                                err.chars().take(90).collect::<String>()
+                            ),
+                        );
+                        return Box::pin(stream_lan_jarvis_turn(
+                            app,
+                            base_url,
+                            model_raw,
+                            api_key,
+                            system_prompt,
+                            history,
+                            user_prompt,
+                            cleaned_images,
+                            num_ctx,
+                            allow_actions,
+                            false,
+                            request_id,
+                        ))
+                        .await;
+                    }
                     return Err(err);
                 }
                 if let Some(msg) = parsed.message {
@@ -1715,16 +1758,29 @@ pub async fn stream_lan_jarvis_turn(
         }
     }
 
+    let tool_summary = if let Some(tc) = tool_calls.first() {
+        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_default();
+        let safe_args = crate::policy::redact_sensitive_text(&args_str);
+        format!(
+            " tool={}({})",
+            tc.name,
+            safe_args.chars().take(90).collect::<String>()
+        )
+    } else {
+        String::new()
+    };
+
     diag::log_line(
         "LAN_AI",
         &format!(
-            "jarvis_turn done req={} model={} first={}ms total={}ms chars={} tools={}",
+            "jarvis_turn done req={} model={} first={}ms total={}ms chars={} tools={}{}",
             request_id,
             model,
             first_chunk_ms.unwrap_or(0),
             total_started.elapsed().as_millis(),
             full_text.len(),
-            tool_calls.len()
+            tool_calls.len(),
+            tool_summary
         ),
     );
 

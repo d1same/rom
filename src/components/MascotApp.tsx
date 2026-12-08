@@ -67,6 +67,7 @@ import {
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   parseDirectSiteSearch,
+  parseDirectSwitchIntent,
   runDesktopAgentTask,
   selectAwarenessImages,
 } from "../lib/jarvisBrain";
@@ -151,6 +152,8 @@ export const MascotApp: React.FC = () => {
       liveSessionRef.current?.setAssistantBusy(true);
 
       const safeInput = scanAndRedactSecrets(cleaned).redactedText;
+      const safePreview = safeInput.replace(/\s+/g, " ").slice(0, 90);
+      logFrontendDiag("VOICE_UI", `heard chars=${safeInput.length} text="${safePreview}"`);
       const s = settingsRef.current;
       // Briefly show what Whisper heard so the user sees Rom caught their full sentence cleanly!
       setVoiceNotice(`“${safeInput.slice(0, 34)}${safeInput.length > 34 ? "…" : ""}”`);
@@ -370,6 +373,60 @@ export const MascotApp: React.FC = () => {
                 ? `I can see ${apps.length} apps on your PC, including ${apps.slice(0, 6).join(", ")}. Tell me any app name to open or switch to it.`
                 : "I couldn't read any Start Menu apps right now.";
           }
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          liveSessionRef.current?.setAssistantSpeaking(true);
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 1200;
+          void speakText(spoken);
+        } catch (err) {
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+        }
+        return;
+      }
+
+      // 0B. Instant deterministic window / background browser-tab switcher (<150ms, zero LLM latency!)
+      // Handles "switch to halo", "go to my halo tab", "pull up outlook", "bring up IT Glue", "go to my tickets", etc.
+      const directSwitchTarget = parseDirectSwitchIntent(safeInput);
+      if (directSwitchTarget) {
+        logFrontendDiag("VOICE_UI", `route=direct_switch target="${directSwitchTarget}"`);
+        try {
+          let switched = await focusAppOrTab(directSwitchTarget);
+          let spoken = "";
+          if (switched) {
+            const friendly = switched.split(" — ")[1]?.slice(0, 42) || directSwitchTarget;
+            spoken = `Switched to ${friendly}.`;
+          } else {
+            try {
+              const launched = await launchAppOrTool(directSwitchTarget);
+              if (launched.launched) {
+                switched = launched.target;
+                spoken = launched.message.startsWith("Switched")
+                  ? `${launched.message}.`
+                  : `Opening ${launched.target}.`;
+              }
+            } catch {
+              // Not an installed desktop app either
+            }
+          }
+          if (!spoken) {
+            spoken = `I didn't find an open ${directSwitchTarget} window or browser tab right now.`;
+          }
+          activeSessionRef.current = {
+            kind: "desktop_task",
+            targetApp: directSwitchTarget.toLowerCase(),
+            lastSummary: spoken,
+            updatedAt: Date.now(),
+          };
           voiceHistoryRef.current = [
             ...voiceHistoryRef.current.slice(-10),
             { role: "user", text: safeInput },
@@ -651,6 +708,10 @@ export const MascotApp: React.FC = () => {
       const followUpScreenHint = detectScreenFollowUpHint(safeInput, activeSessionRef.current);
       const needsVisionNow = analysis.needsVision || Boolean(followUpScreenHint);
       const visionTargetHint = analysis.targetHint || followUpScreenHint;
+      logFrontendDiag(
+        "VOICE_UI",
+        `route=jarvis_turn vision=${needsVisionNow} hint=${visionTargetHint ?? "none"} openApp=${analysis.wantsOpenApp ?? "none"}`
+      );
 
       // Quick voice app launcher ("open spotify", "open calculator", "open chrome")
       if (analysis.wantsOpenApp) {

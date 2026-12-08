@@ -1350,7 +1350,8 @@ const DESKTOP_CONTEXT_RE =
   /\b(what am i (?:doing|looking at|reading|watching|working on)|what(?:'s| is) (?:on my |going on|happening)|look at (?:my |this |the )?(?:screen|desktop|window|tickets?|emails?|messages?|chat|page|queue|dashboard|alerts?)|check (?:my |that |this |the )?(?:screen|window|app|desktop|tickets?|emails?|messages?|chat|page|queue|dashboard|alerts?)|what windows|what(?:'s| is) open|can you see|do you see|on screen|my screen|my desktop|this window|that window|this page|this tab|this error|this code|this email|this ticket|the ticket|my tickets|open tickets|this message|the message|this chat|the chat|this video|this chart|this image|this form|help me with this)\b/i;
 
 const KNOWN_PORTAL_MENTIONS: [RegExp, string][] = [
-  [/\b(?:halopsa|halo\s*psa|halo)\b/i, "halo"],
+  [/\b(?:halopsa|halo\s*psa|halo|cordon)\b/i, "halo"],
+  [/\b(?:my\s+tickets?|open\s+tickets?|halo\s*tickets?|ticket\s+queue)\b/i, "halo"],
   [/\b(?:it\s*glue|itglue|it\s*clue)\b/i, "it glue"],
   [/\b(?:n-?able|nable|n-?sight|n-?central|enable\s+rmm|in\s+able\s+rmm|rmm)\b/i, "n-able"],
   [/\b(?:connectwise|screenconnect)\b/i, "connectwise"],
@@ -1381,6 +1382,73 @@ const OPEN_WEB_RE =
 
 const OPEN_APP_RE =
   /^(?:please\s+)?(?:open|launch|start)\s+([a-z0-9][a-z0-9 ._-]{1,30})$/i;
+
+/**
+ * Deterministic <150ms parser for direct window/tab switching requests like:
+ * "switch to halo", "go to my halo tab", "pull up outlook", "bring up IT Glue",
+ * "focus teams", "open my gmail tab", "go to my tickets", "switch to cordon".
+ * Returns null for compound tasks ("go to halo and check ticket 444" -> handled by vision/agent
+ * which ALSO auto-switches to Halo first!).
+ */
+export function parseDirectSwitchIntent(rawText: string): string | null {
+  const cleaned = rawText
+    .trim()
+    .replace(/^(?:hey\s+rom[,\s]+|rom[,\s]+|please\s+|can\s+you\s+|could\s+you\s+)/i, "")
+    .replace(/[.?!]+$/, "")
+    .trim();
+  if (cleaned.length < 5 || cleaned.length > 72) return null;
+
+  // Never hijack search/check/read/summarize/write compound requests
+  if (
+    /\b(?:and\s+|then\s+|search\s+|find\s+|check\s+|read\s+|summarize\s+|reply\s+|write\s+|draft\s+|send\s+|click\s+|scroll\s+|type\s+|email\s+from|about\s+|for\s+)\b/i.test(
+      cleaned
+    )
+  ) {
+    return null;
+  }
+
+  const m = cleaned.match(
+    /^(?:switch(?:\s+back)?\s+to|go(?:\s+back)?\s+to|jump\s+to|pull\s+up|bring\s+up|focus(?:\s+on)?|show\s+me|open(?:\s+up)?)\s+(?:my\s+|the\s+|that\s+)?(.+?)(?:\s+(?:tab|window|app|screen|page|tickets?))?$/i
+  );
+  if (!m || !m[1]) return null;
+
+  let target = m[1]
+    .replace(/\b(?:tab|window|app|please|right\s+now|for\s+me)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (target.length < 2 || target.length > 36) return null;
+
+  // Exclude generic non-window phrases ("show me what's on my screen", "open the first one", "switch to it")
+  if (
+    /^(?:this|that|it|here|there|screen|desktop)$/i.test(target) ||
+    /\b(?:first|second|third|cheapest|best|next|previous|notifications?|alerts?|settings?|link|email|message)\b/i.test(
+      target
+    )
+  ) {
+    return null;
+  }
+
+  // If the verb was bare "open" (not switch/go/pull up/focus), only accept it here when they said "tab"/"window" or a known portal/tickets
+  const startedWithOpen = /^open\b/i.test(cleaned);
+  if (
+    startedWithOpen &&
+    !/\b(?:tab|window|tickets?|halo|cordon|it\s*glue|n-?able|gmail|outlook|teams|excel)\b/i.test(
+      cleaned
+    )
+  ) {
+    return null;
+  }
+
+  // Canonicalize ticket/portal aliases
+  if (/\b(?:tickets?|cordon|halopsa|halo\s*psa)\b/i.test(target)) {
+    target = "halo";
+  } else if (/\b(?:it\s*glue|itglue|it\s*clue)\b/i.test(target)) {
+    target = "it glue";
+  } else if (/\b(?:n-?able|nable|enable\s+rmm|rmm)\b/i.test(target)) {
+    target = "n-able";
+  }
+  return target;
+}
 
 export function analyzeUserQuery(rawText: string): QueryAnalysis {
   const text = rawText.trim();
