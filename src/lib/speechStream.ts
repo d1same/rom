@@ -43,10 +43,11 @@ export class StreamingSpeechBuffer {
     }
 
     // If the model produces a long run-on clause without punctuation, speak at a natural comma/clause break
-    if (!this.cancelled && this.buf.length >= 90) {
-      const commaIdx = this.buf.lastIndexOf(", ", 86);
-      const cut = commaIdx >= 36 ? commaIdx + 2 : this.buf.lastIndexOf(" ", 82);
-      if (cut > 24) {
+    // (140 chars keeps normal 1-sentence replies as ONE continuous seamless audio clip without clipping!)
+    if (!this.cancelled && this.buf.length >= 140) {
+      const commaIdx = this.buf.lastIndexOf(", ", 134);
+      const cut = commaIdx >= 56 ? commaIdx + 2 : this.buf.lastIndexOf(" ", 128);
+      if (cut > 36) {
         const chunk = this.buf.slice(0, cut).trim();
         this.buf = this.buf.slice(cut);
         this.emitSentence(chunk);

@@ -818,7 +818,9 @@ fn play_wav_native_synced(app: &AppHandle, ready: ReadyPiperWav, gen_before: u64
 
     if started_ok {
         let started = Instant::now();
-        let target_ms = ready.duration_ms.saturating_add(40) as u128;
+        // Add 240ms audio-device drain buffer so Windows WASAPI/USB/HDMI speakers finish playing
+        // the final word cleanly before advancing to the next queued WAV or ending speaking state!
+        let target_ms = ready.duration_ms.saturating_add(240) as u128;
         while started.elapsed().as_millis() < target_ms {
             if speech_generation().load(Ordering::SeqCst) != gen_before {
                 stop_win32_playsound();

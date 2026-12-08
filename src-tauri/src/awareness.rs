@@ -129,8 +129,10 @@ pub fn match_window_by_hint<'a>(
         ("email", &["outlook", "thunderbird", "gmail"]),
         ("it glue", &["itglue", "it glue"]),
         ("itglue", &["itglue", "it glue"]),
+        ("it clue", &["itglue", "it glue"]),
         ("n-able", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
         ("nable", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
+        ("enable rmm", &["n-able", "nable", "n-sight", "n-central", "rmm"]),
         ("rmm", &["n-able", "nable", "n-sight", "n-central", "ninjaone", "datto", "rmm"]),
         ("halo", &["halopsa", "halo"]),
     ];
@@ -481,10 +483,12 @@ pub fn inspect_desktop_awareness(
         }
     }
 
-    // 2. Check explicit named app / window ("check chrome", "check discord", "amazon", etc.)
+    // 2. Check explicit named app / window ("check chrome", "check discord", "amazon", "halo", etc.)
     if target_rect.is_none() && !hint_str.trim().is_empty() {
         let mut matched_win = match_window_by_hint(&hint_str, &open_windows);
-        // If user named a website not open in a tab title yet (e.g. "amazon"), target their browser window!
+        let mut fallback_to_browser = false;
+        // If user named a website not open as the active tab title yet (e.g. "amazon", "halo"), target their browser window
+        // AND note the mismatch clearly in `inspected_label` so the AI knows immediately if another tab is currently active!
         if matched_win.is_none() {
             let low_hint = hint_str.trim().to_lowercase();
             let looks_like_web = matches!(
@@ -511,9 +515,11 @@ pub fn inspect_desktop_awareness(
                     | "jira"
                     | "itglue"
                     | "it glue"
+                    | "it clue"
                     | "hudu"
                     | "n-able"
                     | "nable"
+                    | "enable rmm"
                     | "n-sight"
                     | "n-central"
                     | "rmm"
@@ -535,10 +541,18 @@ pub fn inspect_desktop_awareness(
             );
             if looks_like_web {
                 matched_win = match_window_by_hint("browser", &open_windows);
+                fallback_to_browser = matched_win.is_some();
             }
         }
         if let Some(win) = matched_win {
-            inspected_label = format!("{} — {} (M{})", win.app_name, win.title, win.monitor_index);
+            inspected_label = if fallback_to_browser {
+                format!(
+                    "{} — {} (M{}) [requested '{}' — not the active tab title; switch tab or inform user if not visible]",
+                    win.app_name, win.title, win.monitor_index, hint_str.trim()
+                )
+            } else {
+                format!("{} — {} (M{})", win.app_name, win.title, win.monitor_index)
+            };
             target_rect = Some((win.x, win.y, win.width, win.height));
             target_app_name = Some(win.app_name.clone());
         }

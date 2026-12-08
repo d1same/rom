@@ -33,7 +33,7 @@ const SKILL_PLAYBOOKS: SkillPlaybook[] = [
     id: "it_documentation",
     label: "IT Documentation & Runbooks",
     trigger:
-      /\b(it\s*glue|itglue|hudu|confluence|sharepoint|runbook|sop|kb\s+article|configuration\s+item|domain\s+tracker|ssl\s+cert)\b/i,
+      /\b(it\s*glue|itglue|it\s*clue|hudu|confluence|sharepoint|runbook|sop|kb\s+article|configuration\s+item|domain\s+tracker|ssl\s+cert)\b/i,
     guidance:
       "SKILL (IT Glue / Documentation): Locate the right client organization first, then use the portal search bar (or '/' shortcut) to open Configurations, Runbooks, Domains, or Contacts. STRICT SECURITY: NEVER read aloud, copy, or repeat passwords, MFA seeds, recovery keys, or API secrets.",
   },
@@ -41,7 +41,7 @@ const SKILL_PLAYBOOKS: SkillPlaybook[] = [
     id: "rmm_monitoring",
     label: "RMM, Endpoint & Cloud Admin",
     trigger:
-      /\b(n-?able|n-?sight|n-?central|rmm|ninjaone|datto\s*rmm|screenconnect|connectwise\s+control|intune|entra|azure\s+ad|m365\s+admin|exchange\s+admin|event\s+viewer|event\s+id|failed\s+backup|offline\s+server|patch\s+management|disk\s+space|check\s+failed|active\s+directory|group\s+policy|gpo)\b/i,
+      /\b(n-?able|n-?sight|n-?central|enable\s+rmm|in\s+able\s+rmm|rmm|ninjaone|datto\s*rmm|screenconnect|connectwise\s+control|intune|entra|azure\s+ad|m365\s+admin|exchange\s+admin|event\s+viewer|event\s+id|failed\s+backup|offline\s+server|patch\s+management|disk\s+space|check\s+failed|active\s+directory|group\s+policy|gpo)\b/i,
     guidance:
       "SKILL (N-able RMM / Endpoint & M365 Admin): Inspect the exact failing check, alert threshold, device name, and timestamp. Use network_check (ping/dns/port) or web_lookup (Windows Event IDs/error codes) for fast read-only verification first. NEVER click Reboot, Restart, Delete, Uninstall, or Run Script without explicit user confirmation.",
   },

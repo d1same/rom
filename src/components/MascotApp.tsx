@@ -143,6 +143,11 @@ export const MascotApp: React.FC = () => {
 
       const safeInput = scanAndRedactSecrets(cleaned).redactedText;
       const s = settingsRef.current;
+      // Briefly show what Whisper heard so the user sees Rom caught their full sentence cleanly!
+      setVoiceNotice(`“${safeInput.slice(0, 34)}${safeInput.length > 34 ? "…" : ""}”`);
+      window.setTimeout(() => {
+        setVoiceNotice((cur) => (cur && cur.startsWith("“") ? null : cur));
+      }, 1800);
 
       // 0. Hands-free voice confirmation for a pending desktop action!
       if (pendingVoiceActionRef.current) {
@@ -196,9 +201,10 @@ export const MascotApp: React.FC = () => {
           ];
           void appendConversationTurn("voice", "user", safeInput).catch(() => {});
           void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          liveSessionRef.current?.setAssistantSpeaking(true);
           setMascotState("speaking");
           setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 900;
+          pendingSpeakUntilRef.current = Date.now() + 1200;
           void speakText(spoken);
         } catch (err) {
           void speakText(err instanceof Error ? err.message : String(err));
@@ -235,9 +241,10 @@ export const MascotApp: React.FC = () => {
           ];
           void appendConversationTurn("voice", "user", safeInput).catch(() => {});
           void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          liveSessionRef.current?.setAssistantSpeaking(true);
           setMascotState("speaking");
           setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 900;
+          pendingSpeakUntilRef.current = Date.now() + 1200;
           void speakText(spoken);
         } catch (err) {
           void speakText(err instanceof Error ? err.message : String(err));
@@ -272,9 +279,10 @@ export const MascotApp: React.FC = () => {
           ];
           void appendConversationTurn("voice", "user", safeInput).catch(() => {});
           void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          liveSessionRef.current?.setAssistantSpeaking(true);
           setMascotState("speaking");
           setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 900;
+          pendingSpeakUntilRef.current = Date.now() + 1200;
           void speakText(spoken);
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
@@ -327,16 +335,18 @@ export const MascotApp: React.FC = () => {
             ];
             void appendConversationTurn("voice", "user", safeInput).catch(() => {});
             void appendConversationTurn("voice", "assistant", finalAns).catch(() => {});
+            liveSessionRef.current?.setAssistantSpeaking(true);
             setMascotState("speaking");
             setVoicePhase("speaking");
-            pendingSpeakUntilRef.current = Date.now() + 900;
+            pendingSpeakUntilRef.current = Date.now() + 1200;
             void speakText(finalAns);
           }
         } catch (err) {
           setVoiceNotice(null);
+          liveSessionRef.current?.setAssistantSpeaking(true);
           setMascotState("speaking");
           setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 900;
+          pendingSpeakUntilRef.current = Date.now() + 1200;
           void speakText(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
@@ -491,6 +501,7 @@ export const MascotApp: React.FC = () => {
             { role: "user", text: safeInput },
             { role: "rom", text: spoken },
           ];
+          liveSessionRef.current?.setAssistantSpeaking(true);
           void speakText(spoken);
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
@@ -538,9 +549,11 @@ export const MascotApp: React.FC = () => {
       const speakFinal = (text: string) => {
         const clean = text.trim();
         if (!clean) return;
+        // Lock mic synchronously BEFORE `finally` releases assistantBusy so Piper's first syllable can NEVER trigger self-cutoff!
+        liveSessionRef.current?.setAssistantSpeaking(true);
         setMascotState("speaking");
         setVoicePhase("speaking");
-        pendingSpeakUntilRef.current = Date.now() + 900;
+        pendingSpeakUntilRef.current = Date.now() + 1200;
         void speakText(clean);
       };
 
@@ -643,6 +656,7 @@ export const MascotApp: React.FC = () => {
                 speechBuf.push(ev.delta);
               }
               if (speechBuf.hasSpoken()) {
+                liveSessionRef.current?.setAssistantSpeaking(true);
                 setMascotState("speaking");
                 setVoicePhase("speaking");
               }
@@ -1114,7 +1128,10 @@ export const MascotApp: React.FC = () => {
               if (!speechBuf.hasSpoken()) {
                 speakFinal(trimmedReply);
               } else {
-                pendingSpeakUntilRef.current = Date.now() + 900;
+                liveSessionRef.current?.setAssistantSpeaking(true);
+                setMascotState("speaking");
+                setVoicePhase("speaking");
+                pendingSpeakUntilRef.current = Date.now() + 1200;
               }
             } else {
               flashNotice("Empty AI reply — try again");

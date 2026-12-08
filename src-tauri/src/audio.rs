@@ -171,7 +171,7 @@ fn ensure_warm_whisper_running(model_key: &str, language_mode: &str) -> Result<b
         "-t".into(),
         threads.to_string(),
         "-ac".into(),
-        "512".into(), // 10.24s audio ctx -> ~6x faster CPU encoder while covering full 10s voice utterances
+        "768".into(), // 15.36s audio ctx -> covers full natural sentences without truncation while staying fast on CPU
         "-bs".into(),
         "1".into(),
         "-bo".into(),
@@ -311,10 +311,12 @@ pub async fn transcribe_wav_via_warm_server(
             .as_bytes(),
         );
         body.extend_from_slice(&raw);
+        let vocab_prompt = "Rom, Halo, HaloPSA, IT Glue, N-able, N-sight, N-central, RMM, Outlook, Teams, Amazon, Mac Mini, Best Buy, PowerShell, Active Directory, Intune, Entra, Jira, SharePoint, ConnectWise, NinjaOne, Excel, Chrome.";
         body.extend_from_slice(
             format!(
-                "\r\n--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{b}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n--{b}--\r\n",
-                b = boundary
+                "\r\n--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{b}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n--{b}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{p}\r\n--{b}--\r\n",
+                b = boundary,
+                p = vocab_prompt
             )
             .as_bytes(),
         );

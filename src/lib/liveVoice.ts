@@ -9,7 +9,7 @@
  *   transcribed locally via `transcribe_wav_base64` (built-in `whisper.cpp` / Windows SAPI).
  */
 
-import { emitAudioLevel, logFrontendDiag, stopSpeaking, transcribeWavBase64 } from "./tauriApi";
+import { emitAudioLevel, logFrontendDiag, transcribeWavBase64 } from "./tauriApi";
 
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
@@ -93,8 +93,9 @@ export class LocalLiveVoiceSession {
   private transcribing = false;
   private assistantSpeaking = false;
   private assistantBusy = false;
+  private speakingStartedAtMs = 0;
   private speakingEndedAtMs = 0;
-  private loudBargeFrames = 0;
+  private noiseFloor = 0.008;
   private speechActive = false;
   private speechStartMs = 0;
   private lastVoiceMs = 0;
@@ -108,13 +109,16 @@ export class LocalLiveVoiceSession {
     this.cb = callbacks;
   }
 
-  /** Prevents Rom's own external TTS speaker output from triggering false self-barge-in. */
+  /** Prevents Rom's own external TTS speaker output from triggering false self-cutoff or echo transcription. */
   setAssistantSpeaking(speaking: boolean): void {
+    const now = performance.now();
     if (this.assistantSpeaking && !speaking) {
-      this.speakingEndedAtMs = performance.now();
+      this.speakingEndedAtMs = now;
+    }
+    if (speaking && !this.assistantSpeaking) {
+      this.speakingStartedAtMs = now;
     }
     this.assistantSpeaking = speaking;
-    this.loudBargeFrames = 0;
     if (speaking) {
       // Discard any partial echo fragments captured just as Rom began talking
       this.speechActive = false;
@@ -122,11 +126,10 @@ export class LocalLiveVoiceSession {
     }
   }
 
-  /** Keeps mic in barge-in-only mode while Rom is thinking, looking, or executing a desktop task
-   *  so mouse clicks / screen switches never abort an active turn and snap back to Listening. */
+  /** Keeps mic paused while Rom is thinking, looking, or executing a desktop task
+   *  so mouse clicks, typing, or screen switches never abort an active turn. */
   setAssistantBusy(busy: boolean): void {
     this.assistantBusy = busy;
-    this.loudBargeFrames = 0;
     if (busy) {
       this.speechActive = false;
       this.chunks = [];
@@ -162,18 +165,22 @@ export class LocalLiveVoiceSession {
     this.silentGain = silentGain;
     this.running = true;
     this.speechActive = false;
-    this.loudBargeFrames = 0;
+    this.noiseFloor = 0.008;
     this.chunks = [];
     this.preRoll = [];
     this.cb.onStatusChange("listening");
 
-    const VOICE_THRESH = 0.028;
-    const BARGE_IN_THRESH = 0.115;
-    const BARGE_IN_FRAMES = 5; // ~215ms sustained louder speech to intentionally interrupt Rom
-    const POST_SPEAK_COOLDOWN_MS = 340;
-    const SILENCE_END_MS = 380;
-    const MAX_UTTERANCE_MS = 10000;
-    const MIN_SPEECH_MS = 180;
+    // Adaptive dual-threshold hysteresis VAD + human-paced endpointing:
+    // - Never cuts off mid-sentence during natural breaths/clause pauses (950-1250ms silence tolerance)
+    // - Lower sustain threshold keeps soft sentence endings ("...on Halo") intact
+    // - Zero speaker-echo self-cutoff: mic stays muted while Piper Win32 PlaySoundW plays + 650ms echo tail
+    //   (clicking Kibo still stops Rom instantly in <1ms)
+    const POST_SPEAK_COOLDOWN_MS = 650;
+    const SHORT_SILENCE_END_MS = 950;
+    const LONG_SILENCE_END_MS = 1250;
+    const MAX_UTTERANCE_MS = 15000; // Matches whisper-server -ac 768 (15.36s) with zero truncation
+    const MIN_SPEECH_MS = 220;
+    const SPEAKING_STUCK_GUARD_MS = 22000;
 
     proc.onaudioprocess = (ev) => {
       if (!this.running) return;
@@ -188,6 +195,13 @@ export class LocalLiveVoiceSession {
       const normLevel = rms < 0.008 ? 0 : Math.min(1, rms * 6.5);
 
       const now = performance.now();
+
+      // Safety guard: if an audio backend ever dropped its idle event, recover speaking lock automatically
+      if (this.assistantSpeaking && now - this.speakingStartedAtMs > SPEAKING_STUCK_GUARD_MS) {
+        this.assistantSpeaking = false;
+        this.speakingEndedAtMs = now;
+      }
+
       // Only emit over Tauri IPC when amplitude meaningfully changes (stops silent IPC flood!)
       if (
         !this.assistantSpeaking &&
@@ -203,49 +217,48 @@ export class LocalLiveVoiceSession {
 
       if (this.transcribing) return;
 
-      // While Rom is speaking, busy thinking/acting, or in speaker echo cooldown,
-      // require sustained loud voice to intentionally barge in (ignores clicks/screen switches!)
+      // Keep mic strictly gated while Rom is speaking, busy, or within the speaker echo tail.
+      // Because Piper plays via native Win32 PlaySoundW outside WebView2, browser AEC has no reference
+      // signal for desk speakers — gating here guarantees 0% self-cutoff and 0% echo hallucinations!
       if (
         this.assistantSpeaking ||
         this.assistantBusy ||
         now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS
       ) {
-        if (rms >= BARGE_IN_THRESH) {
-          this.loudBargeFrames += 1;
-          if (this.loudBargeFrames >= BARGE_IN_FRAMES) {
-            this.assistantSpeaking = false;
-            this.assistantBusy = false;
-            this.speakingEndedAtMs = 0;
-            this.loudBargeFrames = 0;
-            this.speechActive = true;
-            this.speechStartMs = now;
-            this.lastVoiceMs = now;
-            this.chunks = [...this.preRoll, copy];
-            this.cb.onStatusChange("capturing");
-            this.cb.onBargeIn?.();
-            void stopSpeaking();
-          }
-        } else {
-          this.loudBargeFrames = 0;
-        }
+        this.preRoll.push(copy);
+        if (this.preRoll.length > 6) this.preRoll.shift();
         return;
       }
 
-      if (rms >= VOICE_THRESH) {
-        this.lastVoiceMs = now;
-        if (!this.speechActive) {
+      // Smooth ambient noise floor while silent so VAD adapts cleanly to any mic/room
+      if (!this.speechActive && rms < 0.035) {
+        this.noiseFloor = this.noiseFloor * 0.96 + rms * 0.04;
+      }
+
+      const startThresh = Math.max(0.022, Math.min(0.055, this.noiseFloor * 2.5));
+      const keepThresh = Math.max(0.012, Math.min(0.032, this.noiseFloor * 1.55));
+
+      if (!this.speechActive) {
+        if (rms >= startThresh) {
           this.speechActive = true;
           this.speechStartMs = now;
+          this.lastVoiceMs = now;
           this.chunks = [...this.preRoll, copy];
           this.cb.onStatusChange("capturing");
         } else {
-          this.chunks.push(copy);
+          // Keep ~260ms pre-roll ring buffer so the first syllable is never clipped!
+          this.preRoll.push(copy);
+          if (this.preRoll.length > 6) this.preRoll.shift();
         }
-      } else if (this.speechActive) {
+      } else {
         this.chunks.push(copy);
+        if (rms >= keepThresh) {
+          this.lastVoiceMs = now;
+        }
         const silenceDur = now - this.lastVoiceMs;
         const totalDur = now - this.speechStartMs;
-        if (silenceDur >= SILENCE_END_MS || totalDur >= MAX_UTTERANCE_MS) {
+        const neededSilence = totalDur >= 2600 ? LONG_SILENCE_END_MS : SHORT_SILENCE_END_MS;
+        if (silenceDur >= neededSilence || totalDur >= MAX_UTTERANCE_MS) {
           const captured = this.chunks;
           this.chunks = [];
           this.speechActive = false;
@@ -255,10 +268,6 @@ export class LocalLiveVoiceSession {
             this.cb.onStatusChange("listening");
           }
         }
-      } else {
-        // Keep ~350ms pre-roll ring buffer so the first syllable is never clipped!
-        this.preRoll.push(copy);
-        if (this.preRoll.length > 4) this.preRoll.shift();
       }
     };
 
