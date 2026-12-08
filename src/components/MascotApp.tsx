@@ -18,6 +18,7 @@ import {
   createClassicOutlookDraft,
   evaluateMath,
   executeDesktopAction,
+  focusAppOrTab,
   getActiveAlertCount,
   getCoreMemoryBlock,
   getSecondBrainContext,
@@ -26,11 +27,13 @@ import {
   inspectDesktopAwareness,
   isTauriRuntime,
   launchAppOrTool,
+  listInstalledApps,
   listRadarItems,
   loadRecentConversationTurns,
   logFrontendDiag,
   onRomEvent,
   openExternalUrl,
+  openMailtoDraft,
   readClassicOutlookCalendar,
   readClassicOutlookEmails,
   recallMemories,
@@ -38,6 +41,7 @@ import {
   runSafeNetDiag,
   saveMascotPosition,
   searchClassicOutlookEmails,
+  searchNewOutlookEmails,
   setMascotState as setBackendMascotState,
   showScreenOverlay,
   speakText,
@@ -107,6 +111,11 @@ export const MascotApp: React.FC = () => {
     thenType?: string;
     summary: string;
   } | null>(null);
+  const pendingVoiceDraftRef = useRef<
+    | { kind: "outlook_draft"; to: string; subject: string; body: string }
+    | { kind: "screen_write"; goal: string; targetApp?: string }
+    | null
+  >(null);
   const replyingRef = useRef(false);
   const pendingSpeakUntilRef = useRef(0);
   const cancelAgentRef = useRef(false);
@@ -148,6 +157,86 @@ export const MascotApp: React.FC = () => {
       window.setTimeout(() => {
         setVoiceNotice((cur) => (cur && cur.startsWith("“") ? null : cur));
       }, 1800);
+
+      // 00. Hands-free voice confirmation for a pending email draft or outbound screen write!
+      if (pendingVoiceDraftRef.current) {
+        const lowResp = safeInput.toLowerCase();
+        if (/^(?:yes|yeah|yep|sure|ok(?:ay)?|do it|go ahead|confirm|draft it|put it in|open it|proceed)\b/.test(lowResp)) {
+          const pending = pendingVoiceDraftRef.current;
+          pendingVoiceDraftRef.current = null;
+          try {
+            if (pending.kind === "outlook_draft") {
+              try {
+                await createClassicOutlookDraft({
+                  to: pending.to || null,
+                  subject: pending.subject || null,
+                  body: pending.body || "Hi,\n\n",
+                });
+              } catch {
+                await openMailtoDraft({
+                  to: pending.to || null,
+                  subject: pending.subject || null,
+                  body: pending.body || "Hi,\n\n",
+                });
+              }
+              const spoken = `Draft opened${pending.to ? ` for ${pending.to}` : ""} — review before sending.`;
+              liveSessionRef.current?.setAssistantSpeaking(true);
+              setMascotState("speaking");
+              setVoicePhase("speaking");
+              pendingSpeakUntilRef.current = Date.now() + 1200;
+              void speakText(spoken);
+            } else {
+              cancelAgentRef.current = false;
+              setVoicePhase("looking");
+              setMascotState("scanning");
+              const recentHist = voiceHistoryRef.current.slice(-6).map((t) => ({
+                role: (t.role === "user" ? "user" : "assistant") as "user" | "assistant",
+                content: t.text,
+              }));
+              const result = await runDesktopAgentTask({
+                goal: pending.goal,
+                allowActions: s.allowActions,
+                spokenStyle: true,
+                activeSession: activeSessionRef.current,
+                recentHistory: recentHist,
+                onProgress: (stepText) => {
+                  setVoiceNotice(stepText.slice(0, 38));
+                  setVoicePhase("looking");
+                  setMascotState("scanning");
+                },
+                isCancelled: () => cancelAgentRef.current,
+              });
+              setVoiceNotice(null);
+              const ans = result.answer.trim() || "Drafted on screen — review before sending.";
+              liveSessionRef.current?.setAssistantSpeaking(true);
+              setMascotState("speaking");
+              setVoicePhase("speaking");
+              pendingSpeakUntilRef.current = Date.now() + 1200;
+              void speakText(ans);
+            }
+          } catch (err) {
+            liveSessionRef.current?.setAssistantSpeaking(true);
+            void speakText(err instanceof Error ? err.message : String(err));
+          } finally {
+            replyingRef.current = false;
+            liveSessionRef.current?.setAssistantBusy(false);
+          }
+          return;
+        }
+        if (/^(?:no|nope|cancel|stop|never mind|don't|skip)\b/.test(lowResp)) {
+          pendingVoiceDraftRef.current = null;
+          liveSessionRef.current?.setAssistantSpeaking(true);
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 900;
+          void speakText("Cancelled.");
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+          return;
+        }
+        // User gave a new command instead of confirming -> clear stale pending draft
+        pendingVoiceDraftRef.current = null;
+      }
 
       // 0. Hands-free voice confirmation for a pending desktop action!
       if (pendingVoiceActionRef.current) {
@@ -255,6 +344,53 @@ export const MascotApp: React.FC = () => {
         return;
       }
 
+      // Installed-apps awareness ("what apps do I have?", "do I have Slack installed?")
+      const hasAppCheck = lowClean.match(
+        /^(?:hey rom\s+)?(?:do i have|is)\s+(.+?)\s+(?:installed|on (?:my|this) (?:pc|computer|laptop))[\s?]*$/i
+      );
+      if (
+        hasAppCheck ||
+        /\b(?:what|which|list|show)\s+(?:all\s+)?(?:the\s+)?apps?\s+(?:do i have|are installed|on (?:my|this) (?:pc|computer|laptop))\b/i.test(
+          lowClean
+        )
+      ) {
+        try {
+          const apps = await listInstalledApps();
+          let spoken: string;
+          if (hasAppCheck && hasAppCheck[1]) {
+            const needle = hasAppCheck[1].trim().toLowerCase();
+            const matches = apps.filter((a) => a.toLowerCase().includes(needle));
+            spoken =
+              matches.length > 0
+                ? `Yes, I see ${matches.slice(0, 3).join(", ")} installed. Want me to open ${matches[0]}?`
+                : `I didn't see ${hasAppCheck[1].trim()} in your Start Menu apps.`;
+          } else {
+            spoken =
+              apps.length > 0
+                ? `I can see ${apps.length} apps on your PC, including ${apps.slice(0, 6).join(", ")}. Tell me any app name to open or switch to it.`
+                : "I couldn't read any Start Menu apps right now.";
+          }
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          liveSessionRef.current?.setAssistantSpeaking(true);
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 1200;
+          void speakText(spoken);
+        } catch (err) {
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+        }
+        return;
+      }
+
       // 0. API/URL-first instant direct website search ("search for mac mini on amazon", "search youtube for ...")
       // Deterministic <200ms execution — opens exact search results URL with ZERO risk of clicking browser favorites!
       const directSearch = parseDirectSiteSearch(safeInput);
@@ -293,7 +429,33 @@ export const MascotApp: React.FC = () => {
       }
 
       // 1. Multi-step visual desktop agent (scroll & read tickets/pages, click & type replies)
+      // Read/check/scroll tasks run immediately; outbound write/reply tasks confirm with the user first!
       if (detectMultiStepTask(safeInput)) {
+        const isOutboundWrite =
+          /\b(?:reply|respond|write\s+back|type\s+(?:a\s+|this\s+|the\s+|my\s+)?(?:reply|response|message|email|comment|note)|send\s+(?:a\s+)?(?:reply|response|message|email)|tell\s+(?:him|her|them|the\s+client|the\s+user))\b/i.test(
+            safeInput
+          );
+        if (isOutboundWrite) {
+          pendingVoiceDraftRef.current = {
+            kind: "screen_write",
+            goal: safeInput,
+            targetApp: activeSessionRef.current?.targetApp,
+          };
+          const ask = "Ready to draft that reply on screen — say yes to go ahead, or cancel.";
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: ask },
+          ];
+          liveSessionRef.current?.setAssistantSpeaking(true);
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 1200;
+          void speakText(ask);
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+          return;
+        }
         cancelAgentRef.current = false;
         setVoicePhase("looking");
         setMascotState("scanning");
@@ -762,50 +924,131 @@ export const MascotApp: React.FC = () => {
               targetApp && !rawGoal.toLowerCase().includes(targetApp.toLowerCase())
                 ? `${rawGoal} on ${targetApp}`
                 : rawGoal;
-            cancelAgentRef.current = false;
-            setVoicePhase("looking");
-            setMascotState("scanning");
-            const result = await runDesktopAgentTask({
-              goal: fullGoal,
-              allowActions: s.allowActions,
-              spokenStyle: true,
-              activeSession: activeSessionRef.current,
-              recentHistory: historyMsgs.slice(-6),
-              onProgress: (stepText) => {
-                setVoiceNotice(stepText.slice(0, 38));
-                setVoicePhase("looking");
-                setMascotState("scanning");
-              },
-              isCancelled: () => cancelAgentRef.current,
-            });
+            // Confirm before any outbound write/reply/send on screen (reading/checking/switching stays instant!)
+            const isOutboundWrite =
+              /\b(?:reply|respond|write|draft|type\s+(?:a\s+|this\s+|the\s+|my\s+)?(?:reply|response|message|email|comment|note)|send\s+(?:a\s+)?(?:reply|response|message|email))\b/i.test(
+                `${safeInput} ${rawGoal}`
+              );
+            if (isOutboundWrite) {
+              pendingVoiceDraftRef.current = {
+                kind: "screen_write",
+                goal: fullGoal,
+                targetApp: targetApp || undefined,
+              };
+              const ask = `Ready to draft that${targetApp ? ` in ${targetApp}` : " on screen"} — say yes to go ahead, or cancel.`;
+              recordVoicePair(safeInput, ask);
+              speakFinal(ask);
+            } else {
+              cancelAgentRef.current = false;
+              setVoicePhase("looking");
+              setMascotState("scanning");
+              const result = await runDesktopAgentTask({
+                goal: fullGoal,
+                allowActions: s.allowActions,
+                spokenStyle: true,
+                activeSession: activeSessionRef.current,
+                recentHistory: historyMsgs.slice(-6),
+                onProgress: (stepText) => {
+                  setVoiceNotice(stepText.slice(0, 38));
+                  setVoicePhase("looking");
+                  setMascotState("scanning");
+                },
+                isCancelled: () => cancelAgentRef.current,
+              });
+              setVoiceNotice(null);
+              if (!result.cancelled && result.answer.trim()) {
+                activeSessionRef.current = {
+                  kind: "desktop_task",
+                  site: activeSessionRef.current?.site,
+                  query: activeSessionRef.current?.query,
+                  url: activeSessionRef.current?.url,
+                  targetApp: result.targetApp || targetApp || activeSessionRef.current?.targetApp,
+                  lastSummary: result.answer.trim(),
+                  updatedAt: Date.now(),
+                };
+                recordVoicePair(safeInput, result.answer.trim());
+                speakFinal(result.answer.trim());
+              }
+            }
+          } else if (primaryTool.name === "switch_to_app_or_tab") {
+            const target = String(args.target || "").trim();
+            setVoiceNotice(`Switching to ${target}...`);
+            const switched = target ? await focusAppOrTab(target).catch(() => null) : null;
             setVoiceNotice(null);
-            if (!result.cancelled && result.answer.trim()) {
+            if (switched) {
+              const spoken = `Switched to ${target}.`;
               activeSessionRef.current = {
                 kind: "desktop_task",
-                site: activeSessionRef.current?.site,
-                query: activeSessionRef.current?.query,
-                url: activeSessionRef.current?.url,
-                targetApp: result.targetApp || targetApp || activeSessionRef.current?.targetApp,
-                lastSummary: result.answer.trim(),
+                site: target,
+                targetApp: target.toLowerCase(),
+                lastSummary: `Focused ${switched}`,
                 updatedAt: Date.now(),
               };
-              recordVoicePair(safeInput, result.answer.trim());
-              speakFinal(result.answer.trim());
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
+            } else if (target.toLowerCase().includes("gmail")) {
+              await openExternalUrl("https://mail.google.com/");
+              const spoken = "Opened Gmail in your browser.";
+              activeSessionRef.current = {
+                kind: "desktop_task",
+                site: "Gmail",
+                targetApp: "gmail",
+                lastSummary: spoken,
+                updatedAt: Date.now(),
+              };
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
+            } else {
+              const launched = await launchAppOrTool(target).catch(() => null);
+              const spoken = launched?.launched
+                ? `Opening ${launched.target}.`
+                : `I couldn't find an open ${target} window or browser tab.`;
+              recordVoicePair(safeInput, spoken);
+              speakFinal(spoken);
             }
           } else if (primaryTool.name === "check_outlook") {
             const mode = String(args.mode || "unread_emails").trim();
+            // If user specifically asked about Gmail, route straight to Gmail in browser instead of Outlook!
+            if (/\bgmail\b/i.test(safeInput)) {
+              const q = typeof args.query === "string" ? args.query.trim() : "";
+              if (mode === "search_emails" && q) {
+                const target = await buildSiteSearchUrl("gmail", q);
+                await openExternalUrl(target.url);
+                const spoken = `Searching Gmail for ${target.query}.`;
+                activeSessionRef.current = {
+                  kind: "site_search",
+                  site: "Gmail",
+                  query: target.query,
+                  url: target.url,
+                  targetApp: "gmail",
+                  lastSummary: spoken,
+                  updatedAt: Date.now(),
+                };
+                recordVoicePair(safeInput, spoken);
+                speakFinal(spoken);
+              } else {
+                const switched = await focusAppOrTab("gmail").catch(() => null);
+                if (!switched) await openExternalUrl("https://mail.google.com/");
+                const spoken = switched ? "Switched to Gmail." : "Opened Gmail in your browser.";
+                recordVoicePair(safeInput, spoken);
+                speakFinal(spoken);
+              }
+            } else {
             setVoiceNotice("Checking Outlook...");
             try {
               if (mode === "create_draft") {
                 const to = typeof args.to === "string" ? args.to.trim() : "";
                 const subject = typeof args.subject === "string" ? args.subject.trim() : "Follow-up";
                 const body = typeof args.body === "string" ? args.body.trim() : "";
-                await createClassicOutlookDraft({
-                  to: to || null,
-                  subject: subject || null,
+                // Confirm BEFORE opening/writing any email draft!
+                pendingVoiceDraftRef.current = {
+                  kind: "outlook_draft",
+                  to,
+                  subject,
                   body: body || "Hi,\n\n",
-                });
-                const spoken = `Draft ready in Outlook${to ? ` for ${to}` : ""} — review before sending.`;
+                };
+                const preview = body.replace(/\s+/g, " ").trim().slice(0, 95);
+                const spoken = `I prepared a draft${to ? ` to ${to}` : ""}${subject ? ` about ${subject}` : ""}${preview ? `: ${preview}` : ""}. Say yes to open it in Outlook, or cancel.`;
                 activeSessionRef.current = {
                   kind: "desktop_task",
                   targetApp: "outlook",
@@ -815,7 +1058,32 @@ export const MascotApp: React.FC = () => {
                 recordVoicePair(safeInput, spoken);
                 speakFinal(spoken);
               } else if (mode === "today_calendar") {
-                const events = await withTimeout(readClassicOutlookCalendar(2), 5500, []);
+                let events: Awaited<ReturnType<typeof readClassicOutlookCalendar>> = [];
+                try {
+                  events = await withTimeout(readClassicOutlookCalendar(2), 5500, []);
+                } catch {
+                  events = [];
+                }
+                if (events.length === 0) {
+                  // Fallback for New Outlook (olk.exe): bring Outlook to front and inspect screen
+                  const focused = await focusAppOrTab("outlook").catch(() => null);
+                  if (focused && focused.toLowerCase().includes("olk")) {
+                    const freshAw = await withTimeout(inspectDesktopAwareness("outlook", true), 5000, null);
+                    const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
+                    const synth = await askOllamaStream({
+                      requestId: `orb-cal-new-${Date.now()}`,
+                      systemPrompt:
+                        "Summarize any calendar meetings visible in Outlook in 1 to 2 short spoken sentences. If Outlook is showing Mail instead of Calendar, say so briefly.",
+                      userPrompt: `Question: ${safeInput}`,
+                      imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
+                    });
+                    const ans = synth.trim() || "Switched to Outlook — open the Calendar view and ask me again.";
+                    recordVoicePair(safeInput, ans);
+                    speakFinal(ans);
+                    setVoiceNotice(null);
+                    return;
+                  }
+                }
                 const calText =
                   events.length > 0
                     ? events
@@ -840,10 +1108,50 @@ export const MascotApp: React.FC = () => {
                 speakFinal(ans);
               } else {
                 const q = typeof args.query === "string" ? args.query.trim() : "";
-                const emails =
-                  mode === "search_emails" && q
-                    ? await withTimeout(searchClassicOutlookEmails(q, 5), 6000, [])
-                    : await withTimeout(readClassicOutlookEmails(6, true), 6000, []);
+                let classicOk = true;
+                let emails: Awaited<ReturnType<typeof readClassicOutlookEmails>> = [];
+                try {
+                  emails =
+                    mode === "search_emails" && q
+                      ? await withTimeout(searchClassicOutlookEmails(q, 5), 6000, [])
+                      : await withTimeout(readClassicOutlookEmails(6, true), 6000, []);
+                } catch {
+                  classicOk = false;
+                }
+
+                // Seamless New Outlook (olk.exe) fallback when Classic Outlook COM isn't running!
+                if (!classicOk) {
+                  if (mode === "search_emails" && q) {
+                    setVoiceNotice(`Searching Outlook for ${q.slice(0, 18)}...`);
+                    await searchNewOutlookEmails(q).catch(() => {});
+                    await new Promise((r) => setTimeout(r, 950));
+                  } else {
+                    await focusAppOrTab("outlook").catch(() => {});
+                    await new Promise((r) => setTimeout(r, 250));
+                  }
+                  const freshAw = await withTimeout(inspectDesktopAwareness("outlook", true), 5500, null);
+                  const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
+                  const synth = await askOllamaStream({
+                    requestId: `orb-mail-new-${Date.now()}`,
+                    systemPrompt:
+                      "Summarize the emails visible on screen in Outlook in 1 to 2 crisp spoken sentences (sender and key topic). Plain text only, no fluff.",
+                    userPrompt: `User asked: ${safeInput}`,
+                    imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
+                  });
+                  const ans = synth.trim() || "Switched to Outlook so you can see those emails.";
+                  activeSessionRef.current = {
+                    kind: "desktop_task",
+                    targetApp: "outlook",
+                    query: q || undefined,
+                    lastSummary: ans,
+                    updatedAt: Date.now(),
+                  };
+                  recordVoicePair(safeInput, ans);
+                  speakFinal(ans);
+                  setVoiceNotice(null);
+                  return;
+                }
+
                 const mailText =
                   emails.length > 0
                     ? emails
@@ -875,9 +1183,10 @@ export const MascotApp: React.FC = () => {
               }
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
-              speakFinal(`Couldn't reach Classic Outlook: ${errMsg}`);
+              speakFinal(`Couldn't reach Outlook right now: ${errMsg}`);
             } finally {
               setVoiceNotice(null);
+            }
             }
           } else if (primaryTool.name === "network_check") {
             const rawKind = String(args.kind || "ping").trim().toLowerCase();

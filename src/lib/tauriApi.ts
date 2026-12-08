@@ -553,6 +553,29 @@ export function recordExecutionTrace(params: {
   }).catch(() => {});
 }
 
+export async function focusAppOrTab(target: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("focus_app_or_tab", { target });
+}
+
+export async function searchNewOutlookEmails(query: string): Promise<string> {
+  if (!isTauriRuntime()) return "Searched New Outlook";
+  return invoke<string>("search_new_outlook_emails", { query });
+}
+
+export async function openMailtoDraft(params: {
+  to?: string | null;
+  subject?: string | null;
+  body: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) return "Opened draft";
+  return invoke<string>("open_mailto_draft", {
+    to: params.to ?? null,
+    subject: params.subject ?? null,
+    body: params.body,
+  });
+}
+
 export async function appendConversationTurn(
   channel: string,
   role: "user" | "assistant",
@@ -970,6 +993,11 @@ export async function webSearch(query: string, maxResults = 5): Promise<WebSearc
 
 export async function launchAppOrTool(query: string): Promise<LaunchResult> {
   return invoke<LaunchResult>("launch_app_or_tool", { query });
+}
+
+export async function listInstalledApps(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("list_installed_apps");
 }
 
 export async function controlTeamsCall(

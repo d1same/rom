@@ -447,13 +447,6 @@ pub fn inspect_desktop_awareness(
 
     let cursor_monitor_index = find_monitor_for_point(&monitors, cursor_x, cursor_y);
 
-    #[cfg(target_os = "windows")]
-    let (open_windows, window_under_cursor, active_window, cursor_on_rom) =
-        enumerate_desktop_windows(&monitors, cursor_x, cursor_y);
-    #[cfg(not(target_os = "windows"))]
-    let (open_windows, window_under_cursor, active_window, cursor_on_rom) =
-        (Vec::new(), None, None, false);
-
     let raw_hint = target_hint.unwrap_or_default();
     let trimmed_hint = raw_hint.trim();
     let (agent_fast_mode, hint_str) = if let Some(rest) = trimmed_hint.strip_prefix("__agent__:") {
@@ -463,6 +456,24 @@ pub fn inspect_desktop_awareness(
     } else {
         (false, raw_hint)
     };
+
+    // Smart window & browser-tab auto-switch: if the user asked to check a specific app or web portal
+    // (e.g. "halo", "it glue", "n-able", "outlook", "gmail") and it's buried behind other windows
+    // or sitting in a background browser tab, bring that exact window/tab to front BEFORE capturing!
+    if include_vision
+        && !hint_str.trim().is_empty()
+        && parse_monitor_hint(&hint_str, &monitors).is_none()
+    {
+        let _ = uia::focus_window_or_browser_tab(&hint_str);
+    }
+
+    #[cfg(target_os = "windows")]
+    let (open_windows, window_under_cursor, active_window, cursor_on_rom) =
+        enumerate_desktop_windows(&monitors, cursor_x, cursor_y);
+    #[cfg(not(target_os = "windows"))]
+    let (open_windows, window_under_cursor, active_window, cursor_on_rom) =
+        (Vec::new(), None, None, false);
+
     let mut privacy_blocked = false;
     let mut inspected_label = String::new();
     let mut target_rect: Option<(i32, i32, i32, i32)> = None;

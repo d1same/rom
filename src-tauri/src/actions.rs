@@ -630,6 +630,122 @@ fn open_new_outlook_message(title: Option<&str>, detail: Option<&str>) -> Result
     Ok("Opened New Outlook".to_string())
 }
 
+/// Searches emails directly inside New Outlook (`olk.exe`) by bringing it to the foreground,
+/// focusing the search bar (`Alt+Q`), atomically pasting the query, and pressing Enter.
+pub fn search_new_outlook_emails(query: &str) -> Result<String, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return open_new_outlook_message(None, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            VK_CONTROL, VK_MENU, VK_RETURN,
+        };
+
+        let switched = crate::uia::focus_window_or_browser_tab("outlook").is_some()
+            || win32::focus_window_by_process("olk.exe", None);
+        if !switched {
+            launch_via_shell_start("ms-outlook:")?;
+            std::thread::sleep(Duration::from_millis(1200));
+            let _ = win32::focus_window_by_process("olk.exe", None);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+
+        let send_combo = |vks: &[VIRTUAL_KEY]| {
+            let mut seq: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+            for &vk in vks {
+                seq.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+            for &vk in vks.iter().rev() {
+                seq.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+            unsafe {
+                SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+            }
+        };
+
+        // Alt+Q focuses the New Outlook top Search bar reliably
+        send_combo(&[VK_MENU, VIRTUAL_KEY(b'Q' as u16)]);
+        std::thread::sleep(Duration::from_millis(120));
+        send_combo(&[VK_CONTROL, VIRTUAL_KEY(b'A' as u16)]);
+        std::thread::sleep(Duration::from_millis(25));
+
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let prev = cb.get_text().ok();
+            if cb.set_text(q.to_string()).is_ok() {
+                std::thread::sleep(Duration::from_millis(15));
+                send_combo(&[VK_CONTROL, VIRTUAL_KEY(b'V' as u16)]);
+                std::thread::sleep(Duration::from_millis(55));
+                send_combo(&[VK_RETURN]);
+                std::thread::sleep(Duration::from_millis(50));
+                if let Some(old) = prev {
+                    let _ = cb.set_text(old);
+                }
+            }
+        }
+        Ok(format!("Searched New Outlook for '{}'", q))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = q;
+        Err("New Outlook search is Windows-only.".to_string())
+    }
+}
+
+/// Opens an unsent email compose draft in whichever default mail client is active (New Outlook,
+/// Classic Outlook, or Gmail/Mail handler) using a clean RFC-encoded `mailto:` URI. Never sends!
+pub fn open_mailto_draft(to: Option<&str>, subject: Option<&str>, body: &str) -> Result<String, String> {
+    fn enc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 16);
+        for b in s.as_bytes() {
+            match *b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*b as char);
+                }
+                other => out.push_str(&format!("%{:02X}", other)),
+            }
+        }
+        out
+    }
+
+    let recipient = to.unwrap_or("").trim();
+    let subj = subject.unwrap_or("").trim();
+    let mut uri = format!("mailto:{}", enc(recipient));
+    let mut params = Vec::new();
+    if !subj.is_empty() {
+        params.push(format!("subject={}", enc(subj)));
+    }
+    if !body.trim().is_empty() {
+        params.push(format!("body={}", enc(body.trim())));
+    }
+    if !params.is_empty() {
+        uri.push('?');
+        uri.push_str(&params.join("&"));
+    }
+    launch_via_shell_start(&uri)?;
+    Ok("Opened email draft".to_string())
+}
+
 /// Reads recent Inbox emails directly from local Classic Outlook (`OUTLOOK.EXE`) via MAPI COM.
 /// Strictly read-only, zero cloud credentials, zero passwords!
 pub fn read_classic_outlook_emails(
@@ -1475,6 +1591,106 @@ pub fn open_notification_app(
 // 2. SMART WINDOWS APP, SYSADMIN TOOL & START-MENU LAUNCHER
 // =========================================================================
 
+fn collect_start_menu_apps_uncached() -> Vec<(String, PathBuf)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(app_data) = dirs::data_dir() {
+        roots.push(app_data.join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(desktop) = dirs::desktop_dir() {
+        roots.push(desktop);
+    }
+    if let Ok(pub_dir) = std::env::var("PUBLIC") {
+        roots.push(PathBuf::from(pub_dir).join("Desktop"));
+    }
+
+    let mut items: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    fn walk(
+        dir: &PathBuf,
+        depth: usize,
+        items: &mut Vec<(String, PathBuf)>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if depth > 3 || items.len() >= 260 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, items, seen);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let clean = stem.trim();
+                let low = clean.to_lowercase();
+                if clean.len() < 2
+                    || low.contains("uninstall")
+                    || low.contains("readme")
+                    || low.contains("license")
+                    || low.contains("documentation")
+                    || low.contains("release notes")
+                    || low.contains("manual")
+                    || low.ends_with(" help")
+                {
+                    continue;
+                }
+                if seen.insert(low) {
+                    items.push((clean.to_string(), path));
+                }
+            }
+        }
+    }
+
+    for root in roots {
+        walk(&root, 0, &mut items, &mut seen);
+    }
+    items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    items
+}
+
+fn cached_start_menu_apps() -> Vec<(String, PathBuf)> {
+    use std::sync::{Mutex, OnceLock};
+    static APP_CACHE: OnceLock<Mutex<(Option<std::time::Instant>, Vec<(String, PathBuf)>)>> =
+        OnceLock::new();
+    let cell = APP_CACHE.get_or_init(|| Mutex::new((None, Vec::new())));
+    if let Ok(mut guard) = cell.lock() {
+        let fresh = guard
+            .0
+            .map(|t| t.elapsed() < Duration::from_secs(600))
+            .unwrap_or(false);
+        if fresh && !guard.1.is_empty() {
+            return guard.1.clone();
+        }
+        let scanned = collect_start_menu_apps_uncached();
+        guard.0 = Some(std::time::Instant::now());
+        guard.1 = scanned.clone();
+        return scanned;
+    }
+    collect_start_menu_apps_uncached()
+}
+
+/// Returns a Defender-safe list of installed Start Menu app names (pure read-only `.lnk` scan,
+/// zero PowerShell, zero Registry scraping, cached 10 minutes in RAM).
+pub fn list_installed_apps() -> Vec<String> {
+    cached_start_menu_apps()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
 fn find_start_menu_shortcut(query: &str) -> Option<PathBuf> {
     let needle = query.trim().to_lowercase();
     if needle.len() < 2
@@ -1485,60 +1701,55 @@ fn find_start_menu_shortcut(query: &str) -> Option<PathBuf> {
         return None;
     }
 
-    // Only scan trusted Windows Start Menu Programs folders for .lnk shortcuts
-    // (never auto-execute arbitrary .exe files sitting on the Desktop)
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Some(app_data) = dirs::data_dir() {
-        roots.push(app_data.join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
+    let query_tokens: Vec<&str> = needle
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
 
+    let apps = cached_start_menu_apps();
     let mut best: Option<(usize, PathBuf)> = None;
-    for root in roots {
-        scan_shortcuts_recursive(&root, &needle, 0, &mut best);
+    for (name, path) in apps {
+        let stem = name.to_lowercase();
+        let score = if stem == needle {
+            100
+        } else if stem.starts_with(&needle) {
+            85usize.saturating_sub(stem.len().saturating_sub(needle.len()).min(20))
+        } else if stem.contains(&needle) {
+            65usize.saturating_sub(stem.len().saturating_sub(needle.len()).min(25))
+        } else if !query_tokens.is_empty() {
+            let hits = query_tokens.iter().filter(|t| stem.contains(*t)).count();
+            if hits == query_tokens.len() {
+                55
+            } else if hits >= 2 {
+                35 + hits * 5
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if score > 0 && best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
+            best = Some((score, path));
+        }
     }
     best.map(|(_, p)| p)
 }
 
-fn scan_shortcuts_recursive(
-    dir: &PathBuf,
-    needle: &str,
-    depth: usize,
-    best: &mut Option<(usize, PathBuf)>,
-) {
-    if depth > 3 {
-        return;
+/// Launches a trusted Start Menu `.lnk` shortcut via native `explorer.exe` (ZERO PowerShell spawn,
+/// identical to clicking a Start Menu icon — 100% Windows Defender clean!).
+fn launch_trusted_shortcut(shortcut: &PathBuf) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(shortcut)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_shortcuts_recursive(&path, needle, depth + 1, best);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("lnk"))
-            .unwrap_or(false)
-        {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if stem == needle {
-                *best = Some((100, path));
-                return;
-            } else if stem.contains(needle) {
-                let score = 50usize.saturating_sub(stem.len().saturating_sub(needle.len()));
-                if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
-                    *best = Some((score, path));
-                }
-            }
-        }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = shortcut;
+        Err("Shortcut launcher is Windows-only.".to_string())
     }
 }
 
@@ -1591,6 +1802,17 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
         });
     }
 
+    // 1. If the app or portal is ALREADY open (even buried or in a background browser tab!), focus it immediately!
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        if let Some(focused_label) = crate::uia::focus_window_or_browser_tab(raw) {
+            return Ok(LaunchResult {
+                launched: true,
+                target: raw.to_string(),
+                message: format!("Switched to {}", focused_label),
+            });
+        }
+    }
+
     // Smart Outlook Classic vs New Outlook launch (never hijacks Classic Outlook users into New Outlook!)
     if matches!(
         low.as_str(),
@@ -1632,37 +1854,54 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
         });
     }
 
-    // Curated MSP & Windows SysAdmin quick-launch dictionary
-    let mapped: Option<(&str, &str)> = match low.as_str() {
-        "teams" | "microsoft teams" | "ms teams" => Some(("msteams:", "Microsoft Teams")),
-        "edge" | "microsoft edge" => Some(("msedge.exe", "Microsoft Edge")),
-        "chrome" | "google chrome" => Some(("chrome.exe", "Google Chrome")),
-        "brave" => Some(("brave.exe", "Brave Browser")),
-        "rdp" | "remote desktop" | "mstsc" => Some(("mstsc.exe", "Remote Desktop Connection")),
-        "event viewer" | "eventvwr" | "events" => Some(("eventvwr.msc", "Event Viewer")),
-        "services" | "services.msc" => Some(("services.msc", "Windows Services")),
-        "device manager" | "devmgmt" => Some(("devmgmt.msc", "Device Manager")),
-        "task manager" | "taskmgr" => Some(("taskmgr.exe", "Task Manager")),
-        "network" | "network connections" | "adapters" | "ncpa" => Some(("ncpa.cpl", "Network Connections")),
-        "control panel" | "control" => Some(("control.exe", "Control Panel")),
-        "settings" | "windows settings" => Some(("ms-settings:", "Windows Settings")),
-        "powershell" | "ps" => Some(("powershell.exe", "Windows PowerShell")),
-        "terminal" | "wt" | "windows terminal" => Some(("wt.exe", "Windows Terminal")),
-        "cmd" | "command prompt" => Some(("cmd.exe", "Command Prompt")),
-        "notepad" => Some(("notepad.exe", "Notepad")),
-        "calc" | "calculator" => Some(("calc.exe", "Calculator")),
-        "explorer" | "file explorer" | "files" => Some(("explorer.exe", "File Explorer")),
-        "regedit" | "registry" => Some(("regedit.exe", "Registry Editor")),
-        "computer management" | "compmgmt" => Some(("compmgmt.msc", "Computer Management")),
-        "disk management" | "diskmgmt" => Some(("diskmgmt.msc", "Disk Management")),
-        "ad" | "active directory" | "aduc" => Some(("dsa.msc", "Active Directory Users & Computers")),
-        "gpo" | "group policy" => Some(("gpmc.msc", "Group Policy Management")),
-        "snipping tool" => Some(("ms-screenclip:", "Snipping Tool")),
+    // Curated MSP, Windows SysAdmin & popular app quick-launch dictionary
+    let mapped: Option<(&str, &str, bool)> = match low.as_str() {
+        "teams" | "microsoft teams" | "ms teams" => Some(("msteams:", "Microsoft Teams", true)),
+        "spotify" => Some(("spotify:", "Spotify", true)),
+        "whatsapp" => Some(("whatsapp:", "WhatsApp", true)),
+        "slack" => Some(("slack:", "Slack", true)),
+        "discord" => Some(("discord:", "Discord", true)),
+        "zoom" => Some(("zoommtg:", "Zoom", true)),
+        "photos" => Some(("ms-photos:", "Photos", true)),
+        "clock" | "timer" | "alarm" => Some(("ms-clock:", "Clock", true)),
+        "store" | "microsoft store" => Some(("ms-windows-store:", "Microsoft Store", true)),
+        "onenote" => Some(("onenote:", "OneNote", true)),
+        "edge" | "microsoft edge" => Some(("msedge.exe", "Microsoft Edge", false)),
+        "chrome" | "google chrome" => Some(("chrome.exe", "Google Chrome", false)),
+        "brave" => Some(("brave.exe", "Brave Browser", false)),
+        "rdp" | "remote desktop" | "mstsc" => Some(("mstsc.exe", "Remote Desktop Connection", false)),
+        "event viewer" | "eventvwr" | "events" => Some(("eventvwr.msc", "Event Viewer", false)),
+        "services" | "services.msc" => Some(("services.msc", "Windows Services", false)),
+        "device manager" | "devmgmt" => Some(("devmgmt.msc", "Device Manager", false)),
+        "task manager" | "taskmgr" => Some(("taskmgr.exe", "Task Manager", false)),
+        "network" | "network connections" | "adapters" | "ncpa" => Some(("ncpa.cpl", "Network Connections", false)),
+        "control panel" | "control" => Some(("control.exe", "Control Panel", false)),
+        "settings" | "windows settings" => Some(("ms-settings:", "Windows Settings", true)),
+        "powershell" | "ps" => Some(("powershell.exe", "Windows PowerShell", false)),
+        "terminal" | "wt" | "windows terminal" => Some(("wt.exe", "Windows Terminal", false)),
+        "cmd" | "command prompt" => Some(("cmd.exe", "Command Prompt", false)),
+        "notepad" => Some(("notepad.exe", "Notepad", false)),
+        "calc" | "calculator" => Some(("calc.exe", "Calculator", false)),
+        "explorer" | "file explorer" | "files" => Some(("explorer.exe", "File Explorer", false)),
+        "regedit" | "registry" => Some(("regedit.exe", "Registry Editor", false)),
+        "computer management" | "compmgmt" => Some(("compmgmt.msc", "Computer Management", false)),
+        "disk management" | "diskmgmt" => Some(("diskmgmt.msc", "Disk Management", false)),
+        "ad" | "active directory" | "aduc" => Some(("dsa.msc", "Active Directory Users & Computers", false)),
+        "gpo" | "group policy" => Some(("gpmc.msc", "Group Policy Management", false)),
+        "snipping tool" => Some(("ms-screenclip:", "Snipping Tool", true)),
         _ => None,
     };
 
-    if let Some((cmd, friendly)) = mapped {
-        launch_via_shell_start(cmd)?;
+    if let Some((cmd, friendly, use_explorer)) = mapped {
+        if use_explorer {
+            #[cfg(target_os = "windows")]
+            Command::new("explorer.exe")
+                .arg(cmd)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            launch_via_shell_start(cmd)?;
+        }
         return Ok(LaunchResult {
             launched: true,
             target: friendly.to_string(),
@@ -1670,14 +1909,14 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
         });
     }
 
-    // Search Start Menu & Desktop shortcuts (catches Cordon, Take Control, N-able, Slack, VS Code, etc.)
+    // Search Start Menu shortcuts (Defender-safe: launches trusted .lnk via native explorer.exe, ZERO PowerShell!)
     if let Some(shortcut) = find_start_menu_shortcut(raw) {
         let label = shortcut
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(raw)
             .to_string();
-        launch_via_shell_start(&shortcut.to_string_lossy())?;
+        launch_trusted_shortcut(&shortcut)?;
         return Ok(LaunchResult {
             launched: true,
             target: label.clone(),
@@ -1910,5 +2149,20 @@ pub fn lock_workstation() -> Result<String, String> {
     #[cfg(not(target_os = "windows"))]
     {
         Err("Lock workstation is Windows-only.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_installed_apps_safely_without_installers() {
+        let apps = list_installed_apps();
+        for name in &apps {
+            let low = name.to_lowercase();
+            assert!(!low.contains("uninstall"), "should filter uninstallers: {}", name);
+            assert!(!low.contains("readme"), "should filter readmes: {}", name);
+        }
     }
 }

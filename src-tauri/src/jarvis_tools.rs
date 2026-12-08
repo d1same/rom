@@ -123,6 +123,8 @@ pub fn build_site_search_url(site: &str, query: &str) -> Result<SiteSearchTarget
         "cve" | "nvd" => ("NVD CVE", format!("https://nvd.nist.gov/vuln/search/results?query={}", q_enc)),
         "yelp" | "yelp.com" => ("Yelp", format!("https://www.yelp.com/search?find_desc={}", q_enc)),
         "zillow" | "zillow.com" => ("Zillow", format!("https://www.zillow.com/homes/{}_rb/", path_enc)),
+        "gmail" | "mail.google.com" | "google mail" => ("Gmail", format!("https://mail.google.com/mail/u/0/#search/{}", q_enc)),
+        "outlook web" | "owa" | "outlook.office.com" => ("Outlook Web", format!("https://outlook.office.com/mail/search/{}", path_enc)),
         other => {
             // If it looks like a real public domain (e.g. "ikea.com", "nike.com"), run a clean site-scoped Google search
             if other.contains('.')
@@ -175,8 +177,25 @@ pub fn ollama_jarvis_tools(allow_actions: bool) -> Value {
         serde_json::json!({
             "type": "function",
             "function": {
+                "name": "switch_to_app_or_tab",
+                "description": "Bring a buried/minimized Windows app OR a background browser tab (e.g. 'halo', 'it glue', 'n-able', 'outlook', 'gmail', 'teams', 'amazon', 'excel') directly to the foreground so the user or Rom can see and work in it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "App name or browser tab name (e.g. 'halo', 'outlook', 'gmail', 'it glue', 'n-able', 'teams')."
+                        }
+                    },
+                    "required": ["target"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
                 "name": "check_outlook",
-                "description": "Read unread Outlook emails, search Outlook emails, check today/upcoming Outlook calendar meetings, or create an unsent Outlook email draft directly without clicking pixels.",
+                "description": "Read unread emails, search emails, check today/upcoming calendar meetings, or prepare an unsent email draft across Classic Outlook AND New Outlook (automatically confirms with the user before writing/sending drafts). For Gmail searches, use search_website(site='gmail', query=...).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -585,11 +604,11 @@ mod tests {
     #[test]
     fn builds_ollama_and_gemini_tool_schemas() {
         let on = ollama_jarvis_tools(true);
-        assert_eq!(on.as_array().unwrap().len(), 10);
+        assert_eq!(on.as_array().unwrap().len(), 11);
         let off = ollama_jarvis_tools(false);
-        assert_eq!(off.as_array().unwrap().len(), 9);
+        assert_eq!(off.as_array().unwrap().len(), 10);
         let gem = gemini_jarvis_tools(true);
-        assert_eq!(gem[0]["functionDeclarations"].as_array().unwrap().len(), 10);
+        assert_eq!(gem[0]["functionDeclarations"].as_array().unwrap().len(), 11);
     }
 
     #[test]

@@ -861,6 +861,33 @@ fn record_execution_trace(
 }
 
 #[tauri::command]
+async fn focus_app_or_tab(target: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || uia::focus_window_or_browser_tab(&target))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_new_outlook_emails(query: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || actions::search_new_outlook_emails(&query))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_mailto_draft(
+    to: Option<String>,
+    subject: Option<String>,
+    body: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        actions::open_mailto_draft(to.as_deref(), subject.as_deref(), &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn append_conversation_turn(channel: String, role: String, content: String) -> Result<(), String> {
     db::append_conversation_turn(&channel, &role, &content)
 }
@@ -1832,6 +1859,11 @@ fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
 }
 
 #[tauri::command]
+fn list_installed_apps() -> Vec<String> {
+    actions::list_installed_apps()
+}
+
+#[tauri::command]
 async fn control_teams_call(action: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || actions::control_teams_call(&action))
         .await
@@ -2052,6 +2084,9 @@ pub fn run() {
             match_user_skills,
             list_user_skills,
             record_execution_trace,
+            focus_app_or_tab,
+            search_new_outlook_emails,
+            open_mailto_draft,
             append_conversation_turn,
             load_recent_conversation_turns,
             get_core_memory_block,
@@ -2135,6 +2170,7 @@ pub fn run() {
             snooze_reminder,
             delete_reminder,
             launch_app_or_tool,
+            list_installed_apps,
             control_teams_call,
             run_safe_net_diag,
             lock_workstation,

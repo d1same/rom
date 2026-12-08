@@ -13,6 +13,7 @@ import {
   buildSiteSearchUrl,
   executeDesktopAction,
   inspectDesktopAwareness,
+  launchAppOrTool,
   openExternalUrl,
   recallProceduralSkills,
   recordExecutionTrace,
@@ -162,7 +163,7 @@ export interface DirectSiteSearchIntent {
 }
 
 const KNOWN_DIRECT_SITES_RE =
-  "(?:amazon(?:\\.com)?|youtube(?:\\.com)?|google\\s+maps|google(?:\\.com)?|ebay(?:\\.com)?|walmart(?:\\.com)?|best\\s*buy(?:\\.com)?|target(?:\\.com)?|costco(?:\\.com)?|newegg(?:\\.com)?|home\\s*depot(?:\\.com)?|lowe'?s(?:\\.com)?|etsy(?:\\.com)?|micro\\s*center(?:\\.com)?|b&h|bhphoto(?:video)?|reddit(?:\\.com)?|github(?:\\.com)?|wikipedia(?:\\.org)?|wiki|bing(?:\\.com)?|duckduckgo|maps|linkedin(?:\\.com)?|stack\\s*overflow|imdb|spotify|netflix|twitch|twitter|x\\.com|npm(?:js)?|crates(?:\\.io)?|microsoft\\s+learn|apple(?:\\.com)?)";
+  "(?:amazon(?:\\.com)?|youtube(?:\\.com)?|google\\s+maps|google(?:\\.com)?|gmail|mail\\.google\\.com|outlook\\s+web|owa|ebay(?:\\.com)?|walmart(?:\\.com)?|best\\s*buy(?:\\.com)?|target(?:\\.com)?|costco(?:\\.com)?|newegg(?:\\.com)?|home\\s*depot(?:\\.com)?|lowe'?s(?:\\.com)?|etsy(?:\\.com)?|micro\\s*center(?:\\.com)?|b&h|bhphoto(?:video)?|reddit(?:\\.com)?|github(?:\\.com)?|wikipedia(?:\\.org)?|wiki|bing(?:\\.com)?|duckduckgo|maps|linkedin(?:\\.com)?|stack\\s*overflow|imdb|spotify|netflix|twitch|twitter|x\\.com|npm(?:js)?|crates(?:\\.io)?|microsoft\\s+learn|apple(?:\\.com)?)";
 
 const FOLLOW_UP_CLAUSE_RE =
   /\s+(?:and|then)\s+(?:click|select|open|sort|filter|compare|check|tell\s+me|find\s+the|add\s+.+\s+to\s+cart|scroll|read|buy|pick|show\s+me\s+the\s+(?:first|top|cheapest|best))\b.*$/i;
@@ -210,9 +211,9 @@ export function parseDirectSiteSearch(rawText: string): DirectSiteSearchIntent |
     if (site && query.length >= 1) return { site, query, hasFollowUp };
   }
 
-  // Pattern B: "search <site> for <query>"
+  // Pattern B: "search (my/the) <site> for <query>"
   const patB = new RegExp(
-    `^(?:search|look\\s+up|find\\s+on)\\s+(${KNOWN_DIRECT_SITES_RE})\\s+(?:for\\s+)?(.+)$`,
+    `^(?:search|look\\s+up|find\\s+on)\\s+(?:my\\s+|the\\s+)?(${KNOWN_DIRECT_SITES_RE})\\s+(?:for\\s+)?(.+)$`,
     "i"
   );
   const mB = core.match(patB);
@@ -646,6 +647,30 @@ export async function runDesktopAgentTask(
       await new Promise((r) => setTimeout(r, 2400));
     } catch {
       // Fall back cleanly to visual/UIA agent if direct site URL isn't supported
+    }
+  } else {
+    // Smart app-first launch: if the user says "open <app> and <do X>" (e.g. "open Excel and...",
+    // "open Outlook and search...", "open Notepad and write..."), focus it if open OR launch it
+    // cleanly via Defender-safe Start Menu / Explorer before inspecting the window!
+    const openThenMatch = goal.match(
+      /^(?:please\s+)?(?:open|launch|start|switch\s+to|pull\s+up)\s+(?:my\s+|the\s+)?([a-z0-9][a-z0-9 .+-]{1,32}?)\s+(?:and|then|to)\s+/i
+    );
+    if (openThenMatch && openThenMatch[1]) {
+      const appCandidate = openThenMatch[1].trim();
+      const skipWords = new Set(["this", "that", "it", "the", "a", "an", "my", "tab", "window", "page", "link", "first", "second"]);
+      if (!skipWords.has(appCandidate.toLowerCase())) {
+        try {
+          onProgress?.(`Opening ${appCandidate}...`);
+          const launched = await launchAppOrTool(appCandidate);
+          if (launched.launched) {
+            agentHint = `__agent__:${appCandidate.toLowerCase()}`;
+            stepHistory.push(`Opened/focused ${launched.target} (${launched.message})`);
+            await new Promise((r) => setTimeout(r, launched.message.startsWith("Switched") ? 350 : 1400));
+          }
+        } catch {
+          // App not found in Start Menu — proceed normally with live window/tab awareness
+        }
+      }
     }
   }
 
@@ -1507,8 +1532,9 @@ export function buildJarvisVoiceSystemPrompt(
 - BE DIRECT AND FAST: Answer in 1 to 2 short spoken sentences max.
 - NEVER repeat the user's question back, NEVER explain obvious steps they already know, NEVER tell them "go here and click that" when a tool can do it, and NEVER pad with filler intros ("Sure!", "Here's how you can...").
 - TOOL RULES (pick the single sharpest tool immediately):
-  * Searching a known website (Amazon, YouTube, Google, eBay, Walmart, Best Buy, Target, Costco, Newegg, Micro Center, Reddit, GitHub, Wikipedia, Google Maps, Spotify, Netflix, LinkedIn, Stack Overflow, Microsoft Learn, PowerShell Gallery, NVD CVE, Yelp, Zillow, Apple): ALWAYS call search_website(site, query) — opens exact search results directly with 100% accuracy!
-  * Outlook inbox, email search, calendar/meetings, or unsent email drafts: ALWAYS call check_outlook(mode, ...) directly!
+  * Searching a known website or webmail (Amazon, YouTube, Google, Gmail, Outlook Web, eBay, Walmart, Best Buy, Target, Costco, Newegg, Micro Center, Reddit, GitHub, Wikipedia, Google Maps, Spotify, Netflix, LinkedIn, Stack Overflow, Microsoft Learn, PowerShell Gallery, NVD CVE, Yelp, Zillow, Apple): ALWAYS call search_website(site, query) — opens exact search results directly with 100% accuracy!
+  * Switching to a buried/minimized app OR background browser tab (Halo, IT Glue, N-able, Outlook, Gmail, Teams, Excel, Amazon): ALWAYS call switch_to_app_or_tab(target)!
+  * Outlook inbox, email search, calendar/meetings, or email drafts (works on BOTH Classic Outlook and New Outlook — drafts ALWAYS confirm with the user first): ALWAYS call check_outlook(mode, ...) directly!
   * Ping, DNS lookup, local IP, or TCP port check: ALWAYS call network_check(kind, target)!
   * Math / arithmetic / percentages: ALWAYS call calculate(expression) and state ONLY the result.
   * Clicking, scrolling, typing, filling forms, or working inside an ALREADY-OPEN app/portal/page on screen (HaloPSA, IT Glue, N-able RMM, Teams, Excel, custom sites): ${
@@ -1530,12 +1556,14 @@ export function buildJarvisVoiceSystemPrompt(
   * Fact-checking or comparing the previous item (e.g. "is that a good deal compared to Apple?"): call web_lookup with the full resolved product name!
 - ROUTING EXAMPLES:
   * "Search for mac mini on Amazon" -> search_website(site="amazon", query="mac mini")
+  * "Search Gmail for invoice" -> search_website(site="gmail", query="invoice")
+  * "Switch to Halo" / "Pull up my IT Glue tab" -> switch_to_app_or_tab(target="halo"|"it glue")
   * (after Amazon Mac Mini) "Check Best Buy instead" -> search_website(site="best buy", query="mac mini")
   * (after Amazon Mac Mini) "Now try the M4 Pro" -> search_website(site="amazon", query="mac mini m4 pro")
   * (after Amazon Mac Mini) "Click the first one" -> act_on_screen(goal="Click the first Mac Mini listing", target_app="amazon")
   * "Check my unread emails" -> check_outlook(mode="unread_emails")
   * "What's on my calendar today?" -> check_outlook(mode="today_calendar")
-  * "Draft an email to Alex about the VPN maintenance" -> check_outlook(mode="create_draft", to="Alex", subject="VPN Maintenance", body="...")
+  * "Write an email to Alex saying the backup finished" / "Draft an email to Alex about VPN" -> check_outlook(mode="create_draft", to="Alex", subject="Backup Complete", body="Hi Alex, the backup finished cleanly.")
   * "Ping 8.8.8.8" / "Check DNS for example.com" -> network_check(kind="ping"|"dns", target="...")
   * "What is 15% of 380?" -> calculate(expression="15% of 380")
   * (after 432) "Divide that by 3" -> calculate(expression="432 / 3")
