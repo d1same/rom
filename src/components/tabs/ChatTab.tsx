@@ -108,6 +108,7 @@ import {
   detectScreenFollowUpHint,
   extractRunTaskDirective,
   formatActiveSessionContext,
+  formatCurrentLocalDateTime,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   parseDirectSiteSearch,
@@ -1855,13 +1856,14 @@ export const ChatTab: React.FC<Props> = ({
           activeSessionRef.current
         );
         const convoBlock = [
+          formatCurrentLocalDateTime(),
           playbookBlock,
           activeSessionBlock,
           recentChatTurns ? `<recent_conversation>\n${recentChatTurns}\n</recent_conversation>` : "",
         ]
           .filter(Boolean)
           .join("\n\n")
-          .concat(playbookBlock || activeSessionBlock || recentChatTurns ? "\n\n" : "");
+          .concat("\n\n");
 
         let systemPrompt = buildJarvisChatSystemPrompt(
           Boolean(

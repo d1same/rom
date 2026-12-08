@@ -512,7 +512,9 @@ fn spawn_warm_piper_daemon(
     .into_iter()
     .find(|p| p.is_dir());
 
-    let length_scale = (1.0 / speed.clamp(0.8, 1.35)).clamp(0.74, 1.25);
+    // Calm, steady natural pacing: low `--noise_w` (0.35 vs 0.85) eliminates random Piper VITS
+    // speed spikes where individual sentences suddenly rush!
+    let length_scale = (1.06 / speed.clamp(0.8, 1.35)).clamp(0.82, 1.32);
     let mut cmd = Command::new(piper_exe);
     cmd.current_dir(&exe_dir)
         .args([
@@ -525,11 +527,11 @@ fn spawn_warm_piper_daemon(
             "--length_scale",
             &format!("{:.2}", length_scale),
             "--noise_scale",
-            "0.667",
+            "0.55",
             "--noise_w",
-            "0.85",
+            "0.35",
             "--sentence_silence",
-            "0.12",
+            "0.22",
             "-q",
         ]);
     if let Some(ref ed) = espeak_dir {
@@ -659,11 +661,12 @@ fn synthesize_piper_wav(
                         diag::log_line(
                             "TTS",
                             &format!(
-                                "warm_piper OK synth={}ms wav={}KB dur={}ms chars={}",
+                                "warm_piper OK synth={}ms wav={}KB dur={}ms chars={} speed={:.2}",
                                 synth_started.elapsed().as_millis(),
                                 wav_len_kb,
                                 duration_ms,
-                                single_line.len()
+                                single_line.len(),
+                                speed
                             ),
                         );
                         return Ok(ReadyPiperWav {
@@ -718,8 +721,8 @@ fn synthesize_piper_wav_oneshot(
     .into_iter()
     .find(|p| p.is_dir());
 
-    // Piper length_scale is inverse speed; warm noise_scale/noise_w yields softer human prosody
-    let length_scale = (1.0 / speed.clamp(0.8, 1.35)).clamp(0.74, 1.25);
+    // Calm, steady natural pacing matching the warm daemon (low noise_w = zero speed spikes)
+    let length_scale = (1.06 / speed.clamp(0.8, 1.35)).clamp(0.82, 1.32);
     let mut cmd = Command::new(piper_exe);
     cmd.current_dir(&exe_dir)
         .args([
@@ -732,11 +735,11 @@ fn synthesize_piper_wav_oneshot(
             "--length_scale",
             &format!("{:.2}", length_scale),
             "--noise_scale",
-            "0.667",
+            "0.55",
             "--noise_w",
-            "0.85",
+            "0.35",
             "--sentence_silence",
-            "0.12",
+            "0.22",
         ]);
     if let Some(ref ed) = espeak_dir {
         cmd.args(["--espeak_data", &ed.to_string_lossy()]);
@@ -1168,7 +1171,11 @@ fn strip_markdown_for_speech(input: &str) -> String {
             .replace("- ", "");
         if !cleaned.is_empty() {
             out.push_str(&cleaned);
-            out.push_str(". ");
+            if cleaned.ends_with(['.', '!', '?', ':', ';']) {
+                out.push(' ');
+            } else {
+                out.push_str(". ");
+            }
         }
     }
     out.chars().take(650).collect()

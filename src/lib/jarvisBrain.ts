@@ -367,8 +367,123 @@ export function formatActiveSessionContext(ctx: ActiveSessionContext | null | un
   return lines.length > 0 ? `<active_session>\n${lines.join("\n")}\n</active_session>` : "";
 }
 
+/**
+ * Formats the user's current local date, weekday, and time so Rom ALWAYS knows "today",
+ * "tomorrow", and the exact clock time (injected dynamically into user turns so static
+ * system prompt prefixes remain 100% KV-cache-friendly!).
+ */
+export function formatCurrentLocalDateTime(now: Date = new Date()): string {
+  try {
+    const datePart = now.toLocaleDateString("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+    const timePart = now.toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    });
+    return `<current_time>Today is ${datePart}. Current local time: ${timePart}.</current_time>`;
+  } catch {
+    return `<current_time>${now.toString()}</current_time>`;
+  }
+}
+
+export interface DirectWebAppIntent {
+  name: string;
+  tabHint: string;
+  url: string;
+  shouldInspect: boolean;
+}
+
+/**
+ * Recognizes natural requests to open or check specific web apps (especially Google products
+ * like "open calendar on Google", "check my Google Calendar", "do I have any new emails in my Gmail?",
+ * "check my Gmail", "open Google Drive/Docs/Sheets") so Rom NEVER searches Google for the word
+ * "calendar" and NEVER confuses Gmail with Outlook!
+ */
+export function parseDirectWebAppIntent(rawText: string): DirectWebAppIntent | null {
+  const text = rawText.trim();
+  const low = text.toLowerCase();
+  if (text.length < 6 || text.length > 140) return null;
+
+  // Never intercept explicit searches ("search my gmail for invoice", "search google drive for budget")
+  if (/\b(?:search|find\s+(?:the\s+)?(?:email|file|doc)|look\s+for)\b/i.test(low)) {
+    return null;
+  }
+
+  const wantsCheck =
+    /\b(?:check|do i have|any\s+(?:new|unread|upcoming|events?|meetings?|emails?|mail)|what(?:'s| is)\s+(?:on|in)|show\s+me\s+(?:my\s+)?(?:today|unread|new|upcoming)|read\s+(?:my\s+)?(?:unread|new|latest))\b/i.test(
+      low
+    );
+  const wantsOpen =
+    /\b(?:open(?:\s+up)?|go\s+to|pull\s+up|bring\s+up|switch\s+to|launch|show\s+me)\b/i.test(low);
+  if (!wantsCheck && !wantsOpen) return null;
+
+  // 1. Google Calendar ("open calendar on google", "check my google calendar", "google calendar")
+  if (
+    /\bgoogle\s+calendar\b/i.test(low) ||
+    /\bcalendar\s+(?:on|in)\s+google\b/i.test(low)
+  ) {
+    return {
+      name: "Google Calendar",
+      tabHint: "google calendar",
+      url: "https://calendar.google.com/calendar/u/0/r",
+      shouldInspect: wantsCheck,
+    };
+  }
+
+  // 2. Gmail ("do I have any new emails in my Gmail?", "check my Gmail", "open Gmail")
+  if (/\bgmail\b/i.test(low)) {
+    return {
+      name: "Gmail",
+      tabHint: "gmail",
+      url: "https://mail.google.com/mail/u/0/#inbox",
+      shouldInspect: wantsCheck,
+    };
+  }
+
+  // 3. Google Drive / Docs / Sheets / Maps
+  if (/\b(?:google\s+drive|drive\s+(?:on|in)\s+google)\b/i.test(low)) {
+    return {
+      name: "Google Drive",
+      tabHint: "google drive",
+      url: "https://drive.google.com/drive/my-drive",
+      shouldInspect: wantsCheck,
+    };
+  }
+  if (/\b(?:google\s+docs?|docs?\s+(?:on|in)\s+google)\b/i.test(low)) {
+    return {
+      name: "Google Docs",
+      tabHint: "google docs",
+      url: "https://docs.google.com/document/u/0/",
+      shouldInspect: false,
+    };
+  }
+  if (/\b(?:google\s+sheets?|sheets?\s+(?:on|in)\s+google)\b/i.test(low)) {
+    return {
+      name: "Google Sheets",
+      tabHint: "google sheets",
+      url: "https://docs.google.com/spreadsheets/u/0/",
+      shouldInspect: false,
+    };
+  }
+  if (/\b(?:google\s+maps|maps\s+(?:on|in)\s+google)\b/i.test(low)) {
+    return {
+      name: "Google Maps",
+      tabHint: "google maps",
+      url: "https://www.google.com/maps",
+      shouldInspect: false,
+    };
+  }
+
+  return null;
+}
+
 const SCREEN_FOLLOWUP_RE =
-  /\b(which\s+one|what(?:'s|\s+is)\s+the\s+(?:cheapest|lowest|highest|best|top|first|second|third|price|rating|difference|total|spec|specs|model|review)|how\s+much\s+(?:is|are|does)|compare\s+(?:them|these|those|the\s+top|the\s+first)|(?:open|click|pick|select|check|read|show\s+me)\s+(?:the\s+)?(?:first|second|third|fourth|top|cheapest|best|next|previous|that|this)\s*(?:one|result|item|product|link|listing|option|video|tab)?|sort\s+by|filter\s+by|narrow\s+it|scroll\s+(?:down|up|more)|does\s+(?:it|that|this|the\s+first|the\s+second|the\s+cheapest)\s+have|is\s+(?:it|that|this)\s+(?:in\s+stock|prime|good|worth|cheaper|better|new|refurbished|used)|what\s+(?:about|are)\s+(?:the\s+)?(?:reviews|ratings|specs|ram|storage|shipping|delivery|other\s+ones|second\s+one|first\s+one|price)|tell\s+me\s+more\s+about|read\s+(?:the\s+)?(?:reviews|details|specs|description|more)|any\s+(?:cheaper|better|reviews)|go\s+back|next\s+page)\b/i;
+  /\b(which\s+one|what(?:'s|\s+is)\s+the\s+(?:cheapest|lowest|highest|best|top|first|second|third|price|rating|difference|total|spec|specs|model|review)|how\s+much\s+(?:is|are|does)|compare\s+(?:them|these|those|the\s+top|the\s+first)|(?:open|click|pick|select|check|read|show\s+me)\s+(?:the\s+)?(?:first|second|third|fourth|top|cheapest|best|next|previous|that|this)\s*(?:one|result|item|product|link|listing|option|video|tab)?|sort\s+by|filter\s+by|narrow\s+it|scroll\s+(?:down|up|more)|does\s+(?:it|that|this|the\s+first|the\s+second|the\s+cheapest)\s+have|is\s+(?:it|that|this)\s+(?:in\s+stock|prime|good|worth|cheaper|better|new|refurbished|used)|what\s+(?:about|are)\s+(?:the\s+)?(?:reviews|ratings|specs|ram|storage|shipping|delivery|other\s+ones|second\s+one|first\s+one|price)|tell\s+me\s+more\s+about|read\s+(?:the\s+)?(?:reviews|details|specs|description|more)|any\s+(?:cheaper|better|reviews)|go\s+back|next\s+page|left\s+side|right\s+side|on\s+the\s+left|on\s+the\s+right|sidebar|multiple\s+tickets?|today\s+is|look\s+again|not\s+just\s+one)\b/i;
 
 /**
  * Detects whether a follow-up question refers to the webpage/app Rom just opened or interacted with
@@ -604,7 +719,12 @@ export async function runDesktopAgentTask(
     agentHint = `__agent__:${activeSession.targetApp.toLowerCase()}`;
   }
   const domainKey = agentHint.startsWith("__agent__:") ? agentHint.slice(10) : "desktop";
-  const activeSessionText = formatActiveSessionContext(activeSession);
+  const activeSessionText = [
+    formatCurrentLocalDateTime(),
+    formatActiveSessionContext(activeSession),
+  ]
+    .filter(Boolean)
+    .join("\n");
   const recentConvText =
     recentHistory.length > 0
       ? "Recent conversation context:\n" +
@@ -1494,7 +1614,11 @@ export function analyzeUserQuery(rawText: string): QueryAnalysis {
         .replace(/\b(window|app|screen|tab|please|right now|for me)\b/gi, "")
         .trim()
         .toLowerCase();
-      if (candidate.length >= 2 && !GENERIC_TARGET_WORDS.has(candidate)) {
+      if (
+        candidate.length >= 2 &&
+        !GENERIC_TARGET_WORDS.has(candidate) &&
+        !/^(?:if|whether|how|why|when|where|who|what|there|any|some|all|every)\b/i.test(candidate)
+      ) {
         targetHint = candidate;
       }
     }
@@ -1622,9 +1746,12 @@ export function buildJarvisVoiceSystemPrompt(
   * Acting on results on screen (e.g. "open the first one", "click the cheapest one", "scroll down", "sort by price low to high"): call act_on_screen(goal=..., target_app=...) using the active window hint!
   * Math on a previous price/number (e.g. "add 8% tax to that", "divide that by 3"): resolve the exact number from history and call calculate(expression=...)!
   * Fact-checking or comparing the previous item (e.g. "is that a good deal compared to Apple?"): call web_lookup with the full resolved product name!
+- TIME & DATE AWARENESS: Always read <current_time> in the user turn so you know the exact current weekday, date, and clock time for "today", "tomorrow", calendars, schedules, and emails!
+- GOOGLE PRODUCTS vs GOOGLE SEARCH: When the user says "calendar on Google" / "Google Calendar", "Google Drive", "Google Docs", "Google Sheets", or "Gmail", NEVER call search_website(site="google", ...)! Open the product URL directly (https://calendar.google.com, https://mail.google.com, https://drive.google.com, https://docs.google.com, https://sheets.google.com) or switch to its open tab!
 - ROUTING EXAMPLES:
   * "Search for mac mini on Amazon" -> search_website(site="amazon", query="mac mini")
   * "Search Gmail for invoice" -> search_website(site="gmail", query="invoice")
+  * "Open calendar on Google" / "Open my Google Calendar" -> open_app_or_url(target="https://calendar.google.com")
   * "Switch to Halo" / "Pull up my IT Glue tab" -> switch_to_app_or_tab(target="halo"|"it glue")
   * (after Amazon Mac Mini) "Check Best Buy instead" -> search_website(site="best buy", query="mac mini")
   * (after Amazon Mac Mini) "Now try the M4 Pro" -> search_website(site="amazon", query="mac mini m4 pro")

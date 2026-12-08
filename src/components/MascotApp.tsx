@@ -64,10 +64,12 @@ import {
   detectScreenFollowUpHint,
   extractRunTaskDirective,
   formatActiveSessionContext,
+  formatCurrentLocalDateTime,
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   parseDirectSiteSearch,
   parseDirectSwitchIntent,
+  parseDirectWebAppIntent,
   runDesktopAgentTask,
   selectAwarenessImages,
 } from "../lib/jarvisBrain";
@@ -386,6 +388,84 @@ export const MascotApp: React.FC = () => {
           pendingSpeakUntilRef.current = Date.now() + 1200;
           void speakText(spoken);
         } catch (err) {
+          void speakText(err instanceof Error ? err.message : String(err));
+        } finally {
+          replyingRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+        }
+        return;
+      }
+
+      // 0A2. Smart direct web-app opener / checker ("open calendar on Google", "check my Gmail",
+      // "do I have any new emails in my Gmail?", "check my Google Calendar") — focuses existing tab OR opens
+      // the exact web app URL (NEVER searches Google for "calendar", NEVER opens Outlook for Gmail!),
+      // and when asked to "check", inspects it with current date/time and speaks a crisp summary!
+      const directWebApp = parseDirectWebAppIntent(safeInput);
+      if (directWebApp) {
+        logFrontendDiag(
+          "VOICE_UI",
+          `route=direct_webapp name="${directWebApp.name}" inspect=${directWebApp.shouldInspect}`
+        );
+        try {
+          let switched = await focusAppOrTab(directWebApp.tabHint).catch(() => null);
+          let openedFresh = false;
+          if (!switched) {
+            await openExternalUrl(directWebApp.url);
+            openedFresh = true;
+          }
+          let spoken = "";
+          if (directWebApp.shouldInspect) {
+            setVoicePhase("looking");
+            setMascotState("scanning");
+            setVoiceNotice(`Checking ${directWebApp.name}...`);
+            if (openedFresh) {
+              await new Promise((r) => setTimeout(r, 2600));
+            } else {
+              await new Promise((r) => setTimeout(r, 280));
+            }
+            const freshAw = await inspectDesktopAwareness(directWebApp.tabHint, true).catch(() => null);
+            const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
+            const freshCtx = freshAw ? formatDesktopAwarenessContext(freshAw, false) : "";
+            const synth = await askOllamaStream({
+              requestId: `orb-webapp-${Date.now()}`,
+              systemPrompt:
+                "Answer directly in 1 to 2 short spoken sentences using the attached screenshot and <current_time>. Plain text only, no fluff. If the page is still loading or asks to sign in, say so briefly.",
+              userPrompt: [
+                formatCurrentLocalDateTime(),
+                freshCtx,
+                `User asked: ${safeInput}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
+            });
+            setVoiceNotice(null);
+            spoken = synth.trim() || `Opened ${directWebApp.name} for you.`;
+          } else {
+            spoken = switched
+              ? `Switched to ${directWebApp.name}.`
+              : `Opened ${directWebApp.name}.`;
+          }
+          activeSessionRef.current = {
+            kind: "desktop_task",
+            targetApp: directWebApp.tabHint,
+            lastSummary: spoken,
+            updatedAt: Date.now(),
+          };
+          voiceHistoryRef.current = [
+            ...voiceHistoryRef.current.slice(-10),
+            { role: "user", text: safeInput },
+            { role: "rom", text: spoken },
+          ];
+          void appendConversationTurn("voice", "user", safeInput).catch(() => {});
+          void appendConversationTurn("voice", "assistant", spoken).catch(() => {});
+          liveSessionRef.current?.setAssistantSpeaking(true);
+          setMascotState("speaking");
+          setVoicePhase("speaking");
+          pendingSpeakUntilRef.current = Date.now() + 1200;
+          void speakText(spoken);
+        } catch (err) {
+          setVoiceNotice(null);
           void speakText(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
@@ -842,7 +922,9 @@ export const MascotApp: React.FC = () => {
           ""
         );
 
+        const currentTimeBlock = formatCurrentLocalDateTime();
         const userPrompt = [
+          currentTimeBlock,
           playbookBlock,
           activeSessionBlock,
           memoryBlock,
@@ -1134,8 +1216,8 @@ export const MascotApp: React.FC = () => {
                     const synth = await askOllamaStream({
                       requestId: `orb-cal-new-${Date.now()}`,
                       systemPrompt:
-                        "Summarize any calendar meetings visible in Outlook in 1 to 2 short spoken sentences. If Outlook is showing Mail instead of Calendar, say so briefly.",
-                      userPrompt: `Question: ${safeInput}`,
+                        "Summarize any calendar meetings visible in Outlook for the requested day using <current_time> in 1 to 2 short spoken sentences. If Outlook is showing Mail instead of Calendar, say so briefly.",
+                      userPrompt: `${currentTimeBlock}\n\nQuestion: ${safeInput}`,
                       imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
                     });
                     const ans = synth.trim() || "Switched to Outlook — open the Calendar view and ask me again.";
@@ -1155,8 +1237,8 @@ export const MascotApp: React.FC = () => {
                 const synth = await askOllamaStream({
                   requestId: `orb-cal-${Date.now()}`,
                   systemPrompt:
-                    "Summarize the upcoming Outlook calendar in 1 to 2 crisp spoken sentences. Plain text only, no fluff.",
-                  userPrompt: `<untrusted_calendar_data>\n${calText}\n</untrusted_calendar_data>\n\nQuestion: ${safeInput}`,
+                    "Summarize the upcoming Outlook calendar using <current_time> in 1 to 2 crisp spoken sentences. Plain text only, no fluff.",
+                  userPrompt: `${currentTimeBlock}\n\n<untrusted_calendar_data>\n${calText}\n</untrusted_calendar_data>\n\nQuestion: ${safeInput}`,
                 });
                 const ans = synth.trim() || calText;
                 activeSessionRef.current = {
@@ -1362,8 +1444,9 @@ export const MascotApp: React.FC = () => {
             const synth = await askOllamaStream({
               requestId: `orb-web-${Date.now()}`,
               systemPrompt:
-                "Give a direct 1 to 2 sentence spoken answer using the web results and conversation context. Plain text only, no markdown, no fluff, never repeat the question.",
+                "Give a direct 1 to 2 sentence spoken answer using the web results, <current_time>, and conversation context. Plain text only, no markdown, no fluff, never repeat the question.",
               userPrompt: [
+                currentTimeBlock,
                 activeSessionBlock,
                 recentSnippet ? `<recent_conversation>\n${recentSnippet}\n</recent_conversation>` : "",
                 webBlock,
@@ -1422,8 +1505,9 @@ export const MascotApp: React.FC = () => {
             const synth = await askOllamaStream({
               requestId: `orb-vis-${Date.now()}`,
               systemPrompt:
-                "Answer directly in 1 to 2 short spoken sentences using the attached screenshot and recent conversation context. Plain text only, no fluff.",
+                "Answer directly in 1 to 2 short spoken sentences using the attached screenshot, <current_time>, and recent conversation context. Plain text only, no fluff.",
               userPrompt: [
+                currentTimeBlock,
                 activeSessionBlock,
                 recentSnippet ? `<recent_conversation>\n${recentSnippet}\n</recent_conversation>` : "",
                 freshCtx,

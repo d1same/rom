@@ -779,6 +779,11 @@ pub fn expand_target_aliases(hint: &str) -> Vec<String> {
         ("mail", &["outlook", "olk.exe", "gmail", "mail"]),
         ("email", &["outlook", "olk.exe", "gmail", "mail"]),
         ("gmail", &["gmail", "mail.google"]),
+        ("google calendar", &["google calendar", "calendar.google"]),
+        ("calendar", &["google calendar", "calendar"]),
+        ("google drive", &["google drive", "drive.google"]),
+        ("google docs", &["google docs", "docs.google"]),
+        ("google sheets", &["google sheets", "sheets.google"]),
         ("teams", &["microsoft teams", "ms-teams", "teams"]),
         ("browser", &["chrome", "msedge", "edge", "brave", "firefox", "arc"]),
         ("brave", &["brave"]),
@@ -794,9 +799,34 @@ pub fn expand_target_aliases(hint: &str) -> Vec<String> {
         ("files", &["explorer.exe", "file explorer"]),
         ("explorer", &["explorer.exe", "file explorer"]),
     ];
+
+    // Whole-word/phrase check prevents substring collisions (e.g. "gmail" MUST NEVER match "mail" -> "outlook"!)
+    let contains_whole_phrase = |haystack: &str, needle: &str| -> bool {
+        if haystack == needle {
+            return true;
+        }
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.is_empty() || nb.len() > hb.len() {
+            return false;
+        }
+        let mut start = 0usize;
+        while let Some(rel) = haystack[start..].find(needle) {
+            let idx = start + rel;
+            let end = idx + nb.len();
+            let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    };
+
     let mut out = vec![raw.clone()];
     for (k, vals) in aliases {
-        if raw == *k || raw.contains(k) {
+        if contains_whole_phrase(&raw, k) {
             for v in *vals {
                 let s = (*v).to_string();
                 if !out.contains(&s) {
@@ -1411,6 +1441,8 @@ mod tests {
         assert!(nable.contains(&"n-able".to_string()));
         let gmail = expand_target_aliases("gmail");
         assert!(gmail.contains(&"mail.google".to_string()));
+        assert!(!gmail.contains(&"outlook".to_string()), "gmail must never alias to outlook");
+        assert!(!gmail.contains(&"olk.exe".to_string()), "gmail must never alias to olk.exe");
         let outlook = expand_target_aliases("outlook");
         assert!(outlook.contains(&"olk.exe".to_string()));
     }
