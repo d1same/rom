@@ -17,6 +17,7 @@ export const ScreenOverlayApp: React.FC = () => {
     const onResize = () => setVp({ w: window.innerWidth || 1920, h: window.innerHeight || 1080 });
     window.addEventListener("resize", onResize);
 
+    let disposed = false;
     let fadeTimer: number | null = null;
     let clearTimer: number | null = null;
     const unlisteners: Array<() => void> = [];
@@ -40,9 +41,13 @@ export const ScreenOverlayApp: React.FC = () => {
         setAnnotations([]);
         setFading(false);
       }, dur);
-    }).then((u) => unlisteners.push(u));
+    }).then((u) => {
+      if (disposed) u();
+      else unlisteners.push(u);
+    });
 
     return () => {
+      disposed = true;
       window.removeEventListener("resize", onResize);
       if (fadeTimer) window.clearTimeout(fadeTimer);
       if (clearTimer) window.clearTimeout(clearTimer);

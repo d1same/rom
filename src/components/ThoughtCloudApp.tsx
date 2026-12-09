@@ -43,15 +43,39 @@ export const ThoughtCloudApp: React.FC = () => {
   const [hovering, setHovering] = useState(false);
   const timerRef = useRef<number | null>(null);
 
+  const dismissCloud = () => {
+    setHovering(false);
+    setCloud(null);
+  };
+
   useEffect(() => {
-    void getSettings().then(setSettings);
-    const u1 = onRomEvent<RomSettings>("rom://settings-updated", setSettings);
-    const u2 = onRomEvent<ThoughtCloudPayload>("rom://thought-cloud", (payload) => {
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+    void getSettings().then((s) => {
+      if (!disposed) setSettings(s);
+    });
+    const sub = <T,>(ev: string, cb: (p: T) => void) => {
+      void onRomEvent<T>(ev, cb).then((u) => {
+        if (disposed) u();
+        else unlisteners.push(u);
+      });
+    };
+    sub<RomSettings>("rom://settings-updated", setSettings);
+    sub<ThoughtCloudPayload>("rom://thought-cloud", (payload) => {
+      setHovering(false);
       setCloud(payload);
     });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        dismissCloud();
+        void hideThoughtCloud();
+      }
+    };
+    window.addEventListener("keydown", onKey);
     return () => {
-      void u1.then((u) => u());
-      void u2.then((u) => u());
+      disposed = true;
+      window.removeEventListener("keydown", onKey);
+      unlisteners.forEach((u) => u());
     };
   }, []);
 
@@ -71,9 +95,9 @@ export const ThoughtCloudApp: React.FC = () => {
           ? 20000
           : cloud.kind === "notification"
             ? 10000
-            : 8000;
+            : 7000;
     timerRef.current = window.setTimeout(() => {
-      setCloud(null);
+      dismissCloud();
       void hideThoughtCloud();
     }, ms);
     return () => {
@@ -142,10 +166,11 @@ export const ThoughtCloudApp: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              setCloud(null);
+              dismissCloud();
               void hideThoughtCloud();
             }}
             title="Dismiss"
+            aria-label="Dismiss notification"
             style={{ color: "var(--rom-text-muted)" }}
             className="p-0.5 hover:opacity-80 cursor-pointer shrink-0"
           >
@@ -171,7 +196,7 @@ export const ThoughtCloudApp: React.FC = () => {
                   const hint = cloud.appHint ?? "";
                   const t = cloud.title;
                   const d = cloud.preview || cloud.fullText;
-                  setCloud(null);
+                  dismissCloud();
                   await hideThoughtCloud();
                   await openNotificationApp(hint, t, d).catch(() => {});
                 }}
@@ -185,7 +210,7 @@ export const ThoughtCloudApp: React.FC = () => {
               type="button"
               onClick={() => {
                 const txt = `Help me with this notification: ${cloud.fullText}`;
-                setCloud(null);
+                dismissCloud();
                 void acceptThoughtCloud("ask", txt);
               }}
               className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
@@ -197,6 +222,7 @@ export const ThoughtCloudApp: React.FC = () => {
               type="button"
               onClick={() => void speakText(cloud.fullText)}
               title="Read aloud"
+              aria-label="Read notification aloud"
               className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] cursor-pointer"
             >
               <Volume2 className="w-2.5 h-2.5" strokeWidth={1.75} />
@@ -206,9 +232,12 @@ export const ThoughtCloudApp: React.FC = () => {
                 type="button"
                 onClick={async () => {
                   const id = cloud.radarId!;
-                  setCloud(null);
-                  await completeRadarItem(id, true);
-                  await hideThoughtCloud();
+                  dismissCloud();
+                  try {
+                    await completeRadarItem(id, true);
+                  } finally {
+                    await hideThoughtCloud();
+                  }
                 }}
                 className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer ml-auto"
               >
@@ -226,9 +255,12 @@ export const ThoughtCloudApp: React.FC = () => {
                 type="button"
                 onClick={async () => {
                   const id = cloud.reminderId!;
-                  setCloud(null);
-                  await completeReminder(id, true);
-                  await hideThoughtCloud();
+                  dismissCloud();
+                  try {
+                    await completeReminder(id, true);
+                  } finally {
+                    await hideThoughtCloud();
+                  }
                 }}
                 className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
               >
@@ -241,9 +273,12 @@ export const ThoughtCloudApp: React.FC = () => {
                 type="button"
                 onClick={async () => {
                   const id = cloud.reminderId!;
-                  setCloud(null);
-                  await snoozeReminder(id, 15);
-                  await hideThoughtCloud();
+                  dismissCloud();
+                  try {
+                    await snoozeReminder(id, 15);
+                  } finally {
+                    await hideThoughtCloud();
+                  }
                 }}
                 className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
               >
@@ -255,6 +290,7 @@ export const ThoughtCloudApp: React.FC = () => {
               type="button"
               onClick={() => void speakText(`Reminder: ${cloud.fullText}`)}
               title="Read aloud"
+              aria-label="Read reminder aloud"
               className="rom-btn inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] cursor-pointer"
             >
               <Volume2 className="w-2.5 h-2.5" strokeWidth={1.75} />
@@ -268,7 +304,7 @@ export const ThoughtCloudApp: React.FC = () => {
               type="button"
               onClick={() => {
                 const txt = cloud.fullText;
-                setCloud(null);
+                dismissCloud();
                 void acceptThoughtCloud("ask", txt);
               }}
               className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
@@ -279,7 +315,7 @@ export const ThoughtCloudApp: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setCloud(null);
+                dismissCloud();
                 void hideThoughtCloud();
               }}
               className="rom-btn px-2 py-0.5 text-[10px] cursor-pointer"
@@ -295,7 +331,7 @@ export const ThoughtCloudApp: React.FC = () => {
               type="button"
               onClick={() => {
                 const txt = cloud.fullText;
-                setCloud(null);
+                dismissCloud();
                 void acceptThoughtCloud("shrink", txt);
               }}
               className="rom-btn-primary inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"
@@ -307,7 +343,7 @@ export const ThoughtCloudApp: React.FC = () => {
               type="button"
               onClick={() => {
                 const txt = cloud.fullText;
-                setCloud(null);
+                dismissCloud();
                 void acceptThoughtCloud("reply", txt);
               }}
               className="rom-btn inline-flex items-center gap-1 px-2 py-0.5 text-[10px] cursor-pointer"

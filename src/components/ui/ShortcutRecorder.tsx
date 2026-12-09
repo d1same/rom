@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { Keyboard, X } from "lucide-react";
 
 interface Props {
@@ -7,6 +7,8 @@ interface Props {
   value: string;
   onChange: (nextShortcut: string) => void;
 }
+
+const RECORDER_ACTIVE_EVENT = "rom:shortcut-recorder-active";
 
 function formatKeyEvent(e: KeyboardEvent): string | null {
   const key = e.key;
@@ -20,10 +22,14 @@ function formatKeyEvent(e: KeyboardEvent): string | null {
   if (e.shiftKey) mods.push("Shift");
 
   let normalizedKey = "";
-  if (key === " ") {
+  if (key === " " || e.code === "Space") {
     normalizedKey = "Space";
   } else if (/^F([1-9]|1[0-2])$/i.test(key)) {
     normalizedKey = key.toUpperCase();
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    normalizedKey = e.code.slice(5);
+  } else if (/^Key[A-Z]$/.test(e.code)) {
+    normalizedKey = e.code.slice(3);
   } else if (key.length === 1 && /^[a-zA-Z0-9]$/.test(key)) {
     normalizedKey = key.toUpperCase();
   } else if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "Insert", "Delete"].includes(key)) {
@@ -46,7 +52,17 @@ export const ShortcutRecorder: React.FC<Props> = ({
   value,
   onChange,
 }) => {
+  const recorderId = useId();
   const [recording, setRecording] = useState(false);
+
+  useEffect(() => {
+    const onOtherActive = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      if (detail !== recorderId) setRecording(false);
+    };
+    window.addEventListener(RECORDER_ACTIVE_EVENT, onOtherActive);
+    return () => window.removeEventListener(RECORDER_ACTIVE_EVENT, onOtherActive);
+  }, [recorderId]);
 
   useEffect(() => {
     if (!recording) return;
@@ -63,8 +79,13 @@ export const ShortcutRecorder: React.FC<Props> = ({
         setRecording(false);
       }
     };
+    const onWindowBlur = () => setRecording(false);
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onWindowBlur);
+    };
   }, [recording, onChange]);
 
   const isOff = !value || value.toLowerCase() === "off";
@@ -78,7 +99,17 @@ export const ShortcutRecorder: React.FC<Props> = ({
       <div className="flex items-center gap-1 shrink-0">
         <button
           type="button"
-          onClick={() => setRecording((r) => !r)}
+          aria-label={`Record shortcut for ${label}`}
+          aria-pressed={recording}
+          onClick={() => {
+            setRecording((prev) => {
+              const next = !prev;
+              if (next) {
+                window.dispatchEvent(new CustomEvent(RECORDER_ACTIVE_EVENT, { detail: recorderId }));
+              }
+              return next;
+            });
+          }}
           style={
             recording
               ? {
@@ -100,6 +131,7 @@ export const ShortcutRecorder: React.FC<Props> = ({
         {!isOff && (
           <button
             type="button"
+            aria-label={`Disable ${label} shortcut`}
             title="Disable shortcut"
             onClick={() => {
               setRecording(false);

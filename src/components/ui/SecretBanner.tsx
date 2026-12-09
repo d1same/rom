@@ -18,35 +18,47 @@ export const SecretBanner: React.FC<Props> = ({
   useEffect(() => {
     if (autoClearSeconds <= 0) return;
     setSecondsLeft(autoClearSeconds);
-    const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          void clearClipboardNow();
-          onDismiss();
-          return 0;
-        }
-        return prev - 1;
-      });
+    const timer = window.setInterval(() => {
+      setSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
-    return () => clearInterval(timer);
-  }, [autoClearSeconds, onDismiss]);
+    return () => window.clearInterval(timer);
+  }, [autoClearSeconds]);
+
+  useEffect(() => {
+    if (autoClearSeconds > 0 && secondsLeft === 0) {
+      void clearClipboardNow();
+      onDismiss();
+    }
+  }, [autoClearSeconds, secondsLeft, onDismiss]);
 
   return (
-    <div className="flex items-center justify-between gap-2 rounded-[5px] border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-200">
+    <div
+      role="alert"
+      style={{
+        backgroundColor: "var(--rom-warning-bg)",
+        borderColor: "var(--rom-warning)",
+        color: "var(--rom-warning)",
+      }}
+      className="flex items-center justify-between gap-2 rounded-[5px] border px-3 py-2 text-xs"
+    >
       <div className="flex items-center gap-2 min-w-0">
-        <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
+        <ShieldAlert className="w-4 h-4 shrink-0" />
         <span className="truncate">
           <strong>Secret Guard:</strong> Masked {kind ?? "credential"} before AI.
           {autoClearSeconds > 0 && ` Clearing clipboard in ${secondsLeft}s.`}
         </span>
       </div>
       <button
+        type="button"
         onClick={async () => {
           await clearClipboardNow();
           onDismiss();
         }}
-        className="inline-flex items-center gap-1 shrink-0 rounded-[4px] bg-amber-400/20 hover:bg-amber-400/30 px-2 py-1 text-[11px] font-semibold text-amber-100 cursor-pointer"
+        style={{
+          borderColor: "var(--rom-warning)",
+          color: "var(--rom-warning)",
+        }}
+        className="inline-flex items-center gap-1 shrink-0 rounded-[4px] border px-2 py-1 text-[11px] font-semibold hover:opacity-90 cursor-pointer"
       >
         <Trash2 className="w-3 h-3" />
         Clear Now

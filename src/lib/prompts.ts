@@ -3,8 +3,8 @@ import type { AssistSubTab, BlastRadius, ReplyTone, TroubleshootStep } from "../
 export const BANNED_AI_CLICHES = [
   "i hope this email finds you well",
   "i hope you are doing well",
-  "certainly!",
-  "absolutely!",
+  "certainly",
+  "absolutely",
   "please do not hesitate",
   "do not hesitate to reach out",
   "rest assured",
@@ -50,7 +50,7 @@ export function detectWrongClientMismatch(
     const cLow = cTrim.toLowerCase();
     if (cLow.length < 2 || cLow === activeLow) continue;
     const escaped = cLow.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const wordRe = new RegExp(`\\b${escaped}\\b`, "i");
+    const wordRe = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i");
     if (wordRe.test(textLow)) {
       return { mismatchedClient: cTrim, activeClient };
     }
@@ -154,14 +154,14 @@ export function buildTroubleshooterUserPrompt(
 }
 
 const HIGH_IMPACT_CMD_PATTERNS: RegExp[] = [
-  /\b(remove-item|rm\s+-rf|rmdir\s+\/s|del\s+\/[sfq]|erase\s+\/[sfq])\b/i,
-  /\b(invoke-expression|iex\b|downloadstring|downloadfile|-encodedcommand|-enc\s+|frombase64string)\b/i,
-  /\b(invoke-webrequest|iwr|curl|wget)\b.*\|\s*(iex|powershell|pwsh|cmd|sh|bash)/i,
-  /\b(format-volume|clear-disk|diskpart|bcdedit|cipher\s+\/w|sdelete)\b/i,
-  /\b(reg\s+delete|remove-itemproperty|takeown|icacls\b.*\/(reset|grant|remove))\b/i,
-  /\b(stop-computer|restart-computer|shutdown\s+\/[sr]|reboot)\b/i,
+  /\b(remove-\w+|rm\s+-rf|rmdir\s+\/s|del\b|erase\b|clear-content)\b/i,
+  /\b(invoke-expression|iex\b|downloadstring|downloadfile|-encodedcommand|-enc\s+|-ec\s+|powershell\b.*\s-e\s+|frombase64string)\b/i,
+  /\b(invoke-webrequest|iwr|irm|curl|wget)\b.*\|\s*(iex|powershell|pwsh|cmd|sh|bash)/i,
+  /\b(format-volume|clear-disk|diskpart|bcdedit|cipher\s+\/w|sdelete|vssadmin\s+delete)\b/i,
+  /\b(reg\s+delete|sc\s+delete|taskkill\s+\/f|certutil\s+-urlcache|mshta\b|takeown|icacls\b.*\/(reset|grant|remove))\b/i,
+  /\b(netsh\s+advfirewall.*state\s+off|stop-computer|restart-computer|shutdown\s+\/[sr]|reboot)\b/i,
   /\b(set-executionpolicy|disable-windowsoptionalfeature|set-mppreference|add-mppreference)\b/i,
-  /\b(net\s+(user|localgroup)\b.*\/(add|delete)|new-localuser|remove-aduser|remove-adcomputer)\b/i,
+  /\b(net\s+(user|localgroup)\b.*\/(add|delete)|new-localuser)\b/i,
   /\b(drop\s+table|drop\s+database|truncate\s+table)\b/i,
 ];
 

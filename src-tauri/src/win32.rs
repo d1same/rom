@@ -72,10 +72,14 @@ pub struct MonitorInfo {
     pub top_window: Option<String>,
 }
 
-/// Inspects workstation RAM & CPU and computes the optimal Gemma 4 tier + 16GB RAM guardrail.
+/// Inspects workstation RAM & CPU without slow full-system process/disk enumeration.
 pub fn get_hardware_profile(min_free_gb: f64) -> HardwareProfile {
-    let mut sys = System::new_all();
-    sys.refresh_memory();
+    use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind};
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_memory(MemoryRefreshKind::everything())
+            .with_cpu(CpuRefreshKind::nothing()),
+    );
 
     let total_gb = (sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
     let avail_gb = (sys.available_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
@@ -239,8 +243,11 @@ pub fn save_mascot_anchor(app: &AppHandle) -> Result<(), String> {
         .cloned()
         .unwrap_or_else(|| "primary".to_string());
 
-    let x_ratio = ((pos.x - m_pos.x) as f64 / (m_size.width.max(1) as f64)).clamp(0.0, 0.96);
-    let y_ratio = ((pos.y - m_pos.y) as f64 / (m_size.height.max(1) as f64)).clamp(0.0, 0.94);
+    let mascot_sz = mascot.outer_size().unwrap_or(PhysicalSize::new(184, 184));
+    let avail_w = m_size.width.saturating_sub(mascot_sz.width).max(1) as f64;
+    let avail_h = m_size.height.saturating_sub(mascot_sz.height).max(1) as f64;
+    let x_ratio = ((pos.x - m_pos.x) as f64 / avail_w).clamp(0.0, 1.0);
+    let y_ratio = ((pos.y - m_pos.y) as f64 / avail_h).clamp(0.0, 1.0);
 
     let prev_monitor = {
         let state = app.state::<AppState>();
@@ -318,12 +325,15 @@ pub fn restore_mascot_anchor(app: &AppHandle) {
     if let Some(mon) = target_monitor {
         let m_pos = mon.position();
         let m_size = mon.size();
+        let mascot_sz = mascot.outer_size().unwrap_or(PhysicalSize::new(184, 184));
+        let max_x = m_pos.x + (m_size.width.saturating_sub(mascot_sz.width) as i32);
+        let max_y = m_pos.y + (m_size.height.saturating_sub(mascot_sz.height) as i32);
         let (rx, ry) = match anchor {
-            Some(a) => (a.x_ratio, a.y_ratio),
-            None => (0.88, 0.78),
+            Some(a) => (a.x_ratio.clamp(0.0, 1.0), a.y_ratio.clamp(0.0, 1.0)),
+            None => (0.94, 0.88),
         };
-        let x = m_pos.x + ((m_size.width as f64) * rx) as i32;
-        let y = m_pos.y + ((m_size.height as f64) * ry) as i32;
+        let x = (m_pos.x + (((max_x - m_pos.x).max(0) as f64) * rx).round() as i32).clamp(m_pos.x, max_x.max(m_pos.x));
+        let y = (m_pos.y + (((max_y - m_pos.y).max(0) as f64) * ry).round() as i32).clamp(m_pos.y, max_y.max(m_pos.y));
         let _ = mascot.set_position(PhysicalPosition::new(x, y));
     }
 }
@@ -688,8 +698,8 @@ pub fn get_virtual_screen_bounds() -> (i32, i32, i32, i32) {
         unsafe {
             let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920);
-            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1080);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(320);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(240);
             (x, y, w, h)
         }
     }
@@ -725,7 +735,16 @@ pub fn capture_region_rgba(
                 return Err("Failed to acquire screen DC".to_string());
             }
             let hdc_mem = CreateCompatibleDC(hdc_screen);
+            if hdc_mem.is_invalid() {
+                ReleaseDC(None, hdc_screen);
+                return Err("Failed to create memory DC".to_string());
+            }
             let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+            if hbm.is_invalid() {
+                let _ = DeleteDC(hdc_mem);
+                ReleaseDC(None, hdc_screen);
+                return Err("Failed to create compatible bitmap".to_string());
+            }
             let old_obj = SelectObject(hdc_mem, hbm);
 
             let blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY).is_ok();
@@ -744,7 +763,7 @@ pub fn capture_region_rgba(
             };
 
             let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-            if blt_ok {
+            let dib_lines = if blt_ok {
                 GetDIBits(
                     hdc_mem,
                     hbm,
@@ -753,15 +772,17 @@ pub fn capture_region_rgba(
                     Some(bgra.as_mut_ptr() as *mut _),
                     &mut bmi,
                     DIB_RGB_COLORS,
-                );
-            }
+                )
+            } else {
+                0
+            };
 
             SelectObject(hdc_mem, old_obj);
             let _ = DeleteObject(hbm);
             let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
 
-            if !blt_ok {
+            if !blt_ok || dib_lines == 0 {
                 return Err("Screen capture failed".to_string());
             }
 
@@ -1546,7 +1567,8 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
                 };
                 let t_low = title.to_lowercase();
                 if title.is_empty()
-                    || t_low.starts_with("rom")
+                    || t_low == "rom"
+                    || t_low.starts_with("rom —")
                     || t_low == "program manager"
                     || t_low == "task switching"
                     || t_low == "windows input experience"
@@ -1597,7 +1619,7 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
 
                 let (tx, ty) = compute_companion_perch(
                     (wr.left, wr.top, wr.right, wr.bottom),
-                    (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
+                    (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom),
                     mw,
                     mh,
                     (pt.x, pt.y),
@@ -1669,14 +1691,18 @@ pub fn spawn_workspace_auto_follower(app: AppHandle) {
     });
 }
 
-/// Finds the topmost visible non-Rom application window sitting inside a given monitor rectangle.
+/// Finds the topmost visible non-Rom, non-private application window sitting inside a given monitor rectangle.
 fn find_top_window_on_rect(mx: i32, my: i32, mw: i32, mh: i32) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+        use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-            IsWindowVisible,
+            EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
         };
 
         struct Probe {
@@ -1700,10 +1726,35 @@ fn find_top_window_on_rect(mx: i32, my: i32, mw: i32, mh: i32) -> Option<String>
             let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string();
             let low = title.to_lowercase();
             if title.is_empty()
-                || low.starts_with("rom")
+                || low == "rom"
+                || low.starts_with("rom —")
                 || low == "program manager"
                 || low == "windows input experience"
             {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut proc_name = String::new();
+            if pid != 0 {
+                if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = vec![0u16; 512];
+                    let mut plen = pbuf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        hproc,
+                        PROCESS_NAME_WIN32,
+                        windows::core::PWSTR(pbuf.as_mut_ptr()),
+                        &mut plen,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                        proc_name = full.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                    }
+                    let _ = CloseHandle(hproc);
+                }
+            }
+            if crate::policy::is_private_window(&proc_name, &title) {
                 return BOOL(1);
             }
             let mut r = RECT::default();
@@ -1828,30 +1879,73 @@ pub fn move_rom_to_monitor(app: &AppHandle, monitor_index: usize) -> Result<Moni
 }
 
 /// Captures the active foreground window rectangle as raw PNG bytes for fast local WinRT OCR Screen Recall.
+/// Enforces Privacy Blackout atomically on the live foreground HWND right before capturing.
 pub fn capture_foreground_window_png() -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
+        use windows::Win32::Foundation::{CloseHandle, RECT};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic,
+        };
         let mut rect = RECT::default();
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
                 return None;
             }
+            let len = GetWindowTextLengthW(hwnd);
+            let title = if len > 0 {
+                let mut tbuf = vec![0u16; (len + 1) as usize];
+                let n = GetWindowTextW(hwnd, &mut tbuf);
+                String::from_utf16_lossy(&tbuf[..n as usize]).trim().to_string()
+            } else {
+                String::new()
+            };
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut proc_name = String::new();
+            if pid != 0 {
+                if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = vec![0u16; 512];
+                    let mut plen = pbuf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        hproc,
+                        PROCESS_NAME_WIN32,
+                        windows::core::PWSTR(pbuf.as_mut_ptr()),
+                        &mut plen,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                        proc_name = full.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                    }
+                    let _ = CloseHandle(hproc);
+                }
+            }
+            if crate::policy::is_private_window(&proc_name, &title) {
+                return None;
+            }
             if GetWindowRect(hwnd, &mut rect).is_err() {
                 return None;
             }
         }
-        let w = (rect.right - rect.left).clamp(160, 2560);
-        let h = (rect.bottom - rect.top).clamp(120, 1440);
-        let cap = capture_screen_region(rect.left, rect.top, w, h).ok()?;
-        if cap.black_frame_detected {
+        let w = (rect.right - rect.left).clamp(160, 3840);
+        let h = (rect.bottom - rect.top).clamp(120, 2160);
+        let (rgba, black) = capture_region_rgba(rect.left, rect.top, w, h).ok()?;
+        if black {
             return None;
         }
-        base64::engine::general_purpose::STANDARD
-            .decode(&cap.image_base64)
-            .ok()
+        let mut png_bytes = Vec::new();
+        let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+        dyn_img
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .ok()?;
+        Some(png_bytes)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1870,7 +1964,7 @@ pub fn arrange_windows_side_by_side(
         use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
-            SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER, SW_RESTORE,
+            IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER, SW_RESTORE,
         };
 
         let find_hwnd = |needle: &str| -> Option<(HWND, String)> {
@@ -1890,7 +1984,7 @@ pub fn arrange_windows_side_by_side(
                 let copied = GetWindowTextW(hwnd, &mut buf);
                 let title = String::from_utf16_lossy(&buf[..copied as usize]);
                 let low = title.to_lowercase();
-                if low.starts_with("rom") {
+                if low == "rom" || low.starts_with("rom —") {
                     return BOOL(1);
                 }
                 let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -1927,7 +2021,7 @@ pub fn arrange_windows_side_by_side(
         let mut moved = Vec::new();
         if let Some((hwnd, title)) = left_hit {
             unsafe {
-                if IsIconic(hwnd).as_bool() {
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
                 let _ = SetWindowPos(hwnd, None, mon_pos.x, mon_pos.y, half_w, full_h, SWP_NOZORDER);
@@ -1937,7 +2031,7 @@ pub fn arrange_windows_side_by_side(
         }
         if let Some((hwnd, title)) = right_hit {
             unsafe {
-                if IsIconic(hwnd).as_bool() {
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
                 let _ = SetWindowPos(
@@ -2123,9 +2217,42 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                 last_seq = seq;
                 let now = Instant::now();
 
+                // Privacy Blackout: skip clipboard entries flagged by password managers
+                // (`ExcludeClipboardContentFromMonitorProcessing`) or copied from a private window!
+                #[cfg(target_os = "windows")]
+                let clipboard_is_private = {
+                    use windows::Win32::System::DataExchange::{
+                        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+                    };
+                    let mut exclude = false;
+                    let fmt_name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing\0"
+                        .encode_utf16()
+                        .collect();
+                    unsafe {
+                        let fmt_id = RegisterClipboardFormatW(windows::core::PCWSTR(fmt_name.as_ptr()));
+                        if fmt_id != 0 && IsClipboardFormatAvailable(fmt_id).is_ok() {
+                            exclude = true;
+                        }
+                    }
+                    if !exclude {
+                        if let Some((fg_app, fg_title)) = crate::observer::get_foreground_window_info() {
+                            if crate::policy::is_private_window(&fg_app, &fg_title) {
+                                exclude = true;
+                            }
+                        }
+                    }
+                    exclude
+                };
+                #[cfg(not(target_os = "windows"))]
+                let clipboard_is_private = false;
+
+                if clipboard_is_private {
+                    continue;
+                }
+
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     if let Ok(text) = cb.get_text() {
-                        let trimmed = text.trim().to_string();
+                        let trimmed = crate::policy::redact_sensitive_text(text.trim());
                         if !trimmed.is_empty() {
                             // Always share latest clipboard snippet quietly with HUD (only visible when HUD is open)
                             let _ = app.emit(
@@ -2140,7 +2267,7 @@ pub fn spawn_double_copy_watcher(app: AppHandle) {
                                 .map(|t| now.duration_since(t).as_millis())
                                 .unwrap_or(9999);
                             let is_intentional_double =
-                                elapsed_ms >= 100 && elapsed_ms <= 650 && trimmed == last_text;
+                                (100..=650).contains(&elapsed_ms) && trimmed == last_text;
 
                             let cooldown_ok = last_cloud_time
                                 .map(|t| now.duration_since(t) >= Duration::from_secs(4))
@@ -2223,15 +2350,11 @@ pub fn show_screen_overlay(app: &AppHandle, payload: OverlayPayload) -> Result<(
         return Err("Overlay window not initialized".to_string());
     };
 
-    // Match the exact physical monitor where Rom currently sits!
-    if let Some(mascot) = app.get_webview_window("mascot") {
-        if let Ok(Some(mon)) = mascot.current_monitor() {
-            let pos = mon.position();
-            let size = mon.size();
-            let _ = overlay.set_position(tauri::Position::Physical(*pos));
-            let _ = overlay.set_size(tauri::Size::Physical(*size));
-        }
-    }
+    // Span the entire multi-monitor virtual desktop so normalized coords (0..1 across vx..vx+vw)
+    // draw rings on the exact right monitor and pixel without single-monitor offset!
+    let (vx, vy, vw, vh) = get_virtual_screen_bounds();
+    let _ = overlay.set_position(tauri::Position::Physical(PhysicalPosition::new(vx, vy)));
+    let _ = overlay.set_size(tauri::Size::Physical(PhysicalSize::new(vw as u32, vh as u32)));
 
     // Click-through + NOACTIVATE so showing the highlight ring NEVER steals focus from the app underneath!
     let _ = overlay.set_ignore_cursor_events(true);
@@ -2277,8 +2400,8 @@ pub fn show_screen_overlay(app: &AppHandle, payload: OverlayPayload) -> Result<(
 
     let nonce = OVERLAY_NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let app_clone = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(dur + 250));
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(dur + 250)).await;
         if OVERLAY_NONCE.load(std::sync::atomic::Ordering::SeqCst) == nonce {
             if let Some(win) = app_clone.get_webview_window("overlay") {
                 let _ = win.hide();
@@ -2287,6 +2410,89 @@ pub fn show_screen_overlay(app: &AppHandle, payload: OverlayPayload) -> Result<(
     });
 
     Ok(())
+}
+
+/// Assigns a spawned child process (`llama-server.exe`, `whisper-server.exe`, `piper.exe`)
+/// to a process-wide Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// so the OS kernel immediately cleans up all child daemons even if Rom crashes or is force-killed.
+pub fn assign_child_to_job_object(child: &std::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                h_job: *mut c_void,
+                job_object_info_class: u32,
+                lp_job_object_info: *const c_void,
+                cb_job_object_info_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        }
+
+        static JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+        let job_raw = *JOB_HANDLE.get_or_init(|| unsafe {
+            let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if !h.is_null() {
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    h,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+            }
+            h as usize
+        });
+
+        if job_raw != 0 {
+            unsafe {
+                let _ = AssignProcessToJobObject(job_raw as *mut c_void, child.as_raw_handle());
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = child;
+    }
 }
 
 pub fn clear_screen_overlay(app: &AppHandle) -> Result<(), String> {

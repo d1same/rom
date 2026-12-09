@@ -1,7 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import type { MascotState, OrbColorPreset, SkinId } from "../types/rom";
 import { KiboPebbleSvg } from "./KiboPebbleSvg";
-import { Mascot3DCanvas, type MascotTrick } from "./Mascot3DCanvas";
+import type { MascotTrick } from "./Mascot3DCanvas";
+
+const LazyMascot3DCanvas = lazy(() =>
+  import("./Mascot3DCanvas").then((mod) => ({ default: mod.Mascot3DCanvas })),
+);
 
 export type { MascotTrick };
 
@@ -76,28 +80,37 @@ export const MascotRenderer: React.FC<MascotRendererProps> = ({
       className={`relative flex items-center justify-center ${className}`}
     >
       {use3D ? (
-        <Mascot3DCanvas
-          state={state}
-          orbColor={orbColor}
-          size={size}
-          lookX={look.x}
-          lookY={look.y}
-          audioLevel={audioLevel}
-          trickSignal={trickSignal}
-          squishNonce={squishKey}
-          orbitDrag={orbitDrag}
-          onWebGlError={handleWebGlError}
-        />
+        <Suspense
+          fallback={
+            <div className="w-full h-full flex items-center justify-center">
+              <KiboPebbleSvg state={state} orbColor={orbColor} lookX={look.x} lookY={look.y} />
+            </div>
+          }
+        >
+          <LazyMascot3DCanvas
+            state={state}
+            orbColor={orbColor}
+            size={size}
+            lookX={look.x}
+            lookY={look.y}
+            audioLevel={audioLevel}
+            trickSignal={trickSignal}
+            squishNonce={squishKey}
+            orbitDrag={orbitDrag}
+            onWebGlError={handleWebGlError}
+          />
+        </Suspense>
       ) : (
         <div className="w-full h-full flex items-center justify-center">
           <KiboPebbleSvg state={state} orbColor={orbColor} lookX={look.x} lookY={look.y} />
         </div>
       )}
 
-      {use3D && alertCount > 0 && (state === "alert" || enableIdleTricks) && (
+      {alertCount > 0 && (state === "alert" || enableIdleTricks) && (
         onAlertBadgeClick ? (
           <button
             type="button"
+            aria-label={`${alertCount} notification${alertCount === 1 ? "" : "s"}, open inbox`}
             title={`${alertCount} notification${alertCount === 1 ? "" : "s"} — click to open inbox`}
             onMouseDown={(e) => {
               e.stopPropagation();

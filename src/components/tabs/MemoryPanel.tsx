@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Brain, Pin, Plus, Search, Trash2 } from "lucide-react";
 import type { MemoryCategory, MemoryEntry, MemoryStats } from "../../types/rom";
 import {
@@ -30,36 +30,58 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
   const [newContent, setNewContent] = useState("");
   const [newClient, setNewClient] = useState(activeClient ?? "");
   const [newPinned, setNewPinned] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const clientEditedRef = useRef(false);
+  const searchGenRef = useRef(0);
+
+  useEffect(() => {
+    if (!clientEditedRef.current && activeClient) {
+      setNewClient(activeClient);
+    }
+  }, [activeClient]);
 
   const refresh = useCallback(async () => {
+    const gen = ++searchGenRef.current;
     const [list, st] = await Promise.all([
       listMemories(query, catFilter === "all" ? undefined : catFilter, 60),
       getMemoryStats(),
     ]);
-    setMemories(list);
-    setStats(st);
+    if (gen === searchGenRef.current) {
+      setMemories(list);
+      setStats(st);
+    }
   }, [query, catFilter]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    const t = window.setTimeout(() => void refresh(), query ? 180 : 0);
+    return () => window.clearTimeout(t);
+  }, [refresh, query]);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = newContent.trim();
-    if (!raw) return;
-    const scan = scanAndRedactSecrets(raw);
-    await saveMemory({
-      category: newCat,
-      title: scan.redactedText.slice(0, 64),
-      content: scan.redactedText,
-      client: newClient.trim() || null,
-      pinned: newPinned,
-      importance: newPinned ? 5 : 4,
-    });
-    setNewContent("");
-    setNewPinned(false);
-    await refresh();
+    if (!raw || submitting) return;
+    setSubmitting(true);
+    setSaveError(null);
+    try {
+      const scan = scanAndRedactSecrets(raw);
+      await saveMemory({
+        category: newCat,
+        title: scan.redactedText.slice(0, 64),
+        content: scan.redactedText,
+        client: newClient.trim() || null,
+        pinned: newPinned,
+        importance: newPinned ? 5 : 4,
+      });
+      setNewContent("");
+      setNewPinned(false);
+      await refresh();
+    } catch (err) {
+      setSaveError(String(err));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -89,6 +111,7 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
       <form onSubmit={(e) => void handleAdd(e)} className="rom-panel p-2.5 space-y-2">
         <div className="flex items-center gap-1.5">
           <select
+            aria-label="Memory category"
             value={newCat}
             onChange={(e) => setNewCat(e.target.value as MemoryCategory)}
             className="rom-input px-2 py-1 text-[11px]"
@@ -101,8 +124,12 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
           </select>
           <input
             type="text"
+            aria-label="Client name"
             value={newClient}
-            onChange={(e) => setNewClient(e.target.value)}
+            onChange={(e) => {
+              clientEditedRef.current = true;
+              setNewClient(e.target.value);
+            }}
             placeholder="Client (optional)"
             className="rom-input flex-1 px-2 py-1 text-[11px] select-text"
           />
@@ -111,7 +138,7 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
               type="checkbox"
               checked={newPinned}
               onChange={(e) => setNewPinned(e.target.checked)}
-              className="accent-emerald-400"
+              style={{ accentColor: "var(--rom-accent)" }}
             />
             Pin
           </label>
@@ -119,6 +146,7 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
         <div className="flex items-center gap-1.5">
           <input
             type="text"
+            aria-label="Memory content"
             value={newContent}
             onChange={(e) => setNewContent(e.target.value)}
             placeholder={
@@ -130,13 +158,18 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
           />
           <button
             type="submit"
-            disabled={!newContent.trim()}
+            disabled={!newContent.trim() || submitting}
             className="rom-btn-primary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs disabled:opacity-45 cursor-pointer shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
-            Teach
+            {submitting ? "Saving..." : "Teach"}
           </button>
         </div>
+        {saveError && (
+          <div style={{ color: "var(--rom-danger)" }} className="text-[10px]">
+            Failed to save memory: {saveError}
+          </div>
+        )}
       </form>
 
       {/* Search & Category Filter */}
@@ -212,6 +245,7 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
+                    aria-label={m.pinned ? "Unpin memory" : "Pin memory"}
                     title={m.pinned ? "Unpin (normal recall)" : "Pin (always recall on every chat)"}
                     onClick={async () => {
                       await togglePinMemory(m.id, !m.pinned);
@@ -224,12 +258,13 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
                   </button>
                   <button
                     type="button"
+                    aria-label="Forget this memory"
                     title="Forget this memory"
                     onClick={async () => {
                       await deleteMemory(m.id);
                       await refresh();
                     }}
-                    className="p-0.5 text-[var(--rom-text-muted)] hover:text-rose-300 cursor-pointer"
+                    className="p-0.5 text-[var(--rom-text-muted)] hover:text-[var(--rom-danger)] cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" strokeWidth={1.75} />
                   </button>

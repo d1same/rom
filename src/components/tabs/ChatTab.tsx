@@ -154,6 +154,7 @@ interface ChatMessage {
   savedToMemory?: boolean;
   openedInOutlook?: boolean;
   pendingAction?: DesktopActionRequest;
+  pendingThenType?: string;
   actionStatus?: "pending" | "done" | "cancelled";
 }
 
@@ -297,12 +298,18 @@ export const ChatTab: React.FC<Props> = ({
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [input, setInput] = useState("");
   const [attachedImage, setAttachedImage] = useState<string | null>(null);
   const [attachedLabel, setAttachedLabel] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const streamGenRef = useRef(0);
+  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
   const [liveVoiceStatus, setLiveVoiceStatus] = useState<"off" | "listening" | "capturing" | "transcribing">("off");
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
@@ -313,6 +320,7 @@ export const ChatTab: React.FC<Props> = ({
   const sendMessageRef = useRef<((rawText: string) => Promise<void>) | null>(null);
   const [forceWeb, setForceWeb] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedVaultId, setCopiedVaultId] = useState<number | null>(null);
 
   // Rolling proactive task state so "yes, draft it" / "open #2" / "search online for that" works naturally!
   const [lastEmails, setLastEmails] = useState<OutlookEmailSummary[]>([]);
@@ -390,6 +398,10 @@ export const ChatTab: React.FC<Props> = ({
 
   useEffect(() => {
     if (clearSignal > 0) {
+      streamGenRef.current += 1;
+      cancelAgentRef.current = true;
+      activeSpeechBufRef.current?.cancel();
+      setStreamingMsgId(null);
       setMessages([]);
       setTsHistory([]);
       setTsSymptom("");
@@ -403,7 +415,15 @@ export const ChatTab: React.FC<Props> = ({
   }, [clearSignal]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const el = scrollContainerRef.current;
+    if (!el) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+      return;
+    }
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom < 120) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+    }
   }, [messages, busy]);
 
   const sendMessage = useCallback(
@@ -418,14 +438,17 @@ export const ChatTab: React.FC<Props> = ({
         followUp?: { kind: "failed" | "explain" };
       }
     ) => {
+      if (busyRef.current) return;
       const img = opts?.imageB64 !== undefined ? opts.imageB64 : attachedImage;
       const imgLbl = opts?.imageLbl !== undefined ? opts.imageLbl : attachedLabel;
       const text = rawText.trim();
       if (!text && !img && !opts?.followUp) return;
 
+      const gen = streamGenRef.current;
       const useMode = opts?.forceMode ?? inferNaturalMode(text);
       const low = text.toLowerCase();
       const useForceWeb = Boolean(opts?.forceWebSearch) || forceWeb;
+      busyRef.current = true;
       setBusy(true);
       setInput("");
       setForceWeb(false);
@@ -453,7 +476,7 @@ export const ChatTab: React.FC<Props> = ({
       };
 
       // Build compact multi-turn conversation history so short follow-ups ("which one is cheapest?", "check Best Buy instead", "add 8% tax") work!
-      const recentHistoryObjs = messages
+      const recentHistoryObjs = messagesRef.current
         .slice(-8)
         .filter((m) => m.text.trim().length > 0)
         .map((m) => ({
@@ -1461,8 +1484,9 @@ export const ChatTab: React.FC<Props> = ({
                       ? {
                           ...m,
                           statusNote: `Ready on ${loc.label}`,
-                          text: `Confirm desktop action: **${visualCmd.actionType.replace("_", " ")} ${loc.label}**`,
+                          text: `Confirm desktop action: **${visualCmd.actionType.replace("_", " ")} ${loc.label}**${visualCmd.thenType ? ` then type "${visualCmd.thenType}"` : ""}`,
                           pendingAction: actReq,
+                          pendingThenType: visualCmd.thenType,
                           actionStatus: "pending",
                         }
                       : m
@@ -1780,12 +1804,22 @@ export const ChatTab: React.FC<Props> = ({
             setTsHistory([]);
           }
 
+          const fixPlaceholderId = pushRom({
+            text: "",
+            statusNote: "Finding the cleanest 1-step fix...",
+            vaultHits,
+            recalledMemoryCount: recalledMems.length,
+            learnedNote: autoLearnedNote,
+          });
+          setStreamingMsgId(fixPlaceholderId);
+
           const raw = await askOllamaStream({
             requestId: `fix-${Date.now()}`,
             systemPrompt: buildTroubleshooterSystemPrompt() + memorySystemBlock,
             userPrompt: buildTroubleshooterUserPrompt(symptom, hist, opts?.followUp),
             imagesBase64: img ? [img] : undefined,
           });
+          if (streamGenRef.current !== gen) return;
           const nextNum =
             opts?.followUp?.kind === "explain" ? Math.max(1, hist.length) : hist.length + 1;
           const step = parseTroubleshootJson(raw, nextNum);
@@ -1794,13 +1828,18 @@ export const ChatTab: React.FC<Props> = ({
               ? [...hist.slice(0, -1), step]
               : [...hist, step];
           setTsHistory(nextHist);
-          pushRom({
-            text: step.instruction,
-            step,
-            vaultHits,
-            recalledMemoryCount: recalledMems.length,
-            learnedNote: autoLearnedNote,
-          });
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === fixPlaceholderId
+                ? {
+                    ...m,
+                    statusNote: undefined,
+                    text: step.instruction,
+                    step,
+                  }
+                : m
+            )
+          );
           return;
         }
 
@@ -1899,6 +1938,7 @@ export const ChatTab: React.FC<Props> = ({
           recalledMemoryCount: recalledMems.length,
           learnedNote: autoLearnedNote,
         });
+        setStreamingMsgId(romId);
 
         let webResults: WebSearchResult[] = [];
         let webContextBlock = "";
@@ -1951,6 +1991,7 @@ export const ChatTab: React.FC<Props> = ({
         const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
           "rom://ai-chunk",
           (ev) => {
+            if (streamGenRef.current !== gen) return;
             if (ev.requestId === reqId && ev.delta) {
               speechBuf?.push(ev.delta);
               setMessages((prev) =>
@@ -1970,6 +2011,10 @@ export const ChatTab: React.FC<Props> = ({
                 : `${contextHeader}${convoBlock}${scan.redactedText || "Explain what is on this screenshot and what I should do first."}${webContextBlock}`,
             imagesBase64: finalImages.length > 0 ? finalImages : undefined,
           });
+          if (streamGenRef.current !== gen) {
+            speechBuf?.cancel();
+            return;
+          }
           const delegatedGoal = extractRunTaskDirective(full);
           if (delegatedGoal && settings.allowActions) {
             speechBuf?.cancel();
@@ -2080,13 +2125,16 @@ export const ChatTab: React.FC<Props> = ({
           unlisten();
         }
       } catch (err) {
-        pushRom({ text: `Couldn't complete that: ${String(err)}` });
+        if (streamGenRef.current === gen) {
+          pushRom({ text: `Couldn't complete that: ${String(err)}` });
+        }
       } finally {
+        busyRef.current = false;
         setBusy(false);
+        setStreamingMsgId(null);
       }
     },
     [
-      messages,
       lastEmails,
       lastReviewTopic,
       attachedImage,
@@ -2248,9 +2296,21 @@ export const ChatTab: React.FC<Props> = ({
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-2">
       {showConversationArea && (
-        <div className="flex-1 min-h-0 overflow-y-auto rom-scroll space-y-2 pr-0.5">
+        <div
+          ref={scrollContainerRef}
+          role="log"
+          aria-live="polite"
+          className="flex-1 min-h-0 overflow-y-auto rom-scroll space-y-2 pr-0.5"
+        >
           {blackFrameWarning && (
-            <div className="rounded-[6px] border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px]">
+            <div
+              style={{
+                borderColor: "var(--rom-warning)",
+                backgroundColor: "var(--rom-warning-bg)",
+                color: "var(--rom-warning)",
+              }}
+              className="rounded-[6px] border px-2.5 py-1.5 text-[11px]"
+            >
               Capture Protection saw a black frame — highlight text &amp; press <kbd className="rom-kbd">Ctrl+C</kbd>.
             </div>
           )}
@@ -2294,7 +2354,7 @@ export const ChatTab: React.FC<Props> = ({
                         borderColor: "var(--rom-border-strong)",
                       }
                     : {
-                        backgroundColor: "rgba(255,255,255,0.03)",
+                        backgroundColor: "var(--rom-surface-subtle)",
                         borderColor: "var(--rom-border)",
                       }
                 }
@@ -2350,10 +2410,12 @@ export const ChatTab: React.FC<Props> = ({
                           onClick={async () => {
                             await copyToClipboard(h.resolution);
                             await incrementFixReused(h.id);
+                            setCopiedVaultId(h.id);
+                            window.setTimeout(() => setCopiedVaultId(null), 1400);
                           }}
                           className="rom-btn-primary px-1.5 py-0.5 text-[9px] shrink-0 cursor-pointer"
                         >
-                          Copy
+                          {copiedVaultId === h.id ? "Copied" : "Copy"}
                         </button>
                       </div>
                     ))}
@@ -2361,7 +2423,14 @@ export const ChatTab: React.FC<Props> = ({
                 )}
 
                 {m.wrongClientWarn && (
-                  <div className="rounded-[5px] border border-rose-500/45 bg-rose-500/15 p-1.5 text-[10px] text-rose-300 flex items-start gap-1.5">
+                  <div
+                    style={{
+                      borderColor: "var(--rom-danger)",
+                      backgroundColor: "var(--rom-danger-bg)",
+                      color: "var(--rom-danger)",
+                    }}
+                    className="rounded-[5px] border p-1.5 text-[10px] flex items-start gap-1.5"
+                  >
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                     <span>
                       Active window is <strong>{m.wrongClientWarn.activeClient}</strong>, but reply mentions{" "}
@@ -2468,7 +2537,7 @@ export const ChatTab: React.FC<Props> = ({
                   <RichMessage text={m.text} expanded={fullView} />
                 ) : (
                   <div className="whitespace-pre-wrap leading-relaxed select-text">
-                    {m.text || (busy ? (m.statusNote || "Thinking...") : "")}
+                    {m.text || (m.id === streamingMsgId ? (m.statusNote || "Thinking...") : "")}
                   </div>
                 )}
 
@@ -2550,6 +2619,13 @@ export const ChatTab: React.FC<Props> = ({
                         const act = m.pendingAction!;
                         try {
                           const res = await executeDesktopAction(act);
+                          if (m.pendingThenType && res.ok) {
+                            await executeDesktopAction({
+                              kind: "type_text",
+                              text: m.pendingThenType,
+                              label: "Type text",
+                            });
+                          }
                           setMessages((prev) =>
                             prev.map((x) =>
                               x.id === m.id
@@ -2737,6 +2813,7 @@ export const ChatTab: React.FC<Props> = ({
         <input
           ref={inputRef}
           type="text"
+          aria-label="Ask Rom"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder={
@@ -2753,6 +2830,8 @@ export const ChatTab: React.FC<Props> = ({
         />
         <button
           type="button"
+          aria-label={forceWeb ? "Disable forced web search" : "Search live web"}
+          aria-pressed={forceWeb}
           disabled={busy}
           onClick={() => {
             setForceWeb((v) => !v);
@@ -2775,6 +2854,7 @@ export const ChatTab: React.FC<Props> = ({
         </button>
         <button
           type="button"
+          aria-label="Look at my screen"
           disabled={busy}
           onClick={() => void handleSeeScreen()}
           title={
@@ -2789,6 +2869,8 @@ export const ChatTab: React.FC<Props> = ({
         </button>
         <button
           type="button"
+          aria-label={liveVoiceStatus === "off" ? "Start live voice" : "Stop live voice"}
+          aria-pressed={liveVoiceStatus !== "off"}
           onClick={() => void toggleLiveVoice()}
           title={
             liveVoiceStatus === "off"
@@ -2807,10 +2889,11 @@ export const ChatTab: React.FC<Props> = ({
         </button>
         <button
           type="button"
+          aria-label="One-shot voice dictation"
           disabled={listening || busy || liveVoiceStatus !== "off"}
           onClick={() => void handleVoice()}
           title="One-shot Mic Dictation (Whisper AI)"
-          style={{ color: listening ? "#e59a3c" : "var(--rom-text-sec)" }}
+          style={{ color: listening ? "var(--rom-warning)" : "var(--rom-text-sec)" }}
           className={`rounded-[5px] p-1.5 hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-accent)] transition cursor-pointer ${
             listening ? "animate-pulse" : ""
           }`}
@@ -2819,6 +2902,7 @@ export const ChatTab: React.FC<Props> = ({
         </button>
         <button
           type="submit"
+          aria-label="Send message"
           disabled={busy || (!input.trim() && !attachedImage)}
           title="Send (Enter)"
           style={{

@@ -239,7 +239,12 @@ pub fn settings_file_path() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
-use crate::security;
+use crate::{policy, security};
+
+fn settings_io_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub fn load_settings_from_disk() -> Option<RomSettings> {
     let path = settings_file_path();
@@ -263,6 +268,13 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
     if !settings.lan_server_url.trim().is_empty() {
         settings.lan_server_url = security::validate_private_lan_url(&settings.lan_server_url)
             .unwrap_or_default();
+    }
+    // Enforce Tier-0 user-profile boundary on second_brain_path even if settings.json was tampered
+    if settings.second_brain_path.trim().is_empty()
+        || policy::validate_safe_user_file_path(std::path::Path::new(&settings.second_brain_path))
+            .is_err()
+    {
+        settings.second_brain_path = default_second_brain_path();
     }
     // Migrate legacy Ctrl+Shift+X (conflicts with MSP RMM tools) to Ctrl+Alt+S automatically
     let mut migrated = false;
@@ -294,14 +306,30 @@ pub fn load_settings_from_disk() -> Option<RomSettings> {
 }
 
 pub fn save_settings_to_disk(settings: &RomSettings) -> Result<(), String> {
+    let _io_guard = settings_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = settings_file_path();
     let mut to_disk = settings.clone();
-    // Protect sensitive API tokens at rest using Windows DPAPI (bound to current user profile)
-    to_disk.github_update_token = security::protect_secret(&to_disk.github_update_token);
-    to_disk.gemini_api_key = security::protect_secret(&to_disk.gemini_api_key);
-    to_disk.lan_server_api_key = security::protect_secret(&to_disk.lan_server_api_key);
+    // Protect sensitive API tokens at rest using Windows DPAPI (refuse silent plaintext fallback)
+    to_disk.github_update_token = security::protect_secret(&to_disk.github_update_token)?;
+    to_disk.gemini_api_key = security::protect_secret(&to_disk.gemini_api_key)?;
+    to_disk.lan_server_api_key = security::protect_secret(&to_disk.lan_server_api_key)?;
     let json = serde_json::to_string_pretty(&to_disk).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    // Atomic write-then-rename so crashes or concurrent updates never truncate settings.json
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    if fs::rename(&tmp_path, &path).is_err() {
+        // Windows rename can fail if destination exists on older filesystems — copy/remove fallback
+        let _ = fs::copy(&tmp_path, &path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
 }
 
 impl RomSettings {

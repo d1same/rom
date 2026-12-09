@@ -105,33 +105,36 @@ pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
         );
     }
 
-    let (host, port_opt) = if let Some(after_bracket) = rest.strip_prefix("[::1]") {
-        let port_str = after_bracket.strip_prefix(':');
-        if !after_bracket.is_empty() && port_str.is_none() {
-            return Err("Invalid IPv6 loopback server URL.".to_string());
-        }
-        ("[::1]", port_str)
-    } else if let Some((h, p)) = rest.split_once(':') {
-        (h, Some(p))
-    } else {
-        (rest, None)
-    };
-
-    if let Some(p) = port_opt {
-        let port: u16 = p
-            .parse()
-            .map_err(|_| "Invalid port number in GPU Server URL.".to_string())?;
-        if port == 0 {
+    // Parse with WHATWG URL parser so decimal/hex/octal/shortened IPs (e.g. 2852039166, 0xa9fea9fe, 169.254.43518)
+    // are canonicalized to Host::Ipv4 / Host::Ipv6 instead of bypassing IP range checks as bare hostnames!
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Invalid GPU Server URL format.".to_string())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "GPU Server URL must be a bare host or host:port without credentials, paths, or query parameters."
+                .to_string(),
+        );
+    }
+    if let Some(p) = parsed.port() {
+        if p == 0 {
             return Err("Port 0 is not valid for GPU Server URL.".to_string());
         }
     }
 
-    let low = host.to_ascii_lowercase();
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| "Missing hostname in GPU Server URL.".to_string())?;
+    let low = host_str.to_ascii_lowercase();
     if low.is_empty() || low.starts_with('.') || low.ends_with('.') || low.contains("..") {
         return Err("Invalid hostname in GPU Server URL.".to_string());
     }
 
-    // Always block link-local / cloud metadata IPs even over HTTPS
+    // Canonical IPv4 check (catches canonical, decimal, hex, octal, and shortened forms via reqwest::Url)
     if let Ok(ip) = low.parse::<std::net::Ipv4Addr>() {
         let octets = ip.octets();
         let is_link_local = octets[0] == 169 && octets[1] == 254;
@@ -152,10 +155,24 @@ pub fn validate_private_lan_url(raw: &str) -> Result<String, String> {
         );
     }
 
+    // Canonical IPv6 check: allow only loopback [::1]
+    if low.starts_with('[') && low.ends_with(']') {
+        if low == "[::1]" {
+            return Ok(trimmed.to_string());
+        }
+        return Err("Refused non-loopback IPv6 literal in GPU Server URL.".to_string());
+    }
+
     let valid_hostname_chars = low
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    let is_loopback = matches!(low.as_str(), "localhost" | "[::1]");
+    let is_numeric_or_hex_literal = low.chars().all(|c| c.is_ascii_digit())
+        || (low.starts_with("0x") && low[2..].chars().all(|c| c.is_ascii_hexdigit()));
+    if is_numeric_or_hex_literal {
+        return Err("Refused numeric/hex IP literal in GPU Server URL.".to_string());
+    }
+
+    let is_loopback = low == "localhost";
     let is_bare_lan_hostname = !low.contains('.')
         && valid_hostname_chars
         && !low.starts_with('-')
@@ -188,24 +205,28 @@ pub fn is_safe_http_url(raw: &str) -> bool {
     if s.len() < 10 || s.len() > 2048 {
         return false;
     }
-    let after_scheme = if let Some(r) = s.strip_prefix("https://") {
-        r
-    } else if let Some(r) = s.strip_prefix("http://") {
-        r
-    } else {
-        return false;
-    };
     if s.chars()
         .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
     {
         return false;
     }
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    let Ok(parsed) = reqwest::Url::parse(s) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    let host = authority.split(':').next().unwrap_or("");
-    !host.is_empty() && host.contains('.')
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !host.is_empty()
+        && host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
 }
 
 /// Strictly validates GitHub Release download URLs for Rom's own repository (`d1same/rom`).
@@ -245,19 +266,46 @@ pub fn validate_rom_update_url(url: &str) -> Result<(), String> {
 
 /// Validates a redirect hop URL during GitHub release or llama.cpp downloads.
 pub fn is_trusted_github_redirect_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
+/// Validates a redirect hop URL during Hugging Face model downloads.
+pub fn is_trusted_hf_redirect_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "github.com"
-        || h == "api.github.com"
-        || h == "objects.githubusercontent.com"
-        || h == "release-assets.githubusercontent.com"
-        || h.ends_with(".githubusercontent.com")
+    h == "huggingface.co"
+        || h == "hf.co"
+        || h.ends_with(".huggingface.co")
+        || h.ends_with(".hf.co")
+        || h == "cdn-lfs.huggingface.co"
+        || h == "cdn-lfs-us-1.huggingface.co"
+        || h == "cdn-lfs-eu-1.huggingface.co"
+        || h.ends_with(".xethub.hf.co")
+        || h.ends_with(".r2.cloudflarestorage.com")
+}
+
+fn has_unsafe_download_url_chars(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || low.contains("..")
+        || low.contains("%2e")
+        || low.contains("%2f")
+        || low.contains('\\')
+        || low.contains('@')
+        || low.contains('#')
 }
 
 /// Validates a llama.cpp Windows release zip URL from `ggml-org/llama.cpp`.
 pub fn validate_llama_release_url(url: &str) -> Result<(), String> {
     let s = url.trim();
     let low = s.to_ascii_lowercase();
-    if low.contains("..") || low.contains("%2e") || low.contains('\\') || low.contains('@') {
+    if has_unsafe_download_url_chars(s) || low.contains('?') {
         return Err("Refused unsafe llama.cpp download URL.".to_string());
     }
     if s.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/") && low.ends_with(".zip") {
@@ -270,7 +318,7 @@ pub fn validate_llama_release_url(url: &str) -> Result<(), String> {
 pub fn validate_whisper_release_url(url: &str) -> Result<(), String> {
     let s = url.trim();
     let low = s.to_ascii_lowercase();
-    if low.contains("..") || low.contains("%2e") || low.contains('\\') || low.contains('@') {
+    if has_unsafe_download_url_chars(s) || low.contains('?') {
         return Err("Refused unsafe whisper.cpp download URL.".to_string());
     }
     if s.starts_with("https://github.com/ggml-org/whisper.cpp/releases/download/") && low.ends_with(".zip") {
@@ -283,7 +331,7 @@ pub fn validate_whisper_release_url(url: &str) -> Result<(), String> {
 pub fn validate_whisper_model_url(url: &str) -> Result<(), String> {
     let s = url.trim();
     let low = s.to_ascii_lowercase();
-    if low.contains("..") || low.contains("%2e") || low.contains('\\') || low.contains('@') {
+    if has_unsafe_download_url_chars(s) {
         return Err("Refused unsafe Whisper model URL.".to_string());
     }
     if s.starts_with("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-")
@@ -311,13 +359,13 @@ pub fn is_safe_hf_rel_path(rel: &str) -> bool {
 // WINDOWS DPAPI SECRET ENCRYPTION AT REST (CryptProtectData / CryptUnprotectData)
 // =========================================================================
 
-pub fn protect_secret(plaintext: &str) -> String {
+pub fn protect_secret(plaintext: &str) -> Result<String, String> {
     let trimmed = plaintext.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     if trimmed.starts_with(DPAPI_PREFIX) {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
 
     #[cfg(target_os = "windows")]
@@ -354,12 +402,16 @@ pub fn protect_secret(plaintext: &str) -> String {
                 let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
                 let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _));
-                return format!("{}{}", DPAPI_PREFIX, b64);
+                return Ok(format!("{}{}", DPAPI_PREFIX, b64));
             }
         }
+        Err("Windows DPAPI CryptProtectData failed — refusing to persist secret in plaintext.".to_string())
     }
 
-    trimmed.to_string()
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(trimmed.to_string())
+    }
 }
 
 pub fn unprotect_secret(stored: &str) -> String {
@@ -405,13 +457,18 @@ pub fn unprotect_secret(stored: &str) -> String {
                 && !out_blob.pbData.is_null()
                 && out_blob.cbData > 0
             {
-                let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+                let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
                 let plain = String::from_utf8_lossy(slice).to_string();
+                for byte in slice.iter_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
                 let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _));
                 return plain;
             }
         }
-        String::new()
+        // Preserve encrypted dpapi: blob on transient decrypt failure so subsequent saves never wipe stored keys
+        log::warn!("DPAPI CryptUnprotectData failed — preserving encrypted blob on disk.");
+        trimmed.to_string()
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -610,14 +667,19 @@ mod tests {
         assert!(validate_private_lan_url("https://gpu.my-tailnet.ts.net").is_ok());
         assert!(validate_private_lan_url("https://ai.example.com").is_ok());
         assert!(validate_private_lan_url("http://127.0.0.1:11434").is_ok());
-        // Must block metadata, raw public IPs, unencrypted public HTTP hosts, paths, and credential smuggling
+        // Must block metadata, integer/hex/shortened IP SSRF bypasses, raw public IPs, unencrypted public HTTP hosts, paths, and credential smuggling
         assert!(validate_private_lan_url("http://169.254.169.254").is_err());
         assert!(validate_private_lan_url("https://169.254.169.254").is_err());
+        assert!(validate_private_lan_url("http://2852039166").is_err());
+        assert!(validate_private_lan_url("http://0xa9fea9fe").is_err());
+        assert!(validate_private_lan_url("https://169.254.43518").is_err());
         assert!(validate_private_lan_url("http://8.8.8.8:11434").is_err());
         assert!(validate_private_lan_url("https://8.8.8.8:11434").is_err());
         assert!(validate_private_lan_url("http://evil.com:11434").is_err());
         assert!(validate_private_lan_url("http://10.0.0.10@evil.com:11434").is_err());
         assert!(validate_private_lan_url("http://10.0.0.10:11434/api/chat").is_err());
+        assert!(!is_safe_http_url("http://../foo"));
+        assert!(is_safe_http_url("https://example.com/docs"));
     }
 
     #[test]

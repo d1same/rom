@@ -85,6 +85,7 @@ export function pickBestWindowsVoice(preferredName?: string): SpeechSynthesisVoi
 
 export class WindowsSpeechController {
   private speakingCount = 0;
+  private uttGen = 0;
   private pulseEnergy = 0;
   private timer: number | null = null;
   private onSpeakingChange?: (speaking: boolean) => void;
@@ -96,6 +97,10 @@ export class WindowsSpeechController {
   }) {
     this.onSpeakingChange = opts?.onSpeakingChange;
     this.onLevelChange = opts?.onLevelChange;
+    // Warm WebView2 voice list early so first spoken reply picks Natural voices immediately
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+    }
   }
 
   private startEnvelopeLoop(): void {
@@ -135,9 +140,11 @@ export class WindowsSpeechController {
 
     const synth = window.speechSynthesis;
     if (payload.interrupt) {
+      this.uttGen += 1;
       synth.cancel();
       this.speakingCount = 0;
     }
+    const myGen = this.uttGen;
 
     const utt = new SpeechSynthesisUtterance(text);
     const chosen = pickBestWindowsVoice(payload.voiceName);
@@ -149,24 +156,27 @@ export class WindowsSpeechController {
     utt.pitch = 1.0;
 
     utt.onstart = () => {
+      if (myGen !== this.uttGen) return;
       this.speakingCount += 1;
       this.pulseEnergy = 0.72;
       this.onSpeakingChange?.(true);
-      void setMascotState("speaking", 0);
+      void setMascotState("speaking");
       this.startEnvelopeLoop();
     };
 
     utt.onboundary = () => {
+      if (myGen !== this.uttGen) return;
       // Trigger a natural voice-amplitude pulse on each spoken word!
       this.pulseEnergy = 0.62 + Math.random() * 0.32;
     };
 
     const finish = () => {
+      if (myGen !== this.uttGen) return;
       this.speakingCount = Math.max(0, this.speakingCount - 1);
       if (this.speakingCount === 0 && !synth.speaking && !synth.pending) {
         this.stopEnvelopeLoop();
         this.onSpeakingChange?.(false);
-        void setMascotState("idle", 0);
+        void setMascotState("idle");
       }
     };
 
@@ -177,6 +187,7 @@ export class WindowsSpeechController {
   }
 
   stop(): void {
+    this.uttGen += 1;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }

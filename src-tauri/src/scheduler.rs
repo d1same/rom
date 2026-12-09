@@ -39,6 +39,9 @@ fn user_idle_seconds() -> u64 {
 pub fn spawn_quiet_memory_consolidator(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(45)).await;
+        let mut lan_backoff_until: Option<std::time::Instant> = None;
+        let mut lan_fail_streak: u32 = 0;
+
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
 
@@ -57,12 +60,18 @@ pub fn spawn_quiet_memory_consolidator(app: AppHandle) {
                 )
             };
 
-            if !mem_auto || is_speaking || win32::is_call_audio_active() || user_idle_seconds() < 120 {
+            if !mem_auto || is_speaking || user_idle_seconds() < 120 {
+                continue;
+            }
+            let on_call = tokio::task::spawn_blocking(win32::is_call_audio_active)
+                .await
+                .unwrap_or(false);
+            if on_call {
                 continue;
             }
 
-            // Trace-driven procedural skill learning (zero-cost local SQLite distillation)
-            if let Ok(learned) = db::distill_execution_traces() {
+            // Trace-driven procedural skill learning (offloaded off Tokio worker pool)
+            if let Ok(Ok(learned)) = tokio::task::spawn_blocking(db::distill_execution_traces).await {
                 if learned > 0 {
                     diag::log_line(
                         "LEARNING",
@@ -71,7 +80,9 @@ pub fn spawn_quiet_memory_consolidator(app: AppHandle) {
                 }
             }
 
-            let turns = db::get_unconsolidated_turns(12);
+            let turns = tokio::task::spawn_blocking(|| db::get_unconsolidated_turns(12))
+                .await
+                .unwrap_or_default();
             if turns.len() < 4 {
                 continue;
             }
@@ -79,23 +90,41 @@ pub fn spawn_quiet_memory_consolidator(app: AppHandle) {
 
             // Run zero-cost sleep-time consolidation on the user's LAN GPU server when configured
             if provider == "lan_server" && !lan_url.trim().is_empty() && !lan_model.trim().is_empty() {
+                if let Some(until) = lan_backoff_until {
+                    if std::time::Instant::now() < until {
+                        continue;
+                    }
+                }
                 if let Ok(safe_base) = security::validate_private_lan_url(&lan_url) {
                     let transcript = turns
                         .iter()
                         .map(|t| format!("{}: {}", t.role, t.content))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    if let Ok(saved) = consolidate_via_lan_gpu(&safe_base, &lan_model, &lan_key, &transcript).await {
-                        let _ = db::mark_turns_consolidated(max_id);
-                        diag::log_line(
-                            "MEMORY",
-                            &format!("sleep-time consolidation processed {} turns -> {} durable facts", turns.len(), saved),
-                        );
+                    match consolidate_via_lan_gpu(&safe_base, &lan_model, &lan_key, &transcript).await {
+                        Ok(saved) => {
+                            lan_fail_streak = 0;
+                            lan_backoff_until = None;
+                            let _ = tokio::task::spawn_blocking(move || db::mark_turns_consolidated(max_id)).await;
+                            diag::log_line(
+                                "MEMORY",
+                                &format!("sleep-time consolidation processed {} turns -> {} durable facts", turns.len(), saved),
+                            );
+                        }
+                        Err(err) => {
+                            lan_fail_streak = lan_fail_streak.saturating_add(1).min(5);
+                            let backoff_secs = (300u64 << (lan_fail_streak - 1)).min(1800);
+                            lan_backoff_until = Some(std::time::Instant::now() + Duration::from_secs(backoff_secs));
+                            diag::log_line(
+                                "MEMORY",
+                                &format!("sleep-time LAN consolidation failed ({}); backing off {}s", err, backoff_secs),
+                            );
+                        }
                     }
                 }
             } else {
                 // Mark old turns consolidated without spending paid cloud tokens during idle background cycles
-                let _ = db::mark_turns_consolidated(max_id);
+                let _ = tokio::task::spawn_blocking(move || db::mark_turns_consolidated(max_id)).await;
             }
         }
     });
@@ -110,6 +139,7 @@ async fn consolidate_via_lan_gpu(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -150,18 +180,27 @@ async fn consolidate_via_lan_gpu(
         return Ok(0);
     }
     let parsed: serde_json::Value = serde_json::from_str(&raw[s..=e]).unwrap_or_default();
-    let mut saved = 0usize;
+    let mut items_to_save: Vec<(String, String, String)> = Vec::new();
     if let Some(arr) = parsed.get("facts").and_then(|f| f.as_array()) {
         for item in arr.iter().take(3) {
             let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
             let fact = item.get("fact").and_then(|v| v.as_str()).unwrap_or("").trim();
             let cat = item.get("category").and_then(|v| v.as_str()).unwrap_or("fact");
             if title.len() >= 3 && fact.len() >= 6 {
-                if db::upsert_semantic_memory(cat, title, fact, 4).is_ok() {
-                    saved += 1;
-                }
+                items_to_save.push((cat.to_string(), title.to_string(), fact.to_string()));
             }
         }
     }
+    let saved = tokio::task::spawn_blocking(move || {
+        let mut count = 0usize;
+        for (cat, title, fact) in items_to_save {
+            if db::upsert_semantic_memory(&cat, &title, &fact, 4).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    })
+    .await
+    .unwrap_or(0);
     Ok(saved)
 }

@@ -12,12 +12,13 @@ const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/
 
 /// Persistent HTTP/2 connection-pooled client so back-to-back voice, vision, and agent calls
 /// reuse the warm TLS socket to Google Gemini (saves ~300-500ms handshake per call!).
+/// Note: omits total-request `.timeout()` so long SSE streams never abort mid-sentence;
+/// header timeouts are enforced via `tokio::time::timeout` around `.send()`.
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
-                .timeout(Duration::from_secs(24))
                 .connect_timeout(Duration::from_secs(8))
                 .pool_idle_timeout(Duration::from_secs(45))
                 .pool_max_idle_per_host(6)
@@ -485,22 +486,32 @@ pub async fn stream_gemini(
                 max_tokens,
                 thinking_mode,
             );
-            match client
-                .post(&url)
-                .timeout(Duration::from_secs(16))
-                .header("x-goog-api-key", key)
-                .header("content-type", "application/json")
-                .json(&body)
-                .send()
-                .await
+            match tokio::time::timeout(
+                Duration::from_secs(16),
+                client
+                    .post(&url)
+                    .header("x-goog-api-key", key)
+                    .header("content-type", "application/json")
+                    .json(&body)
+                    .send(),
+            )
+            .await
             {
-                Ok(r) => r,
-                Err(e) => {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     diag::log_line(
                         "AI",
                         &format!("model={} network_err in {}ms: {}", model, attempt_started.elapsed().as_millis(), e),
                     );
                     last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
+                    continue;
+                }
+                Err(_) => {
+                    diag::log_line(
+                        "AI",
+                        &format!("model={} header_timeout in {}ms", model, attempt_started.elapsed().as_millis()),
+                    );
+                    last_err = "NETWORK_ERROR: Google Gemini timed out before streaming.".to_string();
                     continue;
                 }
             }
@@ -651,7 +662,7 @@ pub async fn stream_gemini(
     };
 
     let mut full = String::new();
-    let mut line_buf = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     let mut first_chunk_ms: Option<u128> = None;
 
@@ -663,12 +674,11 @@ pub async fn stream_gemini(
         }
     } {
         let bytes = chunk_res.map_err(|e| format!("NETWORK_ERROR: Stream interrupted ({})", e))?;
-        let text = String::from_utf8_lossy(&bytes);
-        line_buf.push_str(&text);
+        byte_buf.extend_from_slice(&bytes);
 
-        while let Some(nl) = line_buf.find('\n') {
-            let line = line_buf[..nl].trim().to_string();
-            line_buf.drain(..=nl);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if let Some(payload) = line.strip_prefix("data:") {
                 let json_str = payload.trim();
                 if json_str.is_empty() || json_str == "[DONE]" {
@@ -1066,21 +1076,69 @@ pub async fn stream_gemini_jarvis_turn(
         }
 
         let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
-        let resp = match client
-            .post(&url)
-            .timeout(Duration::from_secs(16))
-            .header("x-goog-api-key", key)
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
+        let mut resp = match tokio::time::timeout(
+            Duration::from_secs(16),
+            client
+                .post(&url)
+                .header("x-goog-api-key", key)
+                .header("content-type", "application/json")
+                .json(&body)
+                .send(),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(e) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 last_err = e.to_string();
                 continue;
             }
+            Err(_) => {
+                last_err = "Google Gemini timed out before streaming.".to_string();
+                continue;
+            }
         };
+        // Self-heal if model rejects thinkingConfig on tool-calling turns
+        if resp.status().as_u16() == 400
+            && body
+                .get("generationConfig")
+                .and_then(|g| g.get("thinkingConfig"))
+                .is_some()
+        {
+            let err_body = resp.text().await.unwrap_or_default();
+            let low_err = err_body.to_ascii_lowercase();
+            if low_err.contains("thinking") || low_err.contains("budget") || low_err.contains("level") {
+                if let Ok(mut set) = unsupported_thinking_models().lock() {
+                    set.insert(model.clone());
+                }
+                if let Some(gc) = body.get_mut("generationConfig").and_then(|g| g.as_object_mut()) {
+                    gc.remove("thinkingConfig");
+                }
+                resp = match tokio::time::timeout(
+                    Duration::from_secs(16),
+                    client
+                        .post(&url)
+                        .header("x-goog-api-key", key)
+                        .header("content-type", "application/json")
+                        .json(&body)
+                        .send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = "Google Gemini timed out on retry.".to_string();
+                        continue;
+                    }
+                };
+            } else {
+                last_err = format!("Google Gemini HTTP 400: {}", err_body.chars().take(160).collect::<String>());
+                continue;
+            }
+        }
         if resp.status().is_success() {
             selected_resp = Some((resp, model));
             break;
@@ -1106,7 +1164,7 @@ pub async fn stream_gemini_jarvis_turn(
 
     let mut full = String::new();
     let mut tool_calls: Vec<crate::jarvis_tools::JarvisToolCall> = Vec::new();
-    let mut line_buf = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     let mut first_ms: Option<u128> = None;
 
@@ -1115,10 +1173,10 @@ pub async fn stream_gemini_jarvis_turn(
         Err(_) => return Err("Google Gemini stream timed out.".to_string()),
     } {
         let bytes = chunk_res.map_err(|e| format!("Stream interrupted ({})", e))?;
-        line_buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = line_buf.find('\n') {
-            let line = line_buf[..nl].trim().to_string();
-            line_buf.drain(..=nl);
+        byte_buf.extend_from_slice(&bytes);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if let Some(payload) = line.strip_prefix("data:") {
                 let json_str = payload.trim();
                 if json_str.is_empty() || json_str == "[DONE]" {

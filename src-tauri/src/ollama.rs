@@ -655,17 +655,16 @@ pub async fn stream_chat(
     }
 
     let mut full_text = String::new();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
 
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&chunk);
-        buffer.push_str(&text);
+        byte_buf.extend_from_slice(&chunk);
 
-        while let Some(newline_idx) = buffer.find('\n') {
-            let line = buffer[..newline_idx].trim().to_string();
-            buffer.drain(..=newline_idx);
+        while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=newline_idx).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if line.is_empty() {
                 continue;
             }
@@ -733,6 +732,8 @@ fn shared_lan_client() -> Result<&'static reqwest::Client, String> {
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(6)
                 .tcp_nodelay(true)
+                // Disable HTTP redirects so a LAN endpoint can never 302-redirect private prompts to SSRF targets
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| format!("LAN HTTP client error: {}", e))
         })
@@ -1218,15 +1219,16 @@ pub async fn stream_lan_chat(
         },
     };
 
-    let mut resp = with_optional_bearer(
-        client
-            .post(&ollama_url)
-            .timeout(Duration::from_secs(45))
-            .json(&req_body),
-        api_key,
+    // Bound ONLY header wait (NOT total streaming duration!) so long answers never abort mid-sentence
+    let mut resp = tokio::time::timeout(
+        Duration::from_secs(45),
+        with_optional_bearer(client.post(&ollama_url).json(&req_body), api_key).send(),
     )
-    .send()
     .await
+    .map_err(|_| {
+        diag::log_line("LAN_AI", &format!("connect TIMEOUT in {}ms", total_started.elapsed().as_millis()));
+        format!("Home GPU Server at {} timed out before responding.", safe_base)
+    })?
     .map_err(|e| {
         diag::log_line("LAN_AI", &format!("connect ERR in {}ms: {}", total_started.elapsed().as_millis(), e));
         format!("Could not reach Home GPU Server at {} ({})", safe_base, e)
@@ -1237,15 +1239,12 @@ pub async fn stream_lan_chat(
         let err_txt = resp.text().await.unwrap_or_default();
         if err_txt.to_ascii_lowercase().contains("think") {
             req_body.think = None;
-            resp = with_optional_bearer(
-                client
-                    .post(&ollama_url)
-                    .timeout(Duration::from_secs(45))
-                    .json(&req_body),
-                api_key,
+            resp = tokio::time::timeout(
+                Duration::from_secs(45),
+                with_optional_bearer(client.post(&ollama_url).json(&req_body), api_key).send(),
             )
-            .send()
             .await
+            .map_err(|_| "Home GPU Server timed out on retry.".to_string())?
             .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
         } else {
             return Err(format!(
@@ -1285,7 +1284,7 @@ pub async fn stream_lan_chat(
     }
 
     let mut full_text = String::new();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     let mut first_chunk_ms: Option<u128> = None;
 
@@ -1304,11 +1303,11 @@ pub async fn stream_lan_chat(
             }
         };
         let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
 
-        while let Some(newline_idx) = buffer.find('\n') {
-            let line = buffer[..newline_idx].trim().to_string();
-            buffer.drain(..=newline_idx);
+        while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=newline_idx).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if line.is_empty() {
                 continue;
             }
@@ -1399,12 +1398,12 @@ async fn stream_lan_openai_compat(
     });
 
     let url = format!("{}/v1/chat/completions", safe_base);
-    let resp = with_optional_bearer(
-        client.post(&url).timeout(Duration::from_secs(45)).json(&body),
-        api_key,
+    let resp = tokio::time::timeout(
+        Duration::from_secs(45),
+        with_optional_bearer(client.post(&url).json(&body), api_key).send(),
     )
-    .send()
     .await
+    .map_err(|_| format!("GPU server at {} timed out before responding.", safe_base))?
     .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
 
     if !resp.status().is_success() {
@@ -1414,7 +1413,7 @@ async fn stream_lan_openai_compat(
     }
 
     let mut full_text = String::new();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     let mut first_chunk_ms: Option<u128> = None;
 
@@ -1432,11 +1431,11 @@ async fn stream_lan_openai_compat(
             }
         };
         let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
 
-        while let Some(nl) = buffer.find('\n') {
-            let line = buffer[..nl].trim().to_string();
-            buffer.drain(..=nl);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             let Some(payload) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -1570,12 +1569,12 @@ pub async fn stream_lan_jarvis_turn(
     let ollama_url = format!("{}/api/chat", safe_base);
     let total_started = Instant::now();
 
-    let mut resp = with_optional_bearer(
-        client.post(&ollama_url).timeout(Duration::from_secs(45)).json(&body),
-        api_key,
+    let mut resp = tokio::time::timeout(
+        Duration::from_secs(45),
+        with_optional_bearer(client.post(&ollama_url).json(&body), api_key).send(),
     )
-    .send()
     .await
+    .map_err(|_| format!("Home GPU Server at {} timed out before responding.", safe_base))?
     .map_err(|e| format!("Could not reach Home GPU Server at {} ({})", safe_base, e))?;
 
     // Self-heal if model doesn't support `tools`/`think` (HTTP 400) OR Ollama's Gemma 4 tool-call JSON parser
@@ -1604,12 +1603,12 @@ pub async fn stream_lan_jarvis_turn(
                     err_txt.chars().take(90).collect::<String>()
                 ),
             );
-            resp = with_optional_bearer(
-                client.post(&ollama_url).timeout(Duration::from_secs(45)).json(&body),
-                api_key,
+            resp = tokio::time::timeout(
+                Duration::from_secs(45),
+                with_optional_bearer(client.post(&ollama_url).json(&body), api_key).send(),
             )
-            .send()
             .await
+            .map_err(|_| "Home GPU Server timed out on retry.".to_string())?
             .map_err(|e| format!("Could not reach Home GPU Server ({})", e))?;
         } else {
             return Err(format!(
@@ -1654,7 +1653,9 @@ pub async fn stream_lan_jarvis_turn(
 
     let mut full_text = String::new();
     let mut tool_calls: Vec<crate::jarvis_tools::JarvisToolCall> = Vec::new();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
+    let mut emitted_text = false;
+    let mut emitted_done = false;
     let mut stream = resp.bytes_stream();
     let mut first_chunk_ms: Option<u128> = None;
 
@@ -1672,11 +1673,11 @@ pub async fn stream_lan_jarvis_turn(
             }
         };
         let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
 
-        while let Some(nl) = buffer.find('\n') {
-            let line = buffer[..nl].trim().to_string();
-            buffer.drain(..=nl);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if line.is_empty() {
                 continue;
             }
@@ -1733,6 +1734,7 @@ pub async fn stream_lan_jarvis_turn(
                         full_text.push_str(&msg.content);
                         // Only stream spoken text if no tool call has been emitted
                         if tool_calls.is_empty() {
+                            emitted_text = true;
                             let _ = app.emit(
                                 "rom://ai-chunk",
                                 AiChunkEvent {
@@ -1744,7 +1746,8 @@ pub async fn stream_lan_jarvis_turn(
                         }
                     }
                 }
-                if parsed.done.unwrap_or(false) && tool_calls.is_empty() {
+                if parsed.done.unwrap_or(false) && (tool_calls.is_empty() || emitted_text) {
+                    emitted_done = true;
                     let _ = app.emit(
                         "rom://ai-chunk",
                         AiChunkEvent {
@@ -1756,6 +1759,16 @@ pub async fn stream_lan_jarvis_turn(
                 }
             }
         }
+    }
+    if emitted_text && !emitted_done {
+        let _ = app.emit(
+            "rom://ai-chunk",
+            AiChunkEvent {
+                request_id: request_id.to_string(),
+                delta: String::new(),
+                done: true,
+            },
+        );
     }
 
     let tool_summary = if let Some(tc) = tool_calls.first() {

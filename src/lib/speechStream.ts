@@ -5,12 +5,15 @@
 
 import { speakTextQueued, stopSpeaking } from "./tauriApi";
 
-const SENTENCE_END_RE = /([.!?](?:\s+|$)|\n+)/;
+// Require whitespace or newline after sentence punctuation while streaming so decimals ($49.99),
+// IP addresses (192.168.1.1), and versions (v2.0) never split mid-token (`flush()` handles end-of-stream).
+const SENTENCE_END_RE = /([.!?]\s+|\n+)/;
 
 export class StreamingSpeechBuffer {
   private buf = "";
   private cancelled = false;
   private spokenCount = 0;
+  private ipcChain: Promise<unknown> = Promise.resolve();
 
   push(delta: string): void {
     if (this.cancelled || !delta) return;
@@ -78,6 +81,8 @@ export class StreamingSpeechBuffer {
     const clean = sentence.replace(/\s+/g, " ").trim();
     if (!clean || this.cancelled) return;
     this.spokenCount += 1;
-    void speakTextQueued(clean);
+    this.ipcChain = this.ipcChain
+      .then(() => (this.cancelled ? undefined : speakTextQueued(clean)))
+      .catch(() => {});
   }
 }

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { copyToClipboard } from "../../lib/tauriApi";
 
@@ -16,7 +16,7 @@ type Block =
 
 /**
  * Pure-React, XSS-safe Markdown renderer for clean, readable Rom responses.
- * Renders headings, bullet/numbered lists, bold text, clickable inline code chips, and copyable code blocks.
+ * Renders headings, bullet/numbered lists, bold/italic text, clickable inline code chips, and copyable code blocks.
  */
 function parseBlocks(raw: string): Block[] {
   const lines = raw.replace(/\r\n/g, "\n").split("\n");
@@ -32,16 +32,22 @@ function parseBlocks(raw: string): Block[] {
       continue;
     }
 
-    // Fenced code block ```lang ... ```
+    // Fenced code block ```lang ... ``` (including single-line ```code```)
     if (trimmed.startsWith("```")) {
-      const lang = trimmed.slice(3).trim();
+      const rest = trimmed.slice(3);
+      if (rest.endsWith("```") && rest.length > 3) {
+        blocks.push({ kind: "code", lang: "", code: rest.slice(0, -3).trim() });
+        i++;
+        continue;
+      }
+      const lang = rest.trim();
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !lines[i].trim().startsWith("```")) {
         codeLines.push(lines[i]);
         i++;
       }
-      if (i < lines.length) i++; // skip closing ```
+      if (i < lines.length) i++;
       blocks.push({ kind: "code", lang, code: codeLines.join("\n").trimEnd() });
       continue;
     }
@@ -102,32 +108,29 @@ function parseBlocks(raw: string): Block[] {
 
 const InlineFormatted: React.FC<{
   text: string;
-  onCopyInline: (code: string) => void;
-  copiedInline: string | null;
-}> = ({ text, onCopyInline, copiedInline }) => {
-  // Tokenize **bold** and `inline code` safely without HTML injection
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  scopeKey: string;
+  onCopyInline: (key: string, code: string) => void;
+  copiedInlineKey: string | null;
+}> = ({ text, scopeKey, onCopyInline, copiedInlineKey }) => {
+  // Tokenize `inline code`, **bold**, and *italic* safely without HTML injection.
+  // Inline code is matched first so asterisks inside code remain untouched.
+  const regex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g;
   const parts = text.split(regex);
 
   return (
     <>
       {parts.map((part, idx) => {
-        if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-          return (
-            <strong key={idx} style={{ color: "var(--rom-text)" }} className="font-semibold">
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
         if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
           const code = part.slice(1, -1);
-          const isCopied = copiedInline === code;
+          const chipKey = `${scopeKey}-${idx}`;
+          const isCopied = copiedInlineKey === chipKey;
           return (
             <button
               key={idx}
               type="button"
-              onClick={() => onCopyInline(code)}
+              onClick={() => onCopyInline(chipKey, code)}
               title={isCopied ? "Copied!" : "Click to copy"}
+              aria-label={`Copy ${code}`}
               style={{
                 backgroundColor: "var(--rom-bg-input)",
                 borderColor: isCopied ? "var(--rom-accent)" : "var(--rom-border-strong)",
@@ -140,23 +143,72 @@ const InlineFormatted: React.FC<{
             </button>
           );
         }
+        if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+          const inner = part.slice(2, -2);
+          return (
+            <strong key={idx} style={{ color: "var(--rom-text)" }} className="font-semibold">
+              {inner.includes("`") ? (
+                <InlineFormatted
+                  text={inner}
+                  scopeKey={`${scopeKey}-b${idx}`}
+                  onCopyInline={onCopyInline}
+                  copiedInlineKey={copiedInlineKey}
+                />
+              ) : (
+                inner
+              )}
+            </strong>
+          );
+        }
+        if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+          return (
+            <em key={idx} className="italic">
+              {part.slice(1, -1)}
+            </em>
+          );
+        }
         return <React.Fragment key={idx}>{part}</React.Fragment>;
       })}
     </>
   );
 };
 
-export const RichMessage: React.FC<Props> = ({ text, expanded = false }) => {
+export const RichMessage: React.FC<Props> = React.memo(({ text, expanded = false }) => {
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
-  const [copiedInline, setCopiedInline] = useState<string | null>(null);
+  const [copiedInlineKey, setCopiedInlineKey] = useState<string | null>(null);
+  const codeTimerRef = useRef<number | null>(null);
+  const inlineTimerRef = useRef<number | null>(null);
 
-  const handleCopyInline = (code: string) => {
-    void copyToClipboard(code);
-    setCopiedInline(code);
-    setTimeout(() => setCopiedInline(null), 1300);
+  useEffect(() => {
+    return () => {
+      if (codeTimerRef.current !== null) window.clearTimeout(codeTimerRef.current);
+      if (inlineTimerRef.current !== null) window.clearTimeout(inlineTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyInline = async (key: string, code: string) => {
+    try {
+      await copyToClipboard(code);
+      setCopiedInlineKey(key);
+      if (inlineTimerRef.current !== null) window.clearTimeout(inlineTimerRef.current);
+      inlineTimerRef.current = window.setTimeout(() => setCopiedInlineKey(null), 1300);
+    } catch {
+      // Clipboard write rejected
+    }
   };
 
-  const blocks = parseBlocks(text);
+  const handleCopyCode = async (idx: number, code: string) => {
+    try {
+      await copyToClipboard(code);
+      setCopiedCodeIdx(idx);
+      if (codeTimerRef.current !== null) window.clearTimeout(codeTimerRef.current);
+      codeTimerRef.current = window.setTimeout(() => setCopiedCodeIdx(null), 1400);
+    } catch {
+      // Clipboard write rejected
+    }
+  };
+
+  const blocks = useMemo(() => parseBlocks(text), [text]);
   const bodySize = expanded ? "text-[13.5px] leading-[1.6]" : "text-[12px] leading-[1.52]";
 
   return (
@@ -197,11 +249,7 @@ export const RichMessage: React.FC<Props> = ({ text, expanded = false }) => {
                 <span>{b.lang || "command"}</span>
                 <button
                   type="button"
-                  onClick={() => {
-                    void copyToClipboard(b.code);
-                    setCopiedCodeIdx(idx);
-                    setTimeout(() => setCopiedCodeIdx(null), 1400);
-                  }}
+                  onClick={() => void handleCopyCode(idx, b.code)}
                   style={{ color: isCopied ? "var(--rom-accent)" : "var(--rom-text-sec)" }}
                   className="inline-flex items-center gap-1 hover:text-[var(--rom-accent)] cursor-pointer"
                 >
@@ -232,8 +280,9 @@ export const RichMessage: React.FC<Props> = ({ text, expanded = false }) => {
                   <span className="flex-1 min-w-0">
                     <InlineFormatted
                       text={item}
+                      scopeKey={`ul-${idx}-${j}`}
                       onCopyInline={handleCopyInline}
-                      copiedInline={copiedInline}
+                      copiedInlineKey={copiedInlineKey}
                     />
                   </span>
                 </li>
@@ -256,8 +305,9 @@ export const RichMessage: React.FC<Props> = ({ text, expanded = false }) => {
                   <span className="flex-1 min-w-0">
                     <InlineFormatted
                       text={item.text}
+                      scopeKey={`ol-${idx}-${j}`}
                       onCopyInline={handleCopyInline}
-                      copiedInline={copiedInline}
+                      copiedInlineKey={copiedInlineKey}
                     />
                   </span>
                 </li>
@@ -270,12 +320,14 @@ export const RichMessage: React.FC<Props> = ({ text, expanded = false }) => {
           <p key={idx} className="leading-relaxed">
             <InlineFormatted
               text={b.text}
+              scopeKey={`p-${idx}`}
               onCopyInline={handleCopyInline}
-              copiedInline={copiedInline}
+              copiedInlineKey={copiedInlineKey}
             />
           </p>
         );
       })}
     </div>
   );
-};
+});
+RichMessage.displayName = "RichMessage";

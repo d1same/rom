@@ -99,18 +99,28 @@ export const RadarTab: React.FC<Props> = ({
   }, [activeContext, refreshItems]);
 
   useEffect(() => {
+    let disposed = false;
     void refreshItems();
     const unlisteners: Array<() => void> = [];
-    void onRomEvent<number>("rom://radar-updated", () => {
-      void refreshItems();
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<boolean>("rom://trigger-brain-dump", () => {
-      void triggerVoiceDump();
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<AudioStreamTelemetry>("rom://audio-telemetry", setAudioTel).then((u) =>
-      unlisteners.push(u)
+    const register = (p: Promise<() => void>) => {
+      void p.then((u) => {
+        if (disposed) u();
+        else unlisteners.push(u);
+      });
+    };
+    register(
+      onRomEvent<number>("rom://radar-updated", () => {
+        void refreshItems();
+      })
     );
+    register(
+      onRomEvent<boolean>("rom://trigger-brain-dump", () => {
+        void triggerVoiceDump();
+      })
+    );
+    register(onRomEvent<AudioStreamTelemetry>("rom://audio-telemetry", setAudioTel));
     return () => {
+      disposed = true;
       for (const fn of unlisteners) fn();
     };
   }, [refreshItems, triggerVoiceDump]);
@@ -118,21 +128,21 @@ export const RadarTab: React.FC<Props> = ({
   // Countdown tick for Focus Sprint Timer
   useEffect(() => {
     if (!sprintRunning) return;
-    const t = setInterval(() => {
-      setSprintSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(t);
-          setSprintRunning(false);
-          void setFocusSprintActive(false);
-          void setMascotState("celebrate");
-          setTimeout(() => void setMascotState("idle"), 3500);
-          return (settings.focusSprintMinutes || 25) * 60;
-        }
-        return prev - 1;
-      });
+    const t = window.setInterval(() => {
+      setSprintSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
-    return () => clearInterval(t);
-  }, [sprintRunning, settings.focusSprintMinutes]);
+    return () => window.clearInterval(t);
+  }, [sprintRunning]);
+
+  useEffect(() => {
+    if (!sprintRunning || sprintSecondsLeft > 0) return;
+    setSprintRunning(false);
+    setSprintSecondsLeft((settings.focusSprintMinutes || 25) * 60);
+    void setFocusSprintActive(false);
+    void setMascotState("celebrate");
+    const resetTimer = window.setTimeout(() => void setMascotState("idle"), 3500);
+    return () => window.clearTimeout(resetTimer);
+  }, [sprintRunning, sprintSecondsLeft, settings.focusSprintMinutes]);
 
   const startSprint = async (mins: number) => {
     setSprintSecondsLeft(mins * 60);
@@ -182,9 +192,18 @@ export const RadarTab: React.FC<Props> = ({
     <div className="space-y-3">
       {/* === LIVE CONTEXT-SWITCH ANCHOR === */}
       {contextAnchor && (
-        <div className="rounded-[5px] border border-cyan-400/35 bg-cyan-500/10 p-2.5 flex items-center justify-between gap-2">
+        <div
+          style={{
+            borderColor: "var(--rom-info)",
+            backgroundColor: "var(--rom-info-bg)",
+          }}
+          className="rounded-[5px] border p-2.5 flex items-center justify-between gap-2"
+        >
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+            <div
+              style={{ color: "var(--rom-info)" }}
+              className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider"
+            >
               <Anchor className="w-3 h-3" />
               Before that switch ({contextAnchor.savedAt})
             </div>
@@ -196,13 +215,20 @@ export const RadarTab: React.FC<Props> = ({
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <button
+              type="button"
               onClick={() => void focusWindowBeacon(contextAnchor.windowTitle)}
-              className="rounded-[4px] bg-cyan-400/20 hover:bg-cyan-400/30 border border-cyan-400/40 px-2 py-1 text-[11px] font-semibold text-cyan-200 cursor-pointer"
+              style={{
+                borderColor: "var(--rom-info)",
+                color: "var(--rom-info)",
+              }}
+              className="rounded-[4px] border px-2 py-1 text-[11px] font-semibold hover:opacity-85 cursor-pointer"
               title="Jump back & flash window across your monitors"
             >
               Jump Back
             </button>
             <button
+              type="button"
+              aria-label="Dismiss context anchor"
               onClick={async () => {
                 await clearContextAnchor();
                 onClearAnchor();
@@ -218,16 +244,19 @@ export const RadarTab: React.FC<Props> = ({
       {/* === LIVE TEAMS CALL / HOLD BANNER === */}
       {teamsState?.inCall && (
         <div
-          className={`rounded-[5px] border p-2.5 flex items-center justify-between gap-2 ${
-            teamsState.onHold
-              ? "border-amber-400/45 bg-amber-500/12"
-              : "border-emerald-400/45 bg-emerald-500/12"
-          }`}
+          style={{
+            borderColor: teamsState.onHold ? "var(--rom-warning)" : "var(--rom-success)",
+            backgroundColor: teamsState.onHold ? "var(--rom-warning-bg)" : "var(--rom-success-bg)",
+          }}
+          className="rounded-[5px] border p-2.5 flex items-center justify-between gap-2"
         >
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider">
-              <PhoneCall className="w-3.5 h-3.5 text-emerald-300" />
-              <span className={teamsState.onHold ? "text-amber-300" : "text-emerald-300"}>
+              <PhoneCall
+                className="w-3.5 h-3.5"
+                style={{ color: teamsState.onHold ? "var(--rom-warning)" : "var(--rom-success)" }}
+              />
+              <span style={{ color: teamsState.onHold ? "var(--rom-warning)" : "var(--rom-success)" }}>
                 {teamsState.onHold
                   ? "Teams Call ON HOLD"
                   : teamsState.isMeeting
@@ -248,6 +277,8 @@ export const RadarTab: React.FC<Props> = ({
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <button
+              type="button"
+              aria-label="Answer Teams call"
               onClick={() => void controlTeamsCall("answer")}
               title="Answer Teams Call (Ctrl+Shift+S)"
               className="rom-btn-primary px-1.5 py-1 text-[10px] inline-flex items-center cursor-pointer"
@@ -255,6 +286,8 @@ export const RadarTab: React.FC<Props> = ({
               <PhoneIncoming className="w-3 h-3" strokeWidth={1.75} />
             </button>
             <button
+              type="button"
+              aria-label="Toggle Teams mute"
               onClick={() => void controlTeamsCall("mute")}
               title="Toggle Mute (Ctrl+Shift+M)"
               className="rom-btn px-1.5 py-1 text-[10px] inline-flex items-center cursor-pointer"
@@ -262,13 +295,21 @@ export const RadarTab: React.FC<Props> = ({
               <MicOff className="w-3 h-3" strokeWidth={1.75} />
             </button>
             <button
+              type="button"
+              aria-label="Hang up Teams call"
               onClick={() => void controlTeamsCall("hangup")}
               title="Hang Up (Ctrl+Shift+H)"
-              className="rounded-[4px] bg-rose-500/20 border border-rose-500/40 px-1.5 py-1 text-[10px] text-rose-300 inline-flex items-center cursor-pointer"
+              style={{
+                backgroundColor: "var(--rom-danger-bg)",
+                borderColor: "var(--rom-danger)",
+                color: "var(--rom-danger)",
+              }}
+              className="rounded-[4px] border px-1.5 py-1 text-[10px] inline-flex items-center cursor-pointer"
             >
               <PhoneOff className="w-3 h-3" strokeWidth={1.75} />
             </button>
             <button
+              type="button"
               onClick={() => void setRamCallMonitor(!audioTel?.active)}
               className="rom-btn px-1.5 py-1 text-[10px] cursor-pointer"
               title="Toggle RAM-only WASAPI dual-stream monitor (zero disk audio)"
@@ -276,6 +317,7 @@ export const RadarTab: React.FC<Props> = ({
               {audioTel?.active ? "RAM ON" : "RAM"}
             </button>
             <button
+              type="button"
               onClick={onJumpToCalls}
               className="rom-btn px-2 py-1 text-[10px] font-semibold cursor-pointer"
             >
@@ -290,6 +332,7 @@ export const RadarTab: React.FC<Props> = ({
         <div className="flex gap-1.5">
           <input
             type="text"
+            aria-label="Quick next action or promise"
             value={newTask}
             onChange={(e) => setNewTask(e.target.value)}
             placeholder="Drop a quick next action or promise..."
@@ -297,19 +340,32 @@ export const RadarTab: React.FC<Props> = ({
           />
           <button
             type="button"
+            aria-label="Voice brain-dump"
             disabled={listeningDump}
             onClick={() => void triggerVoiceDump()}
             title="Local Voice Brain-Dump (Ctrl+Alt+V)"
-            className={`rounded-[5px] px-2.5 border transition cursor-pointer ${
+            style={
               listeningDump
-                ? "bg-amber-400/20 border-amber-400/60 text-amber-200 animate-pulse"
-                : "bg-[var(--rom-bg-panel)] border-[var(--rom-border-strong)] text-cyan-300 hover:bg-slate-700"
+                ? {
+                    backgroundColor: "var(--rom-warning-bg)",
+                    borderColor: "var(--rom-warning)",
+                    color: "var(--rom-warning)",
+                  }
+                : {
+                    backgroundColor: "var(--rom-bg-panel)",
+                    borderColor: "var(--rom-border-strong)",
+                    color: "var(--rom-accent)",
+                  }
+            }
+            className={`rounded-[5px] px-2.5 border transition cursor-pointer hover:bg-[var(--rom-bg-hover)] ${
+              listeningDump ? "animate-pulse" : ""
             }`}
           >
             <Mic className="w-4 h-4" />
           </button>
           <button
             type="submit"
+            aria-label="Add radar item"
             className="rounded-[5px] bg-[var(--rom-accent)] text-[var(--rom-accent-fg)] font-semibold px-3 text-xs hover:brightness-110 transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -318,24 +374,27 @@ export const RadarTab: React.FC<Props> = ({
 
         <div className="flex items-center justify-between text-[10px]">
           <div className="flex items-center gap-1">
-            {(["urgent", "promise", "normal"] as const).map((u) => (
-              <button
-                key={u}
-                type="button"
-                onClick={() => setUrgency(u)}
-                className={`px-2 py-0.5 rounded-[3px] border capitalize cursor-pointer ${
-                  urgency === u
-                    ? u === "urgent"
-                      ? "bg-rose-500/20 border-rose-400/50 text-rose-200"
-                      : u === "promise"
-                        ? "bg-amber-400/20 border-amber-400/50 text-amber-200"
-                        : "bg-emerald-400/15 border-emerald-400/45 text-emerald-200"
-                    : "bg-slate-900/60 border-[var(--rom-border)] text-[var(--rom-text-muted)]"
-                }`}
-              >
-                {u}
-              </button>
-            ))}
+            {(["urgent", "promise", "normal"] as const).map((u) => {
+              const selected = urgency === u;
+              const style = selected
+                ? u === "urgent"
+                  ? { backgroundColor: "var(--rom-danger-bg)", borderColor: "var(--rom-danger)", color: "var(--rom-danger)" }
+                  : u === "promise"
+                    ? { backgroundColor: "var(--rom-warning-bg)", borderColor: "var(--rom-warning)", color: "var(--rom-warning)" }
+                    : { backgroundColor: "var(--rom-success-bg)", borderColor: "var(--rom-success)", color: "var(--rom-success)" }
+                : { backgroundColor: "var(--rom-bg-input)", borderColor: "var(--rom-border)", color: "var(--rom-text-muted)" };
+              return (
+                <button
+                  key={u}
+                  type="button"
+                  onClick={() => setUrgency(u)}
+                  style={style}
+                  className="px-2 py-0.5 rounded-[3px] border capitalize cursor-pointer"
+                >
+                  {u}
+                </button>
+              );
+            })}
           </div>
           {activeContext?.detectedClient && (
             <span className="text-[var(--rom-text-muted)] truncate max-w-[170px]">
@@ -347,9 +406,21 @@ export const RadarTab: React.FC<Props> = ({
       </form>
 
       {dumpFeedback && (
-        <div className="rounded-[4px] bg-cyan-500/10 border border-cyan-400/30 px-2.5 py-1.5 text-[11px] text-cyan-200 flex items-center justify-between">
+        <div
+          style={{
+            backgroundColor: "var(--rom-info-bg)",
+            borderColor: "var(--rom-info)",
+            color: "var(--rom-info)",
+          }}
+          className="rounded-[4px] border px-2.5 py-1.5 text-[11px] flex items-center justify-between"
+        >
           <span className="truncate">{dumpFeedback}</span>
-          <button onClick={() => setDumpFeedback(null)} className="text-cyan-300 ml-2 cursor-pointer">
+          <button
+            type="button"
+            aria-label="Dismiss voice capture message"
+            onClick={() => setDumpFeedback(null)}
+            className="ml-2 cursor-pointer"
+          >
             ×
           </button>
         </div>
@@ -364,6 +435,7 @@ export const RadarTab: React.FC<Props> = ({
           </h3>
           {overflow.length > 0 && (
             <button
+              type="button"
               onClick={() => setShowAllQueued((v) => !v)}
               className="text-[10px] text-[var(--rom-text-muted)] hover:text-[var(--rom-text)] cursor-pointer"
             >
@@ -373,7 +445,7 @@ export const RadarTab: React.FC<Props> = ({
         </div>
 
         {topThree.length === 0 ? (
-          <div className="rounded-[5px] border border-dashed border-[var(--rom-border-strong)] bg-[var(--rom-bg-panel)]/60 p-4 text-center space-y-1">
+          <div className="rounded-[5px] border border-dashed border-[var(--rom-border-strong)] bg-[var(--rom-bg-panel)] p-4 text-center space-y-1">
             <div className="text-xs font-semibold text-[var(--rom-text)]">Radar is calm and clear.</div>
             <div className="text-[11px] text-[var(--rom-text-muted)]">
               Urgent Halo pings, Teams promises, or Voice Brain-Dumps (<kbd className="font-mono">Ctrl+Alt+V</kbd>) land here — max 3 shown at once.
@@ -382,42 +454,49 @@ export const RadarTab: React.FC<Props> = ({
         ) : (
           <div className="space-y-1.5">
             {(showAllQueued ? items : topThree).map((item, idx) => {
-              const badgeCls =
+              const cardStyle =
                 item.urgency === "urgent"
-                  ? "border-rose-400/40 bg-rose-500/10"
+                  ? { borderColor: "var(--rom-danger)", backgroundColor: "var(--rom-danger-bg)" }
                   : item.urgency === "promise"
-                    ? "border-amber-400/35 bg-amber-500/10"
-                    : "border-[var(--rom-border-strong)] bg-[var(--rom-bg-panel)]";
-              const dotCls =
+                    ? { borderColor: "var(--rom-warning)", backgroundColor: "var(--rom-warning-bg)" }
+                    : { borderColor: "var(--rom-border-strong)", backgroundColor: "var(--rom-bg-panel)" };
+              const dotColor =
                 item.urgency === "urgent"
-                  ? "bg-rose-400"
+                  ? "var(--rom-danger)"
                   : item.urgency === "promise"
-                    ? "bg-amber-400"
-                    : "bg-emerald-400";
+                    ? "var(--rom-warning)"
+                    : "var(--rom-success)";
 
               return (
                 <div
                   key={item.id}
-                  className={`rounded-[5px] border p-2.5 flex items-start justify-between gap-2 transition ${badgeCls}`}
+                  style={cardStyle}
+                  className="rounded-[5px] border p-2.5 flex items-start justify-between gap-2 transition"
                 >
                   <button
+                    type="button"
+                    aria-label={`Mark "${item.title}" complete`}
                     onClick={() => void handleComplete(item.id)}
                     title="Mark done (celebrate!)"
-                    className="mt-0.5 text-[var(--rom-text-muted)] hover:text-emerald-300 transition cursor-pointer shrink-0"
+                    className="mt-0.5 text-[var(--rom-text-muted)] hover:text-[var(--rom-success)] transition cursor-pointer shrink-0"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                   </button>
 
-                  <div
+                  <button
+                    type="button"
                     onClick={() => {
                       const target = item.windowHint || item.ticketId || item.client;
                       if (target) void focusWindowBeacon(target);
                     }}
-                    className="flex-1 min-w-0 cursor-pointer"
+                    className="flex-1 min-w-0 text-left cursor-pointer"
                     title="Click to flash & jump to matching window across your monitors"
                   >
                     <div className="flex items-center gap-1.5">
-                      <span className={`w-1.5 h-1.5 rounded-[3px] shrink-0 ${dotCls}`} />
+                      <span
+                        style={{ backgroundColor: dotColor }}
+                        className="w-1.5 h-1.5 rounded-[3px] shrink-0"
+                      />
                       <span className="text-xs font-semibold text-[var(--rom-text)] truncate">
                         {idx < 3 ? `${idx + 1}. ` : ""}
                         {item.title}
@@ -431,14 +510,16 @@ export const RadarTab: React.FC<Props> = ({
                         {item.detail ? ` — ${item.detail}` : ""}
                       </div>
                     )}
-                  </div>
+                  </button>
 
                   <button
+                    type="button"
+                    aria-label={`Delete "${item.title}"`}
                     onClick={async () => {
                       await deleteRadarItem(item.id);
                       await refreshItems();
                     }}
-                    className="text-[var(--rom-text-muted)] hover:text-rose-300 p-0.5 cursor-pointer shrink-0"
+                    className="text-[var(--rom-text-muted)] hover:text-[var(--rom-danger)] p-0.5 cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -476,8 +557,14 @@ export const RadarTab: React.FC<Props> = ({
 
         {sprintRunning ? (
           <button
+            type="button"
             onClick={() => void stopSprint()}
-            className="inline-flex items-center gap-1 rounded-[4px] bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 px-2.5 py-1.5 text-xs font-semibold text-rose-300 cursor-pointer"
+            style={{
+              backgroundColor: "var(--rom-danger-bg)",
+              borderColor: "var(--rom-danger)",
+              color: "var(--rom-danger)",
+            }}
+            className="inline-flex items-center gap-1 rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold hover:opacity-85 cursor-pointer"
           >
             <Square className="w-3 h-3" strokeWidth={1.75} />
             Stop
@@ -487,6 +574,7 @@ export const RadarTab: React.FC<Props> = ({
             {[15, 25].map((m) => (
               <button
                 key={m}
+                type="button"
                 onClick={() => void startSprint(m)}
                 className="rom-btn inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold cursor-pointer"
               >

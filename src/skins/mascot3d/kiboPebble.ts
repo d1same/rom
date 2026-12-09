@@ -4,6 +4,18 @@ import type { MascotTrick } from "../Mascot3DCanvas";
 
 export type OrbColorPreset = "cyan" | "mint" | "gold" | "violet";
 
+// 4 Rich Luxury Matte Stoneware Ceramic Palettes [crown, mid, base, halo]
+const KIBO_PALETTES: Record<OrbColorPreset, [number, number, number, number]> = {
+  // Default: Concept B Signature — Warm Espresso-Taupe Ceramic + Luminous Sage-Cream Halo
+  cyan: [0x78736b, 0x4c4842, 0x2b2825, 0xc9d6be],
+  // Eucalyptus Sage Ceramic + Mint Mist Halo
+  mint: [0x5d726a, 0x3b4d47, 0x222e2a, 0xbcded1],
+  // Warm Terracotta Clay Ceramic + Champagne Sand Halo
+  gold: [0x826a59, 0x574539, 0x342821, 0xe8d4b2],
+  // Dusk Slate Ceramic + Soft Lavender Mist Halo
+  violet: [0x686178, 0x454054, 0x292634, 0xd0caea],
+};
+
 export interface KiboPebbleHandle {
   group: THREE.Group;
   update: (
@@ -457,18 +469,7 @@ export function createKiboPebble(): KiboPebbleHandle {
       smoothLookX += (lookX - smoothLookX) * Math.min(1, dt * 7);
       smoothLookY += (lookY - smoothLookY) * Math.min(1, dt * 7);
 
-      // 4 Rich Luxury Matte Stoneware Ceramic Palettes [crown, mid, base, halo]
-      const palettes: Record<OrbColorPreset, [number, number, number, number]> = {
-        // Default: Concept B Signature — Warm Espresso-Taupe Ceramic + Luminous Sage-Cream Halo
-        cyan: [0x78736b, 0x4c4842, 0x2b2825, 0xc9d6be],
-        // Eucalyptus Sage Ceramic + Mint Mist Halo
-        mint: [0x5d726a, 0x3b4d47, 0x222e2a, 0xbcded1],
-        // Warm Terracotta Clay Ceramic + Champagne Sand Halo
-        gold: [0x826a59, 0x574539, 0x342821, 0xe8d4b2],
-        // Dusk Slate Ceramic + Soft Lavender Mist Halo
-        violet: [0x686178, 0x454054, 0x292634, 0xd0caea],
-      };
-      const [pCrown, pMid, pBase, pHalo] = palettes[palette] ?? palettes.cyan;
+      const [pCrown, pMid, pBase, pHalo] = KIBO_PALETTES[palette] ?? KIBO_PALETTES.cyan;
 
       if (state === "alert" || state === "on_hold") {
         targetCrown.setHex(0x8a6d4f);

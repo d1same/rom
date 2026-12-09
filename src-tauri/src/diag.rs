@@ -25,12 +25,21 @@ pub fn log_file_path() -> PathBuf {
 
 /// Appends one timestamped, secret-redacted diagnostic event line to `%APPDATA%\Rom\rom-diagnostics.log`.
 pub fn log_line(category: &str, message: &str) {
-    let ts = chrono::Local::now().format("%H:%M:%S%.3f");
-    let safe_msg = policy::redact_sensitive_text(message)
-        .replace('\r', " ")
-        .replace('\n', " ");
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let safe_cat: String = category
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect::<String>()
+        .to_uppercase();
+    let safe_cat = if safe_cat.is_empty() {
+        "LOG".to_string()
+    } else {
+        safe_cat
+    };
+    let safe_msg = policy::redact_sensitive_text(message).replace(['\r', '\n'], " ");
     let clipped: String = safe_msg.chars().take(420).collect();
-    let line = format!("[{}] [{}] {}\n", ts, category.to_uppercase(), clipped);
+    let line = format!("[{}] [{}] {}\n", ts, safe_cat, clipped);
 
     let Ok(_guard) = log_mutex().lock() else {
         return;
@@ -47,7 +56,7 @@ pub fn log_line(category: &str, message: &str) {
                     .iter()
                     .position(|&b| b == b'\n')
                     .map(|idx| idx + 1)
-                    .unwrap_or(0);
+                    .unwrap_or(slice.len());
                 let _ = fs::write(&path, &slice[clean_start..]);
             }
         }

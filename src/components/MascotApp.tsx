@@ -123,6 +123,8 @@ export const MascotApp: React.FC = () => {
   const pendingSpeakUntilRef = useRef(0);
   const cancelAgentRef = useRef(false);
   const lastToggleAtRef = useRef(0);
+  const voiceStartGenRef = useRef(0);
+  const clickTalkTimerRef = useRef<number | null>(null);
   const toggleDirectVoiceRef = useRef<() => Promise<void>>(async () => {});
   const stopDirectVoiceRef = useRef<() => void>(() => {});
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
@@ -565,30 +567,60 @@ export const MascotApp: React.FC = () => {
         }
       }
 
+      const speakSafe = (text: string) => {
+        const clean = text.trim();
+        if (!clean) return;
+        // Lock mic synchronously BEFORE `finally` releases assistantBusy so Piper's first syllable can NEVER trigger self-cutoff!
+        liveSessionRef.current?.setAssistantSpeaking(true);
+        setMascotState("speaking");
+        setVoicePhase("speaking");
+        pendingSpeakUntilRef.current = Date.now() + 1200;
+        void speakText(clean)
+          .then((status) => {
+            if (status === "disabled" || status === "muted_on_call" || status === "empty") {
+              liveSessionRef.current?.setAssistantSpeaking(false);
+              pendingSpeakUntilRef.current = 0;
+              setMascotState("idle");
+              setVoicePhase(liveSessionRef.current ? "listening" : "off");
+            }
+          })
+          .catch(() => {
+            liveSessionRef.current?.setAssistantSpeaking(false);
+            pendingSpeakUntilRef.current = 0;
+            setMascotState("idle");
+            setVoicePhase(liveSessionRef.current ? "listening" : "off");
+          });
+      };
+
+      const requiresOutboundConfirmation = (text: string): boolean =>
+        /\b(?:reply|respond|write\s+back|draft|message|text\s+(?:him|her|them)|fill\s+(?:in|out)|post\s+(?:a|this|the)|submit|type\s+(?:a\s+|this\s+|the\s+|my\s+)?(?:reply|response|message|email|comment|note)|send\s+(?:a\s+|this\s+|the\s+)?(?:reply|response|message|email)|close\s+(?:this\s+|the\s+)?ticket|resolve\s+(?:this\s+|the\s+)?ticket|delete\s+(?:this|the)|buy\s+now|place\s+(?:the\s+)?order|checkout|tell\s+(?:him|her|them|the\s+client|the\s+user))\b/i.test(
+          text
+        );
+
       // 1. Multi-step visual desktop agent (scroll & read tickets/pages, click & type replies)
       // Read/check/scroll tasks run immediately; outbound write/reply tasks confirm with the user first!
       if (detectMultiStepTask(safeInput)) {
-        const isOutboundWrite =
-          /\b(?:reply|respond|write\s+back|type\s+(?:a\s+|this\s+|the\s+|my\s+)?(?:reply|response|message|email|comment|note)|send\s+(?:a\s+)?(?:reply|response|message|email)|tell\s+(?:him|her|them|the\s+client|the\s+user))\b/i.test(
-            safeInput
-          );
-        if (isOutboundWrite) {
+        if (requiresOutboundConfirmation(safeInput)) {
+          if (!s.allowActions) {
+            speakSafe(
+              "Desktop actions are off. Turn on Allow Click, Type and Scroll in Settings under Brain and Safety first."
+            );
+            replyingRef.current = false;
+            liveSessionRef.current?.setAssistantBusy(false);
+            return;
+          }
           pendingVoiceDraftRef.current = {
             kind: "screen_write",
             goal: safeInput,
             targetApp: activeSessionRef.current?.targetApp,
           };
-          const ask = "Ready to draft that reply on screen — say yes to go ahead, or cancel.";
+          const ask = "Ready to draft that on screen — say yes to go ahead, or cancel.";
           voiceHistoryRef.current = [
             ...voiceHistoryRef.current.slice(-10),
             { role: "user", text: safeInput },
             { role: "rom", text: ask },
           ];
-          liveSessionRef.current?.setAssistantSpeaking(true);
-          setMascotState("speaking");
-          setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 1200;
-          void speakText(ask);
+          speakSafe(ask);
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
           return;
@@ -596,7 +628,7 @@ export const MascotApp: React.FC = () => {
         cancelAgentRef.current = false;
         setVoicePhase("looking");
         setMascotState("scanning");
-        void setBackendMascotState("scanning", 0);
+        void setBackendMascotState("scanning");
         try {
           const recentHist = voiceHistoryRef.current.slice(-6).map((t) => ({
             role: (t.role === "user" ? "user" : "assistant") as "user" | "assistant",
@@ -634,19 +666,11 @@ export const MascotApp: React.FC = () => {
             ];
             void appendConversationTurn("voice", "user", safeInput).catch(() => {});
             void appendConversationTurn("voice", "assistant", finalAns).catch(() => {});
-            liveSessionRef.current?.setAssistantSpeaking(true);
-            setMascotState("speaking");
-            setVoicePhase("speaking");
-            pendingSpeakUntilRef.current = Date.now() + 1200;
-            void speakText(finalAns);
+            speakSafe(finalAns);
           }
         } catch (err) {
           setVoiceNotice(null);
-          liveSessionRef.current?.setAssistantSpeaking(true);
-          setMascotState("speaking");
-          setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 1200;
-          void speakText(err instanceof Error ? err.message : String(err));
+          speakSafe(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
@@ -654,10 +678,10 @@ export const MascotApp: React.FC = () => {
             setVoicePhase("speaking");
           } else if (liveSessionRef.current) {
             setVoicePhase("listening");
-            void setBackendMascotState("idle", 0);
+            void setBackendMascotState("idle");
           } else {
             setVoicePhase("off");
-            void setBackendMascotState("idle", 0);
+            void setBackendMascotState("idle");
           }
         }
         return;
@@ -686,9 +710,9 @@ export const MascotApp: React.FC = () => {
                   },
                 ],
               });
-              void speakText(`Right there — I highlighted ${loc.label} on your screen.`);
+              speakSafe(`Right there — I highlighted ${loc.label} on your screen.`);
             } else {
-              void speakText(`I couldn't clearly spot ${desktopCmd.targetDesc} on screen.`);
+              speakSafe(`I couldn't clearly spot ${desktopCmd.targetDesc} on screen.`);
             }
             return;
           }
@@ -707,7 +731,7 @@ export const MascotApp: React.FC = () => {
             const aw = await inspectDesktopAwareness(null, true);
             const loc = await locateVisualTargetWithAI(desktopCmd.targetDesc, aw);
             if (!loc?.found) {
-              void speakText(`I couldn't clearly see ${desktopCmd.targetDesc} to click it.`);
+              speakSafe(`I couldn't clearly see ${desktopCmd.targetDesc} to click it.`);
               return;
             }
             overlayPt = { normX: loc.normX, normY: loc.normY, label: loc.label };
@@ -738,7 +762,7 @@ export const MascotApp: React.FC = () => {
           }
 
           if (!s.allowActions) {
-            void speakText(
+            speakSafe(
               `Desktop actions are off. Turn on Allow Click, Type and Scroll in Settings under Brain and Safety so I can ${summary}.`
             );
             return;
@@ -746,7 +770,7 @@ export const MascotApp: React.FC = () => {
 
           if (s.askBeforeAction) {
             pendingVoiceActionRef.current = { req: actionReq, thenType, summary };
-            void speakText(`Ready to ${summary}. Say yes to confirm.`);
+            speakSafe(`Ready to ${summary}. Say yes to confirm.`);
             return;
           }
 
@@ -772,14 +796,21 @@ export const MascotApp: React.FC = () => {
           }
           void appendConversationTurn("voice", "user", safeInput).catch(() => {});
           void appendConversationTurn("voice", "assistant", `Done (${summary}).`).catch(() => {});
-          void speakText(`Done.`);
+          speakSafe(`Done.`);
         } catch (err) {
-          void speakText(err instanceof Error ? err.message : String(err));
+          speakSafe(err instanceof Error ? err.message : String(err));
         } finally {
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
-          if (liveSessionRef.current) setVoicePhase("listening");
-          else setVoicePhase("off");
+          if (mascotStateRef.current === "speaking" || Date.now() < pendingSpeakUntilRef.current) {
+            setVoicePhase("speaking");
+          } else if (liveSessionRef.current) {
+            setVoicePhase("listening");
+            setMascotState("idle");
+          } else {
+            setVoicePhase("off");
+            setMascotState("idle");
+          }
         }
         return;
       }
@@ -797,18 +828,15 @@ export const MascotApp: React.FC = () => {
       if (analysis.wantsOpenApp) {
         try {
           const launched = await launchAppOrTool(analysis.wantsOpenApp);
-          pendingSpeakUntilRef.current = Date.now() + 900;
           const spoken = launched.launched ? `Opening ${launched.target}.` : launched.message;
           voiceHistoryRef.current = [
             ...voiceHistoryRef.current.slice(-10),
             { role: "user", text: safeInput },
             { role: "rom", text: spoken },
           ];
-          liveSessionRef.current?.setAssistantSpeaking(true);
-          void speakText(spoken);
+          speakSafe(spoken);
           replyingRef.current = false;
           liveSessionRef.current?.setAssistantBusy(false);
-          if (liveSessionRef.current) setVoicePhase("speaking");
           return;
         } catch {
           // Fall through to full JARVIS reasoning if not a direct app name
@@ -817,7 +845,7 @@ export const MascotApp: React.FC = () => {
 
       setVoicePhase(needsVisionNow ? "looking" : "thinking");
       setMascotState(needsVisionNow ? "scanning" : "thinking");
-      void setBackendMascotState(needsVisionNow ? "scanning" : "thinking", 0);
+      void setBackendMascotState(needsVisionNow ? "scanning" : "thinking");
 
       const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
         new Promise<T>((resolve) => {
@@ -849,16 +877,7 @@ export const MascotApp: React.FC = () => {
         void appendConversationTurn("voice", "assistant", romText).catch(() => {});
       };
 
-      const speakFinal = (text: string) => {
-        const clean = text.trim();
-        if (!clean) return;
-        // Lock mic synchronously BEFORE `finally` releases assistantBusy so Piper's first syllable can NEVER trigger self-cutoff!
-        liveSessionRef.current?.setAssistantSpeaking(true);
-        setMascotState("speaking");
-        setVoicePhase("speaking");
-        pendingSpeakUntilRef.current = Date.now() + 1200;
-        void speakText(clean);
-      };
+      const speakFinal = speakSafe;
 
       try {
         // Fast parallel context hydration (with strict timeouts — never stalls on web search or disk!)
@@ -882,7 +901,7 @@ export const MascotApp: React.FC = () => {
 
         setVoicePhase("thinking");
         setMascotState("thinking");
-        void setBackendMascotState("thinking", 0);
+        void setBackendMascotState("thinking");
 
         const images = awareness
           ? selectAwarenessImages(awareness, analysis.pointerFocused)
@@ -1251,16 +1270,13 @@ export const MascotApp: React.FC = () => {
                 speakFinal(ans);
               } else {
                 const q = typeof args.query === "string" ? args.query.trim() : "";
-                let classicOk = true;
-                let emails: Awaited<ReturnType<typeof readClassicOutlookEmails>> = [];
-                try {
-                  emails =
-                    mode === "search_emails" && q
-                      ? await withTimeout(searchClassicOutlookEmails(q, 5), 6000, [])
-                      : await withTimeout(readClassicOutlookEmails(6, true), 6000, []);
-                } catch {
-                  classicOk = false;
-                }
+                // Use null sentinel so Classic Outlook COM rejection cleanly triggers the New Outlook (olk.exe) fallback!
+                const emailsOrNull =
+                  mode === "search_emails" && q
+                    ? await withTimeout(searchClassicOutlookEmails(q, 5), 6000, null)
+                    : await withTimeout(readClassicOutlookEmails(6, true), 6000, null);
+                const classicOk = emailsOrNull !== null;
+                const emails = emailsOrNull ?? [];
 
                 // Seamless New Outlook (olk.exe) fallback when Classic Outlook COM isn't running!
                 if (!classicOk) {
@@ -1534,7 +1550,22 @@ export const MascotApp: React.FC = () => {
           }
         } else {
           const delegatedGoal = extractRunTaskDirective(trimmedReply);
-          if (delegatedGoal && s.allowActions) {
+          if (delegatedGoal && !s.allowActions) {
+            speechBuf.cancel();
+            speakFinal(
+              "Desktop actions are off. Turn on Allow Click, Type and Scroll in Settings under Brain and Safety first."
+            );
+          } else if (delegatedGoal && requiresOutboundConfirmation(delegatedGoal)) {
+            speechBuf.cancel();
+            pendingVoiceDraftRef.current = {
+              kind: "screen_write",
+              goal: delegatedGoal,
+              targetApp: activeSessionRef.current?.targetApp,
+            };
+            const ask = "Ready to do that on screen — say yes to go ahead, or cancel.";
+            recordVoicePair(safeInput, ask);
+            speakFinal(ask);
+          } else if (delegatedGoal && s.allowActions) {
             speechBuf.cancel();
             cancelAgentRef.current = false;
             setVoicePhase("looking");
@@ -1572,8 +1603,13 @@ export const MascotApp: React.FC = () => {
             speechBuf.flush();
             if (trimmedReply) {
               if (needsVisionNow && activeSessionRef.current) {
+                const liveTarget = awareness?.activeWindow?.appName || activeSessionRef.current.targetApp;
+                const sameTarget = liveTarget === activeSessionRef.current.targetApp;
                 activeSessionRef.current = {
                   ...activeSessionRef.current,
+                  site: sameTarget ? activeSessionRef.current.site : undefined,
+                  query: sameTarget ? activeSessionRef.current.query : undefined,
+                  targetApp: liveTarget,
                   lastSummary: trimmedReply,
                   updatedAt: Date.now(),
                 };
@@ -1597,10 +1633,7 @@ export const MascotApp: React.FC = () => {
         logFrontendDiag("VOICE_UI", `handleDirectUtterance ERROR: ${msg}`);
         flashNotice(msg.slice(0, 44) || "AI request failed");
         if (msg.toLowerCase().includes("not installed") || msg.toLowerCase().includes("setup")) {
-          setMascotState("speaking");
-          setVoicePhase("speaking");
-          pendingSpeakUntilRef.current = Date.now() + 900;
-          void speakText("My local AI is still setting up. Open Settings to check progress.");
+          speakFinal("My local AI is still setting up. Open Settings to check progress.");
         }
       } finally {
         unlistenChunk?.();
@@ -1614,10 +1647,10 @@ export const MascotApp: React.FC = () => {
           setVoicePhase("speaking");
         } else if (liveSessionRef.current) {
           setVoicePhase("listening");
-          void setBackendMascotState("idle", 0);
+          void setBackendMascotState("idle");
         } else {
           setVoicePhase("off");
-          void setBackendMascotState("idle", 0);
+          void setBackendMascotState("idle");
         }
       }
     },
@@ -1625,6 +1658,7 @@ export const MascotApp: React.FC = () => {
   );
 
   const stopDirectVoice = useCallback(() => {
+    voiceStartGenRef.current += 1;
     cancelAgentRef.current = true;
     activeSpeechBufRef.current?.cancel();
     activeSpeechBufRef.current = null;
@@ -1636,7 +1670,7 @@ export const MascotApp: React.FC = () => {
     setVoicePhase("off");
     setMascotState("idle");
     void stopSpeaking();
-    void setBackendMascotState("idle", 0);
+    void setBackendMascotState("idle");
   }, []);
 
   const toggleDirectVoice = useCallback(async () => {
@@ -1649,20 +1683,21 @@ export const MascotApp: React.FC = () => {
       return;
     }
 
+    const startGen = ++voiceStartGenRef.current;
     const session = new LocalLiveVoiceSession({
       onStatusChange: (st) => {
         if (st === "capturing") {
           setVoicePhase("capturing");
-          void setBackendMascotState("thinking", 0);
+          void setBackendMascotState("thinking");
         } else if (st === "transcribing") {
           setVoicePhase("transcribing");
           setMascotState("thinking");
-          void setBackendMascotState("thinking", 0);
+          void setBackendMascotState("thinking");
         } else if (st === "listening") {
           if (!replyingRef.current && Date.now() >= pendingSpeakUntilRef.current) {
             setVoicePhase("listening");
             setMascotState("idle");
-            void setBackendMascotState("idle", 0);
+            void setBackendMascotState("idle");
           }
         } else {
           setVoicePhase("off");
@@ -1683,12 +1718,20 @@ export const MascotApp: React.FC = () => {
 
     try {
       await session.start();
+      // If stopDirectVoice(), another toggle, or unmount ran while getUserMedia was pending, dispose immediately!
+      if (voiceStartGenRef.current !== startGen) {
+        session.stop();
+        return;
+      }
       liveSessionRef.current = session;
       setVoicePhase("listening");
       setTrickSignal({ trick: "dance", nonce: Date.now() });
     } catch (err) {
-      setVoicePhase("off");
-      flashNotice(err instanceof Error ? err.message.slice(0, 48) : "Mic unavailable");
+      session.stop();
+      if (voiceStartGenRef.current === startGen) {
+        setVoicePhase("off");
+        flashNotice(err instanceof Error ? err.message.slice(0, 48) : "Mic unavailable");
+      }
     }
   }, [flashNotice, handleDirectUtterance, stopDirectVoice]);
 
@@ -1698,11 +1741,16 @@ export const MascotApp: React.FC = () => {
   }, [toggleDirectVoice, stopDirectVoice]);
 
   useEffect(() => {
-    void getSettings().then(setSettings);
-    void getActiveAlertCount().then(setAlertCount);
+    let disposed = false;
+    void getSettings().then((s) => {
+      if (!disposed) setSettings(s);
+    });
+    void getActiveAlertCount().then((c) => {
+      if (!disposed) setAlertCount(c);
+    });
     // Hydrate persisted voice history & pinned Core Memory block across restarts!
     void loadRecentConversationTurns("voice", 8).then((turns) => {
-      if (turns.length > 0 && voiceHistoryRef.current.length === 0) {
+      if (!disposed && turns.length > 0 && voiceHistoryRef.current.length === 0) {
         voiceHistoryRef.current = turns.map((t) => ({
           role: t.role === "user" ? "user" : "rom",
           text: t.content,
@@ -1710,7 +1758,7 @@ export const MascotApp: React.FC = () => {
       }
     });
     void getCoreMemoryBlock().then((block) => {
-      coreMemoryRef.current = block;
+      if (!disposed) coreMemoryRef.current = block;
     });
 
     const winSpeech = new WindowsSpeechController({
@@ -1729,16 +1777,20 @@ export const MascotApp: React.FC = () => {
     winSpeechRef.current = winSpeech;
 
     const unlisteners: Array<() => void> = [];
-    void onRomEvent<RomSettings>("rom://settings-updated", setSettings).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<WindowsSpeakPayload>("rom://windows-speak", (payload) => {
+    const sub = <T,>(ev: string, cb: (payload: T) => void) => {
+      void onRomEvent<T>(ev, cb).then((u) => {
+        if (disposed) u();
+        else unlisteners.push(u);
+      });
+    };
+    sub<RomSettings>("rom://settings-updated", setSettings);
+    sub<WindowsSpeakPayload>("rom://windows-speak", (payload) => {
       winSpeech.speak(payload);
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<boolean>("rom://windows-speak-stop", () => {
+    });
+    sub<boolean>("rom://windows-speak-stop", () => {
       winSpeech.stop();
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<MascotState>("rom://mascot-state", (st) => {
+    });
+    sub<MascotState>("rom://mascot-state", (st) => {
       if (
         st === "idle" &&
         (replyingRef.current || Date.now() < pendingSpeakUntilRef.current)
@@ -1752,22 +1804,23 @@ export const MascotApp: React.FC = () => {
       } else if (st === "idle" && liveSessionRef.current && !replyingRef.current) {
         setVoicePhase("listening");
       }
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<number>("rom://alert-count", setAlertCount).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<{ x: number; y: number }>("rom://cursor-gaze", setCursorGaze).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<MascotTrick>("rom://mascot-trick", (trick) => {
+    });
+    sub<number>("rom://alert-count", setAlertCount);
+    sub<{ x: number; y: number }>("rom://cursor-gaze", setCursorGaze);
+    sub<MascotTrick>("rom://mascot-trick", (trick) => {
       setTrickSignal({ trick, nonce: Date.now() });
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<number>("rom://audio-level", setAudioLevel).then((u) => unlisteners.push(u));
-    void onRomEvent<boolean>("rom://toggle-direct-voice", () => {
+    });
+    sub<number>("rom://audio-level", setAudioLevel);
+    sub<boolean>("rom://toggle-direct-voice", () => {
       void toggleDirectVoiceRef.current();
-    }).then((u) => unlisteners.push(u));
+    });
 
     return () => {
+      disposed = true;
+      if (clickTalkTimerRef.current !== null) {
+        window.clearTimeout(clickTalkTimerRef.current);
+        clickTalkTimerRef.current = null;
+      }
       winSpeech.stop();
       winSpeechRef.current = null;
       stopDirectVoiceRef.current();
@@ -1784,6 +1837,14 @@ export const MascotApp: React.FC = () => {
     if (e.button !== 0) return;
 
     await hideQuickMenu();
+    // Ignore the 2nd click of a double-click so Region Snip doesn't also toggle the mic
+    if (e.detail >= 2) {
+      if (clickTalkTimerRef.current !== null) {
+        window.clearTimeout(clickTalkTimerRef.current);
+        clickTalkTimerRef.current = null;
+      }
+      return;
+    }
     pointerDownRef.current = { x: e.screenX, y: e.screenY, time: Date.now() };
 
     let moved = false;
@@ -1805,16 +1866,26 @@ export const MascotApp: React.FC = () => {
     }
 
     if (!moved) {
-      if (settingsRef.current.orbClickToTalk !== false) {
-        await toggleDirectVoice();
-      } else {
-        await toggleHud("chat");
+      if (clickTalkTimerRef.current !== null) {
+        window.clearTimeout(clickTalkTimerRef.current);
       }
+      clickTalkTimerRef.current = window.setTimeout(() => {
+        clickTalkTimerRef.current = null;
+        if (settingsRef.current.orbClickToTalk !== false) {
+          void toggleDirectVoice();
+        } else {
+          void toggleHud("chat");
+        }
+      }, 200);
     }
   };
 
   const handleDoubleClick = async (e: React.MouseEvent) => {
     e.preventDefault();
+    if (clickTalkTimerRef.current !== null) {
+      window.clearTimeout(clickTalkTimerRef.current);
+      clickTalkTimerRef.current = null;
+    }
     await hideQuickMenu();
     await startRegionSnip("vision");
   };

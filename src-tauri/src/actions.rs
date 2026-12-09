@@ -310,6 +310,33 @@ pub async fn web_search(query: &str, max_results: usize) -> Result<WebSearchResp
     })
 }
 
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            let is_zero_net = o[0] == 0;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !is_cgnat
+                && !is_zero_net
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_ula && !is_link_local
+        }
+    }
+}
+
 fn is_public_internet_url(raw: &str) -> bool {
     if !security::is_safe_http_url(raw) {
         return false;
@@ -323,41 +350,47 @@ fn is_public_internet_url(raw: &str) -> bool {
     let h = host.to_lowercase();
     if h == "localhost"
         || h.ends_with(".local")
+        || h.ends_with(".lan")
         || h.ends_with(".internal")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".ts.net")
         || h == "::1"
         || h == "[::1]"
     {
         return false;
     }
     if let Ok(ip) = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                !v4.is_private()
-                    && !v4.is_loopback()
-                    && !v4.is_link_local()
-                    && !v4.is_unspecified()
-            }
-            std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
-        };
+        return is_public_ip(ip);
     }
     true
 }
 
-/// Safely fetches a concise plain-text excerpt from a public web URL (SSRF-hardened, 256 KB cap).
+/// Safely fetches a concise plain-text excerpt from a public web URL (DNS-validated SSRF guard + streaming 256 KB cap).
 pub async fn fetch_web_snippet(url: &str) -> Result<String, String> {
+    use futures_util::StreamExt;
+    use std::sync::OnceLock;
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+
     if !is_public_internet_url(url) {
         return Err("Refused non-public or malformed URL.".to_string());
     }
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Malformed URL.".to_string())?;
+    let host = parsed.host_str().ok_or_else(|| "Missing host.".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    // Resolve DNS up-front and verify EVERY returned IP is public (blocks DNS rebinding / .nip.io / CGNAT SSRF)
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed: {}", e))?
+        .collect();
+    if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err("Refused URL resolving to a private, loopback, or link-local address.".to_string());
+    }
+
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 4 || !is_public_internet_url(attempt.url().as_str()) {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -365,14 +398,27 @@ pub async fn fetch_web_snippet(url: &str) -> Result<String, String> {
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let capped = &bytes[..bytes.len().min(256 * 1024)];
-    let html = String::from_utf8_lossy(capped).to_string();
+    // Stream with hard 256 KB cap so huge files can never OOM RAM
+    let mut buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let c = chunk.map_err(|e| e.to_string())?;
+        let remaining = (256 * 1024usize).saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&c[..c.len().min(remaining)]);
+        if buf.len() >= 256 * 1024 {
+            break;
+        }
+    }
+    let html = String::from_utf8_lossy(&buf).to_string();
 
     // Strip script & style blocks before stripping HTML tags
-    let no_scripts = Regex::new(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>")
-        .map(|re| re.replace_all(&html, " ").to_string())
-        .unwrap_or(html);
+    let re = SCRIPT_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>").unwrap()
+    });
+    let no_scripts = re.replace_all(&html, " ").to_string();
     let plain = strip_html_tags(&no_scripts);
     Ok(plain.chars().take(2200).collect())
 }
@@ -645,12 +691,16 @@ pub fn search_new_outlook_emails(query: &str) -> Result<String, String> {
             VK_CONTROL, VK_MENU, VK_RETURN,
         };
 
-        let switched = crate::uia::focus_window_or_browser_tab("outlook").is_some()
+        let mut switched = crate::uia::focus_window_or_browser_tab("outlook").is_some()
             || win32::focus_window_by_process("olk.exe", None);
         if !switched {
             launch_via_shell_start("ms-outlook:")?;
             std::thread::sleep(Duration::from_millis(1200));
-            let _ = win32::focus_window_by_process("olk.exe", None);
+            switched = win32::focus_window_by_process("olk.exe", None)
+                || crate::uia::focus_window_or_browser_tab("outlook").is_some();
+        }
+        if !switched {
+            return Err("Could not focus New Outlook — skipped sending search keystrokes to avoid typing in another window.".to_string());
         }
         std::thread::sleep(Duration::from_millis(120));
 
@@ -728,15 +778,29 @@ pub fn open_mailto_draft(to: Option<&str>, subject: Option<&str>, body: &str) ->
         out
     }
 
+    fn enc_recipient(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for b in s.as_bytes() {
+            match *b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'@' | b'+' | b',' => {
+                    out.push(*b as char);
+                }
+                other => out.push_str(&format!("%{:02X}", other)),
+            }
+        }
+        out
+    }
+
     let recipient = to.unwrap_or("").trim();
     let subj = subject.unwrap_or("").trim();
-    let mut uri = format!("mailto:{}", enc(recipient));
+    let mut uri = format!("mailto:{}", enc_recipient(recipient));
     let mut params = Vec::new();
     if !subj.is_empty() {
         params.push(format!("subject={}", enc(subj)));
     }
     if !body.trim().is_empty() {
-        params.push(format!("body={}", enc(body.trim())));
+        let clipped_body: String = body.trim().chars().take(1500).collect();
+        params.push(format!("body={}", enc(&clipped_body)));
     }
     if !params.is_empty() {
         uri.push('?');
@@ -1028,20 +1092,24 @@ pub fn scan_workspace_screen(
         return Err("No active display detected to review.".to_string());
     };
 
+    let win_title = mon
+        .top_window
+        .clone()
+        .unwrap_or_else(|| mon.label.clone());
+    if policy::is_private_window("", &win_title) {
+        return Err("Privacy blackout active: skipped capturing private/password-manager monitor.".to_string());
+    }
+
     let cap = win32::capture_screen_region(mon.x, mon.y, mon.width as i32, mon.height as i32)?;
     let ocr_text = if !cap.black_frame_detected {
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &cap.image_base64)
             .ok()
             .and_then(|bytes| crate::ocr::recognize_png_bytes(&bytes).ok())
+            .map(|raw| policy::redact_sensitive_text(&raw))
             .unwrap_or_default()
     } else {
         String::new()
     };
-
-    let win_title = mon
-        .top_window
-        .clone()
-        .unwrap_or_else(|| mon.label.clone());
 
     Ok(WorkspaceReviewResult {
         target_label: mon.label,
@@ -1251,90 +1319,21 @@ if ($hits.Count -eq 0) {
     }
 }
 
-/// Hands-on Windows Calculator Assistant:
-/// Validates a clean arithmetic expression, computes the exact result safely, AND opens Windows Calculator
-/// and punches the expression in live so you see it happen right on your desktop!
+/// Pure-Rust Calculator Assistant:
+/// Evaluates arithmetic expressions safely via `jarvis_tools::evaluate_math_expression`
+/// (zero hidden PowerShell, zero WScript.Shell SendKeys) and optionally launches `calc.exe`.
 pub fn run_calculator_task(raw_expr: &str) -> Result<CalculatorResult, String> {
-    // Normalize common math words/symbols into strict arithmetic chars only (zero injection!)
-    let normalized = raw_expr
-        .replace(',', "")
-        .replace(['×', 'x', 'X'], "*")
-        .replace('÷', "/")
-        .replace('$', "");
-
-    // Convert "X% of Y" or "Y + X%" cleanly if present
-    let expr: String = normalized
-        .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '*' | '/' | '(' | ')' | ' '))
-        .collect::<String>()
-        .trim()
-        .to_string();
-
-    if expr.is_empty() || !expr.chars().any(|c| c.is_ascii_digit()) {
-        return Err("Couldn't find a valid math expression to calculate.".to_string());
-    }
-    if expr.len() > 80 {
-        return Err("Math expression is too long.".to_string());
-    }
-
+    let cleaned = raw_expr.trim().replace('$', "");
+    let result_str = crate::jarvis_tools::evaluate_math_expression(&cleaned)?;
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        // Safe DataTable.Compute evaluates pure arithmetic with ZERO PowerShell code execution!
-        let ps_script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$expr = ($env:ROM_CALC_EXPR + '').Trim()
-$dt = New-Object System.Data.DataTable
-$val = $dt.Compute($expr, '')
-if ($null -eq $val) { Write-Output 'ERR:Invalid math expression.'; exit 0 }
-$numStr = [string]$val
-
-# Launch Windows Calculator and punch the math in live so the user sees it!
-Start-Process calc.exe
-Start-Sleep -Milliseconds 650
-$wshell = New-Object -ComObject WScript.Shell
-$focused = $wshell.AppActivate('Calculator')
-if ($focused) {
-  Start-Sleep -Milliseconds 180
-  $keys = $expr.Replace(' ', '').Replace('+', '{+}').Replace('(', '{(}').Replace(')', '{)}')
-  $wshell.SendKeys('{ESC}' + $keys + '=')
-}
-Write-Output ("OK:" + $numStr + "|OPENED:" + $(if ($focused) { '1' } else { '0' }))
-"#;
-
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .env("ROM_CALC_EXPR", &expr)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Calculator task failed: {}", e))?;
-
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Some(err) = stdout.strip_prefix("ERR:") {
-            return Err(err.trim().to_string());
-        }
-        let mut result_str = String::new();
-        let mut opened = false;
-        if let Some(rest) = stdout.strip_prefix("OK:") {
-            let mut parts = rest.split("|OPENED:");
-            result_str = parts.next().unwrap_or("").trim().to_string();
-            opened = parts.next().unwrap_or("0").trim() == "1";
-        }
-        if result_str.is_empty() {
-            return Err("Could not evaluate that math expression.".to_string());
-        }
-        Ok(CalculatorResult {
-            expression: expr,
-            result: result_str,
-            calculator_opened: opened,
-        })
-    }
+    let opened = Command::new("calc.exe").spawn().is_ok();
     #[cfg(not(target_os = "windows"))]
-    {
-        Err("Calculator automation is Windows-only.".to_string())
-    }
+    let opened = false;
+    Ok(CalculatorResult {
+        expression: cleaned,
+        result: result_str,
+        calculator_opened: opened,
+    })
 }
 
 /// Reads and extracts clean text from the newest (or matching) file in `%USERPROFILE%\Downloads`.
@@ -1346,10 +1345,13 @@ pub fn read_recent_download_text(query: Option<&str>) -> Result<DownloadedFileEx
     let mut files: Vec<(std::time::SystemTime, PathBuf, String, u64)> = Vec::new();
     let entries = fs::read_dir(&dl_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
             continue;
         }
+        let p = entry.path();
         let fname = entry.file_name().to_string_lossy().to_string();
         if fname.starts_with('.') || fname.ends_with(".crdownload") || fname.ends_with(".tmp") {
             continue;
@@ -1377,7 +1379,7 @@ pub fn read_recent_download_text(query: Option<&str>) -> Result<DownloadedFileEx
         files.push((modified, p, fname, size_kb));
     }
 
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let (_, path, fname, size_kb) = files
         .into_iter()
         .next()
@@ -1391,9 +1393,11 @@ pub fn read_recent_download_text(query: Option<&str>) -> Result<DownloadedFileEx
         .to_lowercase();
 
     let extracted = if matches!(ext.as_str(), "txt" | "md" | "csv" | "log" | "json" | "xml" | "html") {
-        let raw = fs::read(&path).map_err(|e| e.to_string())?;
-        let capped = &raw[..raw.len().min(200 * 1024)];
-        String::from_utf8_lossy(capped).to_string()
+        use std::io::Read;
+        let f = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        f.take(200 * 1024).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        String::from_utf8_lossy(&buf).to_string()
     } else if ext == "docx" {
         #[cfg(target_os = "windows")]
         {
@@ -1401,16 +1405,22 @@ pub fn read_recent_download_text(query: Option<&str>) -> Result<DownloadedFileEx
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             let ps = r#"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [System.IO.Compression.ZipFile]::OpenRead($env:ROM_DOC_PATH)
-$entry = $zip.GetEntry('word/document.xml')
-if ($entry) {
-  $sr = New-Object System.IO.StreamReader($entry.Open())
-  $xml = $sr.ReadToEnd()
-  $sr.Close()
-  $zip.Dispose()
-  $plain = ($xml -replace '<[^>]+>', ' ') -replace '\s+', ' '
-  Write-Output $plain.Trim()
-} else { $zip.Dispose() }
+$zip = $null
+try {
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ROM_DOC_PATH)
+  $entry = $zip.GetEntry('word/document.xml')
+  if ($entry) {
+    $sr = New-Object System.IO.StreamReader($entry.Open())
+    $buf = New-Object char[] 65536
+    $n = $sr.Read($buf, 0, $buf.Length)
+    $sr.Close()
+    $xml = -join $buf[0..([Math]::Max(0, $n - 1))]
+    $plain = ($xml -replace '<[^>]+>', ' ') -replace '\s+', ' '
+    Write-Output $plain.Trim()
+  }
+} finally {
+  if ($zip) { $zip.Dispose() }
+}
 "#;
             let out = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", ps])
@@ -1423,11 +1433,15 @@ if ($entry) {
         #[cfg(not(target_os = "windows"))]
         String::new()
     } else {
-        // Basic text stream extraction for text-based PDFs (safe, offline, zero external deps)
-        let raw = fs::read(&path).map_err(|e| e.to_string())?;
-        let capped = &raw[..raw.len().min(600 * 1024)];
-        let lossy = String::from_utf8_lossy(capped);
-        let re = Regex::new(r#"\(([A-Za-z0-9 ,.;:!?$%@#&/'"\-_]{3,160})\)"#).unwrap();
+        // Basic text stream extraction for text-based PDFs (bounded 600 KB read, zero OOM)
+        use std::io::Read;
+        use std::sync::OnceLock;
+        static PDF_TEXT_RE: OnceLock<Regex> = OnceLock::new();
+        let f = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        f.take(600 * 1024).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let lossy = String::from_utf8_lossy(&buf);
+        let re = PDF_TEXT_RE.get_or_init(|| Regex::new(r#"\(([A-Za-z0-9 ,.;:!?$%@#&/'"\-_]{3,160})\)"#).unwrap());
         let mut chunks = Vec::new();
         for cap in re.captures_iter(&lossy) {
             if let Some(m) = cap.get(1) {
@@ -1469,10 +1483,13 @@ pub fn organize_downloads_safe() -> Result<OrganizeDownloadsResult, String> {
 
     let entries = fs::read_dir(&dl_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
-        let src = entry.path();
-        if !src.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
             continue;
         }
+        let src = entry.path();
         let fname = entry.file_name().to_string_lossy().to_string();
         if fname.starts_with('.')
             || fname.ends_with(".crdownload")
@@ -1505,7 +1522,12 @@ pub fn organize_downloads_safe() -> Result<OrganizeDownloadsResult, String> {
         if dest.exists() {
             let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
             let suffix = chrono::Local::now().format("%H%M%S");
+            let mut n = 1u32;
             dest = dest_dir.join(format!("{}_{}.{}", stem, suffix, ext));
+            while dest.exists() && n < 1000 {
+                dest = dest_dir.join(format!("{}_{}_{}.{}", stem, suffix, n, ext));
+                n += 1;
+            }
         }
         if fs::rename(&src, &dest).is_ok() {
             moved_count += 1;
@@ -1753,20 +1775,12 @@ fn launch_trusted_shortcut(shortcut: &PathBuf) -> Result<(), String> {
     }
 }
 
+/// Defender-safe native Windows launch via `explorer.exe` (zero hidden PowerShell!).
 fn launch_via_shell_start(target: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Process -FilePath $env:ROM_LAUNCH_TARGET",
-            ])
-            .env("ROM_LAUNCH_TARGET", target)
-            .creation_flags(CREATE_NO_WINDOW)
+        Command::new("explorer.exe")
+            .arg(target)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -1883,7 +1897,6 @@ pub fn launch_app_or_tool(query: &str) -> Result<LaunchResult, String> {
         "notepad" => Some(("notepad.exe", "Notepad", false)),
         "calc" | "calculator" => Some(("calc.exe", "Calculator", false)),
         "explorer" | "file explorer" | "files" => Some(("explorer.exe", "File Explorer", false)),
-        "regedit" | "registry" => Some(("regedit.exe", "Registry Editor", false)),
         "computer management" | "compmgmt" => Some(("compmgmt.msc", "Computer Management", false)),
         "disk management" | "diskmgmt" => Some(("diskmgmt.msc", "Disk Management", false)),
         "ad" | "active directory" | "aduc" => Some(("dsa.msc", "Active Directory Users & Computers", false)),
@@ -2057,7 +2070,53 @@ pub fn run_safe_net_diag(kind: &str, target: &str) -> Result<NetDiagResult, Stri
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let mut extra_envs: Vec<(&str, String)> = Vec::new();
+        // Pure-Rust TCP port probe (instant, zero PowerShell!)
+        if kind == "port" {
+            use std::net::{TcpStream, ToSocketAddrs};
+            let mut parts = target.split(':');
+            let host = sanitize_host(parts.next().unwrap_or(""))?;
+            let port: u16 = parts
+                .next()
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(443);
+            if port == 0 {
+                return Err("TCP port must be between 1 and 65535.".to_string());
+            }
+            let label = format!("TCP probe {}:{}", host, port);
+            let addrs: Vec<_> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("DNS lookup failed for {}: {}", host, e))?
+                .collect();
+            let Some(addr) = addrs.first().copied() else {
+                return Err(format!("No IP address resolved for {}", host));
+            };
+            let started = std::time::Instant::now();
+            return match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                Ok(_) => Ok(NetDiagResult {
+                    command_label: label,
+                    output: format!(
+                        "Host: {}\nRemoteAddress: {}\nRemotePort: {}\nTcpTestSucceeded: True ({}ms)",
+                        host,
+                        addr.ip(),
+                        port,
+                        started.elapsed().as_millis()
+                    ),
+                    ok: true,
+                }),
+                Err(e) => Ok(NetDiagResult {
+                    command_label: label,
+                    output: format!(
+                        "Host: {}\nRemoteAddress: {}\nRemotePort: {}\nTcpTestSucceeded: False ({})",
+                        host,
+                        addr.ip(),
+                        port,
+                        e
+                    ),
+                    ok: false,
+                }),
+            };
+        }
+
         let (label, program, args): (String, &str, Vec<String>) = match kind {
             "ping" => {
                 let host = sanitize_host(target)?;
@@ -2072,46 +2131,15 @@ pub fn run_safe_net_diag(kind: &str, target: &str) -> Result<NetDiagResult, Stri
                 (format!("nslookup {}", host), "nslookup.exe", vec![host])
             }
             "ip" => (
-                "Local IP & Gateway".to_string(),
-                "powershell.exe",
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object InterfaceAlias, IPAddress | Format-Table -AutoSize".into(),
-                ],
+                "Local IP & Gateway (ipconfig)".to_string(),
+                "ipconfig.exe",
+                vec![],
             ),
-            "port" => {
-                let mut parts = target.split(':');
-                let host = sanitize_host(parts.next().unwrap_or(""))?;
-                let port: u16 = parts
-                    .next()
-                    .and_then(|p| p.trim().parse().ok())
-                    .unwrap_or(443);
-                if port == 0 {
-                    return Err("TCP port must be between 1 and 65535.".to_string());
-                }
-                extra_envs.push(("ROM_DIAG_HOST", host.clone()));
-                extra_envs.push(("ROM_DIAG_PORT", port.to_string()));
-                (
-                    format!("Test-NetConnection {} -Port {}", host, port),
-                    "powershell.exe",
-                    vec![
-                        "-NoProfile".into(),
-                        "-NonInteractive".into(),
-                        "-Command".into(),
-                        "Test-NetConnection -ComputerName $env:ROM_DIAG_HOST -Port ([int]$env:ROM_DIAG_PORT) | Select-Object ComputerName, RemoteAddress, RemotePort, TcpTestSucceeded | Format-List".into(),
-                    ],
-                )
-            }
             _ => return Err(format!("Unsupported diagnostic: {}", kind)),
         };
 
         let mut cmd = Command::new(program);
         cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
-        for (k, v) in extra_envs {
-            cmd.env(k, v);
-        }
         let out = cmd.output().map_err(|e| e.to_string())?;
 
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();

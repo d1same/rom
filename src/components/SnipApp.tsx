@@ -9,19 +9,24 @@ interface Rect {
 }
 
 export const SnipApp: React.FC = () => {
-  const [virtualOrigin, setVirtualOrigin] = useState({ x: 0, y: 0 });
+  const [virtualBounds, setVirtualBounds] = useState({ x: 0, y: 0, w: 0, h: 0 });
   const [start, setStart] = useState<{ x: number; y: number } | null>(null);
   const [current, setCurrent] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
-    const unlistenPromise = onRomEvent<[number, number, number, number]>(
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void onRomEvent<[number, number, number, number]>(
       "rom://snip-started",
-      ([vx, vy]) => {
-        setVirtualOrigin({ x: vx, y: vy });
+      ([vx, vy, vw, vh]) => {
+        setVirtualBounds({ x: vx, y: vy, w: vw, h: vh });
         setStart(null);
         setCurrent(null);
       }
-    );
+    ).then((u) => {
+      if (disposed) u();
+      else unlisten = u;
+    });
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -32,8 +37,9 @@ export const SnipApp: React.FC = () => {
     };
     window.addEventListener("keydown", onKey);
     return () => {
+      disposed = true;
       window.removeEventListener("keydown", onKey);
-      void unlistenPromise.then((u) => u());
+      unlisten?.();
     };
   }, []);
 
@@ -47,7 +53,8 @@ export const SnipApp: React.FC = () => {
         }
       : null;
 
-  const handleMouseUp = async () => {
+  const handleMouseUp = async (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
     if (!rect || rect.w < 16 || rect.h < 16) {
       setStart(null);
       setCurrent(null);
@@ -55,11 +62,14 @@ export const SnipApp: React.FC = () => {
       return;
     }
 
+    // Use true physical virtual-desktop dimensions so mixed-DPI monitors never drift!
     const dpr = window.devicePixelRatio || 1;
-    const physX = Math.round(virtualOrigin.x + rect.x * dpr);
-    const physY = Math.round(virtualOrigin.y + rect.y * dpr);
-    const physW = Math.round(rect.w * dpr);
-    const physH = Math.round(rect.h * dpr);
+    const scaleX = virtualBounds.w > 0 && window.innerWidth > 0 ? virtualBounds.w / window.innerWidth : dpr;
+    const scaleY = virtualBounds.h > 0 && window.innerHeight > 0 ? virtualBounds.h / window.innerHeight : dpr;
+    const physX = Math.round(virtualBounds.x + rect.x * scaleX);
+    const physY = Math.round(virtualBounds.y + rect.y * scaleY);
+    const physW = Math.round(rect.w * scaleX);
+    const physH = Math.round(rect.h * scaleY);
 
     setStart(null);
     setCurrent(null);
@@ -70,6 +80,8 @@ export const SnipApp: React.FC = () => {
     <div
       onMouseDown={(e) => {
         if (e.button !== 0) {
+          setStart(null);
+          setCurrent(null);
           void cancelRegionSnip();
           return;
         }
@@ -79,7 +91,7 @@ export const SnipApp: React.FC = () => {
       onMouseMove={(e) => {
         if (start) setCurrent({ x: e.clientX, y: e.clientY });
       }}
-      onMouseUp={() => void handleMouseUp()}
+      onMouseUp={(e) => void handleMouseUp(e)}
       className="w-screen h-screen bg-slate-950/35 cursor-crosshair relative select-none"
     >
       <div className="fixed top-5 left-1/2 -translate-x-1/2 rounded-[3px] bg-[var(--rom-bg-panel)]/95 border border-emerald-400/40 px-4 py-1.5 text-xs font-medium text-emerald-200 shadow-lg pointer-events-none">

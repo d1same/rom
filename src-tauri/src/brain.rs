@@ -63,6 +63,10 @@ pub fn init_second_brain(root_str: &str) -> Result<SecondBrainStatus, String> {
         return Err("Second Brain folder path cannot be empty.".to_string());
     }
     let root = PathBuf::from(trimmed);
+    crate::policy::validate_safe_user_file_path(&root)?;
+    if root.exists() && !root.is_dir() {
+        return Err("Second Brain path must be a folder, not a file.".to_string());
+    }
     for sub in ["_context", "_raw", "_research", "projects"] {
         fs::create_dir_all(root.join(sub))
             .map_err(|e| format!("Failed creating Second Brain subfolder `{}`: {}", sub, e))?;
@@ -177,8 +181,22 @@ pub fn save_second_brain_note(
     fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
     let date_prefix = Local::now().format("%Y-%m-%d").to_string();
-    let file_name = format!("{}-{}.md", date_prefix, sanitize_slug(title));
-    let target_file = target_dir.join(&file_name);
+    let base_slug = sanitize_slug(title);
+    let mut target_file = target_dir.join(format!("{}-{}.md", date_prefix, base_slug));
+    // Avoid overwriting an existing same-day note or following a planted symlink
+    let mut suffix = 2u32;
+    while target_file.exists() || fs::symlink_metadata(&target_file).is_ok() {
+        if let Ok(meta) = fs::symlink_metadata(&target_file) {
+            if meta.file_type().is_symlink() {
+                return Err("Blocked: refused to write through a symlink in Second Brain.".to_string());
+            }
+        }
+        target_file = target_dir.join(format!("{}-{}-{}.md", date_prefix, base_slug, suffix));
+        suffix += 1;
+        if suffix > 999 {
+            return Err("Too many colliding note filenames for today.".to_string());
+        }
+    }
 
     // Final canonical parent check so symlinks cannot escape root
     let canon_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
@@ -197,8 +215,16 @@ pub fn save_second_brain_note(
     Ok(target_file.to_string_lossy().to_string())
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn read_capped(path: &Path, max_chars: usize) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_bounded_utf8(path, 32 * 1024)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -250,7 +276,7 @@ pub fn build_second_brain_context(root_str: &str, query: &str) -> String {
                 if ext != "md" && ext != "txt" {
                     continue;
                 }
-                let Ok(content) = fs::read_to_string(&p) else {
+                let Some(content) = read_bounded_utf8(&p, 64 * 1024) else {
                     continue;
                 };
                 let lower = content.to_ascii_lowercase();
@@ -266,7 +292,7 @@ pub fn build_second_brain_context(root_str: &str, query: &str) -> String {
                 }
             }
         }
-        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_score, rel, snippet) in matches.into_iter().take(2) {
             sections.push(format!("[Second Brain Note: {}]\n{}", rel, snippet));
         }

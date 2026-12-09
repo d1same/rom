@@ -45,7 +45,7 @@ import {
   setHudFullView,
   speakText,
 } from "../lib/tauriApi";
-import { getThemeMeta, themeCssVars } from "../lib/themes";
+import { applyDocumentTheme, getThemeMeta, themeCssVars } from "../lib/themes";
 import { ChatTab, type ChatMode } from "./tabs/ChatTab";
 import { SecretBanner } from "./ui/SecretBanner";
 
@@ -79,6 +79,10 @@ export const HudApp: React.FC = () => {
 
   const popupStyle: PopupStyle = (settings.popupStyle as PopupStyle) || "spotlight";
   const theme = getThemeMeta(settings.theme);
+
+  useEffect(() => {
+    applyDocumentTheme(theme);
+  }, [theme]);
 
   const refreshNotifications = useCallback(async () => {
     const items = await listRadarItems(false);
@@ -119,11 +123,11 @@ export const HudApp: React.FC = () => {
       }
     } else if (popupStyle === "whisper") {
       w = 344;
-      h = expanded ? 380 : 244;
+      h = (expanded ? 380 : 244) + (hasBanner ? 52 : 0);
     } else {
       // "card" — Slim Companion Card
       w = 352;
-      h = 356;
+      h = 356 + (hasBanner ? 52 : 0);
     }
 
     const key = `${w}x${h}`;
@@ -135,58 +139,61 @@ export const HudApp: React.FC = () => {
 
   const toggleFullView = useCallback(async (next?: boolean) => {
     const target = next !== undefined ? next : !fullView;
-    setFullView(target);
+    await setHudFullView(target);
     if (!target) {
       lastSizeRef.current = "";
     }
-    await setHudFullView(target);
+    setFullView(target);
   }, [fullView]);
 
   useEffect(() => {
-    void getSettings().then(setSettings);
+    let disposed = false;
+    let progressClearTimer: number | null = null;
+    void getSettings().then((s) => {
+      if (!disposed) setSettings(s);
+    });
     void refreshDiagnostics();
     void getModelProgress().then((p) => {
-      if (p && (!p.done || p.error)) setModelProgress(p);
+      if (!disposed && p && (!p.done || p.error)) setModelProgress(p);
     });
 
     const unlisteners: Array<() => void> = [];
+    const sub = <T,>(ev: string, cb: (payload: T) => void) => {
+      void onRomEvent<T>(ev, cb).then((u) => {
+        if (disposed) u();
+        else unlisteners.push(u);
+      });
+    };
 
-    void onRomEvent<RomSettings>("rom://settings-updated", setSettings).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<RecentActivityItem[]>("rom://recent-activity", setRecentActivity).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<number>("rom://radar-updated", () => {
+    sub<RomSettings>("rom://settings-updated", setSettings);
+    sub<ActiveWindowContext>("rom://active-context", setActiveContext);
+    sub<RecentActivityItem[]>("rom://recent-activity", setRecentActivity);
+    sub<number>("rom://radar-updated", () => {
       void refreshNotifications();
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<string>("rom://switch-tab", (tab) => {
+    });
+    sub<string>("rom://switch-tab", (tab) => {
       if (tab === "notifications") {
         void refreshNotifications();
         setShowNotifs(true);
-      } else if (tab === "chat") {
+      } else {
         setShowNotifs(false);
       }
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<MonitorInfo[]>("rom://monitors-updated", (list) => {
+    });
+    sub<MonitorInfo[]>("rom://monitors-updated", (list) => {
       setMonitors(list);
       setSelectedMonitorIdx(null);
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<UpdateInfo>("rom://update-available", setUpdateInfo).then((u) =>
-      unlisteners.push(u)
-    );
-    void onRomEvent<ModelProgressEvent>("rom://model-progress", (ev) => {
+    });
+    sub<UpdateInfo>("rom://update-available", setUpdateInfo);
+    sub<ModelProgressEvent>("rom://model-progress", (ev) => {
       setModelProgress(ev);
       if (ev.done && !ev.error) {
         void refreshDiagnostics();
-        setTimeout(() => setModelProgress(null), 3500);
+        if (progressClearTimer !== null) window.clearTimeout(progressClearTimer);
+        progressClearTimer = window.setTimeout(() => setModelProgress(null), 3500);
       }
-    }).then((u) => unlisteners.push(u));
+    });
 
-    void onRomEvent<{ text: string; mode?: string }>("rom://double-copy", ({ text, mode }) => {
+    sub<{ text: string; mode?: string }>("rom://double-copy", ({ text, mode }) => {
       const m: ChatMode =
         mode === "reply"
           ? "reply"
@@ -199,17 +206,23 @@ export const HudApp: React.FC = () => {
       setIncomingMode(m);
       setIncomingText(text);
       setBlackFrameWarn(false);
-    }).then((u) => unlisteners.push(u));
+    });
 
-    void onRomEvent<{
-      imageBase64: string;
-      blackFrameDetected: boolean;
-    }>("rom://snip-captured", (cap) => {
+    sub<{ imageBase64: string; blackFrameDetected: boolean }>("rom://snip-captured", (cap) => {
       setShowNotifs(false);
       setBlackFrameWarn(cap.blackFrameDetected);
       setIncomingImage(cap.blackFrameDetected ? undefined : cap.imageBase64);
-    }).then((u) => unlisteners.push(u));
+    });
 
+    return () => {
+      disposed = true;
+      if (progressClearTimer !== null) window.clearTimeout(progressClearTimer);
+      for (const fn of unlisteners) fn();
+    };
+  }, [refreshDiagnostics, refreshNotifications]);
+
+  // Separate Escape keydown effect so toggling Notifications / Full View never tears down Tauri listeners!
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (fullView) {
@@ -222,12 +235,8 @@ export const HudApp: React.FC = () => {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      for (const fn of unlisteners) fn();
-    };
-  }, [refreshDiagnostics, refreshNotifications, showNotifs, fullView, toggleFullView]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showNotifs, fullView, toggleFullView]);
 
   const handleSecretDetected = useCallback((kind: string | null) => {
     setSecretAlertKind(kind);
@@ -330,7 +339,8 @@ export const HudApp: React.FC = () => {
                       type="button"
                       title={`${m.label}${m.topWindow ? ` — ${m.topWindow}` : ""} (Click to watch · Double-click to move Rom)`}
                       onClick={() => setSelectedMonitorIdx(m.hasRom ? null : m.index)}
-                      onDoubleClick={async () => {
+                      onDoubleClick={async (e) => {
+                        e.stopPropagation();
                         await moveRomToMonitor(m.index);
                         setSelectedMonitorIdx(null);
                         setMonitors(await listMonitors());
@@ -389,6 +399,7 @@ export const HudApp: React.FC = () => {
             {/* Live Notifications Bell with unread count */}
             <button
               type="button"
+              aria-label="Toggle Notifications Inbox"
               onClick={() => {
                 void refreshNotifications();
                 setShowNotifs((v) => !v);
@@ -424,6 +435,7 @@ export const HudApp: React.FC = () => {
             {messageCount > 0 && !showNotifs && (
               <button
                 type="button"
+                aria-label="New chat"
                 onClick={() => setClearSignal((n) => n + 1)}
                 title="New chat (collapse bar)"
                 style={{ color: "var(--rom-text-muted)" }}
@@ -435,6 +447,7 @@ export const HudApp: React.FC = () => {
             {(messageCount > 0 || fullView) && (
               <button
                 type="button"
+                aria-label={fullView ? "Exit full view" : "Expand full view"}
                 onClick={() => void toggleFullView()}
                 title={
                   fullView
@@ -456,6 +469,7 @@ export const HudApp: React.FC = () => {
             )}
             <button
               type="button"
+              aria-label="Open Settings"
               onClick={() => void openSettingsWindow("appearance")}
               title="Settings"
               style={{ color: "var(--rom-text-muted)" }}
@@ -465,6 +479,7 @@ export const HudApp: React.FC = () => {
             </button>
             <button
               type="button"
+              aria-label="Close Ask Bar"
               onClick={async () => {
                 if (fullView) {
                   await toggleFullView(false);
@@ -497,7 +512,10 @@ export const HudApp: React.FC = () => {
           {modelProgress && (
             <div className="rounded-[6px] border border-[var(--rom-border)] bg-[var(--rom-bg-panel)] px-2.5 py-1.5 space-y-1 text-[10px] shrink-0">
               <div className="flex items-center justify-between gap-2">
-                <span className={`truncate ${modelProgress.error ? "text-rose-300" : ""}`}>
+                <span
+                  style={modelProgress.error ? { color: "var(--rom-danger)" } : undefined}
+                  className="truncate"
+                >
                   {modelProgress.error
                     ? `Setup error: ${modelProgress.error}`
                     : `${modelProgress.model} — ${modelProgress.status}`}
@@ -571,9 +589,9 @@ export const HudApp: React.FC = () => {
                     <div
                       key={n.id}
                       style={{
-                        backgroundColor: "rgba(255,255,255,0.03)",
+                        backgroundColor: "var(--rom-surface-subtle)",
                         borderColor:
-                          n.urgency === "urgent" ? "rgba(245, 158, 11, 0.55)" : "var(--rom-border)",
+                          n.urgency === "urgent" ? "var(--rom-warning)" : "var(--rom-border)",
                       }}
                       className="rounded-[7px] border p-2.5 space-y-1.5"
                     >

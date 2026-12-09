@@ -22,23 +22,31 @@ export const QuickMenuApp: React.FC = () => {
   const [alertCount, setAlertCount] = useState<number>(0);
 
   useEffect(() => {
-    void getSettings().then(setSettings);
-    void getActiveAlertCount().then(setAlertCount);
-    const unlisten = onRomEvent<RomSettings>("rom://settings-updated", setSettings);
-    const unlistenAlerts = onRomEvent<number>("rom://alert-count", setAlertCount);
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+    void getSettings().then((s) => {
+      if (!disposed) setSettings(s);
+    });
+    void getActiveAlertCount().then((c) => {
+      if (!disposed) setAlertCount(c);
+    });
+    const sub = <T,>(ev: string, cb: (p: T) => void) => {
+      void onRomEvent<T>(ev, cb).then((u) => {
+        if (disposed) u();
+        else unlisteners.push(u);
+      });
+    };
+    sub<RomSettings>("rom://settings-updated", setSettings);
+    sub<number>("rom://alert-count", setAlertCount);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") void hideQuickMenu();
     };
-    const onBlur = () => {
-      void hideQuickMenu();
-    };
+    // Focus-loss dismissal is owned by Rust (`lib.rs` with 220ms anti-bounce guard)
     window.addEventListener("keydown", onKey);
-    window.addEventListener("blur", onBlur);
     return () => {
+      disposed = true;
       window.removeEventListener("keydown", onKey);
-      window.removeEventListener("blur", onBlur);
-      void unlisten.then((u) => u());
-      void unlistenAlerts.then((u) => u());
+      unlisteners.forEach((u) => u());
     };
   }, []);
 

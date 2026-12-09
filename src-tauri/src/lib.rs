@@ -73,10 +73,17 @@ fn update_settings(
     } else {
         security::validate_private_lan_url(&new_settings.lan_server_url)?
     };
+    let validated_brain_path = if new_settings.second_brain_path.trim().is_empty() {
+        state::default_second_brain_path()
+    } else {
+        policy::validate_safe_user_file_path(std::path::Path::new(&new_settings.second_brain_path))?;
+        new_settings.second_brain_path.trim().to_string()
+    };
     let mut updated = new_settings;
     updated.mascot_size = clamped_size;
     updated.ollama_url = validated_ollama_url;
     updated.lan_server_url = validated_lan_url;
+    updated.second_brain_path = validated_brain_path;
 
     let hotkeys_changed = {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
@@ -406,13 +413,15 @@ async fn inspect_target_window(
 // =========================================================================
 
 #[tauri::command]
-fn get_hardware_profile(state: tauri::State<'_, AppState>) -> win32::HardwareProfile {
+async fn get_hardware_profile(state: tauri::State<'_, AppState>) -> Result<win32::HardwareProfile, String> {
     let min_free = state
         .settings
         .lock()
         .map(|s| s.ram_guardrail_min_free_gb)
-        .unwrap_or(3.5);
-    win32::get_hardware_profile(min_free)
+        .unwrap_or(1.0);
+    tokio::task::spawn_blocking(move || win32::get_hardware_profile(min_free))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -542,13 +551,15 @@ async fn test_lan_server_connection(
     };
     let url = url_override
         .filter(|u| !u.trim().is_empty())
-        .unwrap_or(saved_url);
+        .unwrap_or_else(|| saved_url.clone());
     let model = model_override
         .filter(|m| !m.trim().is_empty())
         .or_else(|| if saved_model.trim().is_empty() { None } else { Some(saved_model) });
     let raw_key = api_key_override.unwrap_or_default();
+    let same_target = url.trim().trim_end_matches('/').eq_ignore_ascii_case(saved_url.trim().trim_end_matches('/'));
+    // Confused-deputy guard: NEVER send the DPAPI-decrypted saved_key to a different host/URL override!
     let api_key = if raw_key.trim() == security::TOKEN_MASK_SENTINEL {
-        saved_key
+        if same_target { saved_key } else { String::new() }
     } else if raw_key.trim().is_empty() {
         String::new()
     } else {
@@ -569,10 +580,11 @@ async fn list_lan_server_models(
     };
     let url = url_override
         .filter(|u| !u.trim().is_empty())
-        .unwrap_or(saved_url);
+        .unwrap_or_else(|| saved_url.clone());
     let raw_key = api_key_override.unwrap_or_default();
+    let same_target = url.trim().trim_end_matches('/').eq_ignore_ascii_case(saved_url.trim().trim_end_matches('/'));
     let api_key = if raw_key.trim() == security::TOKEN_MASK_SENTINEL || raw_key.trim().is_empty() {
-        saved_key
+        if same_target { saved_key } else { String::new() }
     } else {
         raw_key
     };
@@ -645,7 +657,12 @@ async fn ask_ollama_stream(
         if !request_id.starts_with("agent-")
             && !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
         {
-            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+            let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
+                "focus_sprint"
+            } else {
+                "idle"
+            };
+            let _ = set_mascot_state(app.clone(), state.clone(), restore.to_string(), None);
         }
         return res;
     }
@@ -664,7 +681,12 @@ async fn ask_ollama_stream(
         if !request_id.starts_with("agent-")
             && !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
         {
-            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+            let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
+                "focus_sprint"
+            } else {
+                "idle"
+            };
+            let _ = set_mascot_state(app.clone(), state.clone(), restore.to_string(), None);
         }
         return res.map_err(|e| e.trim_start_matches("NETWORK_ERROR: ").to_string());
     }
@@ -773,7 +795,12 @@ async fn ask_jarvis_turn(
         )
         .await;
         if !state.is_speaking.load(Ordering::Relaxed) {
-            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+            let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
+                "focus_sprint"
+            } else {
+                "idle"
+            };
+            let _ = set_mascot_state(app.clone(), state.clone(), restore.to_string(), None);
         }
         return res;
     }
@@ -793,7 +820,12 @@ async fn ask_jarvis_turn(
         )
         .await;
         if !state.is_speaking.load(Ordering::Relaxed) {
-            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
+            let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
+                "focus_sprint"
+            } else {
+                "idle"
+            };
+            let _ = set_mascot_state(app.clone(), state.clone(), restore.to_string(), None);
         }
         return res;
     }
@@ -1620,11 +1652,18 @@ fn get_diagnostic_log(
         .settings
         .lock()
         .map(|s| {
+            let lan_summary = if s.lan_server_url.trim().is_empty() {
+                "unset"
+            } else if s.lan_server_url.starts_with("https://") {
+                "configured (https)"
+            } else {
+                "configured (lan)"
+            };
             format!(
-                "=== Rom v{} Diagnostics ===\nprovider={} | lan_server={} ({}) | gemini_model={} | key_set={} | voice={}/{} (piper_ready={}) | allow_actions={} | auto_follow={}\nlog_file={}\n--- Recent Events ---\n",
+                "=== Rom v{} Diagnostics ===\nprovider={} | lan_server={} ({}) | gemini_model={} | key_set={} | voice={}/{} (piper_ready={}) | allow_actions={} | auto_follow={}\nlog_file=%APPDATA%\\Rom\\rom-diagnostics.log\n--- Recent Events ---\n",
                 ver,
                 s.cloud_provider,
-                if s.lan_server_url.is_empty() { "unset" } else { s.lan_server_url.as_str() },
+                lan_summary,
                 if s.lan_server_model.is_empty() { "unset" } else { s.lan_server_model.as_str() },
                 s.gemini_model,
                 !s.gemini_api_key.trim().is_empty(),
@@ -1633,7 +1672,6 @@ fn get_diagnostic_log(
                 voice::is_neural_voice_ready(&s.voice_preset),
                 s.allow_actions,
                 s.auto_follow_workspace,
-                diag::log_file_path().to_string_lossy()
             )
         })
         .unwrap_or_else(|_| format!("=== Rom v{} Diagnostics ===\n", ver));
@@ -1709,6 +1747,12 @@ fn init_second_brain(
     state: tauri::State<'_, AppState>,
     custom_path: Option<String>,
 ) -> Result<brain::SecondBrainStatus, String> {
+    if let Some(ref p) = custom_path {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            policy::validate_safe_user_file_path(std::path::Path::new(trimmed))?;
+        }
+    }
     let path = {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
         if let Some(p) = custom_path {
@@ -1717,6 +1761,7 @@ fn init_second_brain(
                 guard.second_brain_path = trimmed.to_string();
             }
         }
+        policy::validate_safe_user_file_path(std::path::Path::new(&guard.second_brain_path))?;
         guard.second_brain_enabled = true;
         let _ = save_settings_to_disk(&guard);
         guard.second_brain_path.clone()
@@ -1725,7 +1770,7 @@ fn init_second_brain(
 }
 
 #[tauri::command]
-fn save_second_brain_note(
+async fn save_second_brain_note(
     state: tauri::State<'_, AppState>,
     folder: String,
     title: String,
@@ -1737,22 +1782,27 @@ fn save_second_brain_note(
         .map_err(|e| e.to_string())?
         .second_brain_path
         .clone();
-    brain::save_second_brain_note(&path, &folder, &title, &body)
+    policy::validate_safe_user_file_path(std::path::Path::new(&path))?;
+    tokio::task::spawn_blocking(move || brain::save_second_brain_note(&path, &folder, &title, &body))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_second_brain_context(
+async fn get_second_brain_context(
     state: tauri::State<'_, AppState>,
     query: String,
 ) -> Result<String, String> {
-    let guard = state.settings.lock().map_err(|e| e.to_string())?;
-    if !guard.second_brain_enabled {
+    let (enabled, path) = {
+        let guard = state.settings.lock().map_err(|e| e.to_string())?;
+        (guard.second_brain_enabled, guard.second_brain_path.clone())
+    };
+    if !enabled {
         return Ok(String::new());
     }
-    Ok(brain::build_second_brain_context(
-        &guard.second_brain_path,
-        &query,
-    ))
+    tokio::task::spawn_blocking(move || brain::build_second_brain_context(&path, &query))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1763,8 +1813,13 @@ fn open_second_brain_folder(state: tauri::State<'_, AppState>) -> Result<String,
         .map_err(|e| e.to_string())?
         .second_brain_path
         .clone();
-    if !std::path::Path::new(&path).is_dir() {
-        let _ = brain::init_second_brain(&path);
+    policy::validate_safe_user_file_path(std::path::Path::new(&path))?;
+    let p = std::path::Path::new(&path);
+    if !p.is_dir() {
+        brain::init_second_brain(&path)?;
+    }
+    if !p.is_dir() {
+        return Err("Second Brain path is not a valid folder.".to_string());
     }
     #[cfg(target_os = "windows")]
     {
@@ -1854,13 +1909,17 @@ fn delete_reminder(app: AppHandle, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
-    actions::launch_app_or_tool(&query)
+async fn launch_app_or_tool(query: String) -> Result<actions::LaunchResult, String> {
+    tokio::task::spawn_blocking(move || actions::launch_app_or_tool(&query))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn list_installed_apps() -> Vec<String> {
-    actions::list_installed_apps()
+async fn list_installed_apps() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(actions::list_installed_apps)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1940,10 +1999,13 @@ fn register_global_hotkeys(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::init();
-    let _ = db::init_db();
+    if let Err(e) = db::init_db() {
+        log::error!("SQLite init failed: {}", e);
+    }
+    audio::sweep_stale_cache_wavs();
     let app_state = AppState::load();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -1951,14 +2013,13 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            let (stealth, vis_mode, mascot_size, auto_updates) = {
+            let (stealth, vis_mode, mascot_size) = {
                 let st = handle.state::<AppState>();
-                let s = st.settings.lock().unwrap();
+                let s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     s.stealth_on_screen_share,
                     s.visibility_mode.clone(),
                     s.mascot_size.clamp(64, 200),
-                    s.auto_check_updates,
                 )
             };
 
@@ -2012,6 +2073,12 @@ pub fn run() {
                 win32::apply_mascot_window_styles(&cloud);
                 win32::apply_stealth_affinity(&cloud, stealth);
             }
+            if let Some(overlay) = handle.get_webview_window("overlay") {
+                win32::apply_stealth_affinity(&overlay, stealth);
+            }
+            if let Some(snip) = handle.get_webview_window("snip") {
+                win32::apply_stealth_affinity(&snip, stealth);
+            }
             if let Some(menu) = handle.get_webview_window("quickmenu") {
                 win32::apply_stealth_affinity(&menu, stealth);
                 let m_clone = menu.clone();
@@ -2036,10 +2103,8 @@ pub fn run() {
             ollama::spawn_lan_server_prewarm(handle.clone());
             scheduler::spawn_quiet_memory_consolidator(handle.clone());
             voice::spawn_neural_voice_bootstrap(handle.clone());
-
-            if auto_updates {
-                updater::spawn_background_update_checker(handle);
-            }
+            // Always spawn the checker; it gates each hourly tick on runtime settings.auto_check_updates
+            updater::spawn_background_update_checker(handle);
 
             Ok(())
         })
@@ -2179,6 +2244,14 @@ pub fn run() {
             open_diagnostic_log,
             log_frontend_diag,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Rom");
+        .build(tauri::generate_context!())
+        .expect("error while building Rom");
+
+    app.run(|_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+            engine::stop_llama_server();
+            voice::shutdown_warm_piper();
+            audio::shutdown_warm_whisper();
+        }
+    });
 }

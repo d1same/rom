@@ -31,6 +31,11 @@ jobs:
       - name: Audit production npm dependencies (high/critical)
         run: npm audit --omit=dev --audit-level=high
 
+      - name: TypeScript type-check & automated regression suite
+        run: |
+          npx tsc --noEmit
+          npm run test:regression
+
       - name: Static security & trust-boundary invariants
         run: |
           node -e '
@@ -52,9 +57,27 @@ jobs:
             }
 
             // 2. Verify shell:allow-open is strictly URL-scoped in capabilities/default.json
+            //    and absent from passive.json
             const caps = JSON.parse(fs.readFileSync("src-tauri/capabilities/default.json", "utf8"));
             if (caps.permissions.includes("shell:allow-open")) {
               console.error("FAIL: Unscoped shell:allow-open string detected");
+              process.exit(1);
+            }
+            const shellPerm = caps.permissions.find((p) => typeof p === "object" && p && p.identifier === "shell:allow-open");
+            if (!shellPerm || !Array.isArray(shellPerm.allow) || shellPerm.allow.length === 0) {
+              console.error("FAIL: Missing scoped shell:allow-open rule in default.json");
+              process.exit(1);
+            }
+            for (const rule of shellPerm.allow) {
+              if (typeof rule.url !== "string" || !rule.url.startsWith("^https?://")) {
+                console.error("FAIL: Overly broad shell:allow-open URL pattern:", rule.url);
+                process.exit(1);
+              }
+            }
+            const passiveCaps = JSON.parse(fs.readFileSync("src-tauri/capabilities/passive.json", "utf8"));
+            const passiveText = JSON.stringify(passiveCaps.permissions);
+            if (passiveText.includes("shell:allow-open") || passiveText.includes("clipboard-manager")) {
+              console.error("FAIL: passive.json must not grant shell:allow-open or clipboard-manager");
               process.exit(1);
             }
 
@@ -114,8 +137,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run Rust security unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml security::tests
+      - name: Run full Rust unit test suite
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Compute automatic release version
         id: version

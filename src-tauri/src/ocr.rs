@@ -1,6 +1,4 @@
-use base64::Engine;
 use serde::Serialize;
-use std::collections::HashSet;
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -18,12 +16,25 @@ pub struct OcrWatchStatus {
 }
 
 /// Runs Windows 11 built-in WinRT OCR (`Windows.Media.Ocr`, <30 MB RAM, ~20 ms CPU) on raw PNG bytes.
+/// Ensures COM MTA initialization on worker threads via RAII guard.
 pub fn recognize_png_bytes(png_bytes: &[u8]) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use windows::Graphics::Imaging::BitmapDecoder;
         use windows::Media::Ocr::OcrEngine;
         use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        struct ComMtaGuard(bool);
+        impl Drop for ComMtaGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let _com_guard = ComMtaGuard(com_ok);
 
         let stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
         let writer = DataWriter::CreateDataWriter(&stream).map_err(|e| e.to_string())?;
@@ -114,10 +125,11 @@ fn detect_halo_queue_signal(ocr_text: &str) -> Option<(String, String)> {
 }
 
 /// Spawns the Layer-2 Pinned-Zone Frame-Diff + WinRT OCR background watcher.
+/// Diffs raw RGBA pixels directly (instead of DEFLATE-compressed PNG bytes) and uses a FIFO ring for dedup.
 pub fn spawn_pinned_ocr_watcher(app: AppHandle) {
     thread::spawn(move || {
-        let mut last_png_bytes: Vec<u8> = Vec::new();
-        let mut seen_signals: HashSet<String> = HashSet::new();
+        let mut last_rgba_raw: Vec<u8> = Vec::new();
+        let mut seen_signals: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
         loop {
             let zone_opt = app
@@ -138,8 +150,20 @@ pub fn spawn_pinned_ocr_watcher(app: AppHandle) {
             }
 
             let sleep_sec = zone.poll_interval_sec.clamp(4, 60);
-            if let Ok(cap) = win32::capture_screen_region(zone.x, zone.y, zone.width, zone.height) {
-                if cap.black_frame_detected {
+
+            // Privacy blackout: pause pinned-zone capture if foreground window is private
+            let fg_private = crate::observer::get_foreground_window_info()
+                .map(|(a, t)| crate::policy::is_private_window(&a, &t))
+                .unwrap_or(false);
+            if fg_private {
+                thread::sleep(Duration::from_secs(sleep_sec));
+                continue;
+            }
+
+            if let Ok((rgba, black_frame_detected)) =
+                win32::capture_region_rgba(zone.x, zone.y, zone.width, zone.height)
+            {
+                if black_frame_detected {
                     let _ = app.emit(
                         "rom://ocr-status",
                         OcrWatchStatus {
@@ -152,71 +176,78 @@ pub fn spawn_pinned_ocr_watcher(app: AppHandle) {
                             ),
                         },
                     );
-                } else if let Ok(png_bytes) =
-                    base64::engine::general_purpose::STANDARD.decode(&cap.image_base64)
-                {
-                    if frame_changed_significantly(&last_png_bytes, &png_bytes) {
-                        last_png_bytes = png_bytes.clone();
-                        if let Ok(text) = recognize_png_bytes(&png_bytes) {
-                            let preview: String = text.chars().take(160).collect();
-                            let mut alert_msg = None;
+                } else {
+                    let raw_pixels = rgba.as_raw();
+                    if frame_changed_significantly(&last_rgba_raw, raw_pixels) {
+                        last_rgba_raw = raw_pixels.to_vec();
+                        let mut png_bytes = Vec::new();
+                        let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+                        if dyn_img
+                            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                            .is_ok()
+                        {
+                            if let Ok(raw_text) = recognize_png_bytes(&png_bytes) {
+                                let text = crate::policy::redact_sensitive_text(&raw_text);
+                                let preview: String = text.chars().take(160).collect();
+                                let mut alert_msg = None;
 
-                            if let Some((title, urgency)) = detect_halo_queue_signal(&text) {
-                                let sig = format!("{}:{}", title, preview.chars().take(48).collect::<String>());
-                                if !seen_signals.contains(&sig) {
-                                    seen_signals.insert(sig);
-                                    if seen_signals.len() > 64 {
-                                        seen_signals.clear();
-                                    }
-                                    let saved_item = db::add_radar_item(
-                                        &title,
-                                        &preview,
-                                        &urgency,
-                                        "ocr",
-                                        None,
-                                        None,
-                                        Some(&zone.label),
-                                    );
-                                    let _ = win32::show_thought_cloud_anchored(
-                                        &app,
-                                        win32::ThoughtCloudPayload {
-                                            kind: "notification".to_string(),
-                                            title: format!("HALO · {}", title),
-                                            preview: preview.chars().take(72).collect(),
-                                            full_text: format!("{}: {}", title, preview),
-                                            radar_id: saved_item.ok().map(|i| i.id),
-                                            reminder_id: None,
-                                            app_hint: Some("halo".to_string()),
-                                            source: Some("halo".to_string()),
-                                        },
-                                    );
-                                    alert_msg = Some(title);
-                                    let count = db::count_active_radar();
-                                    let in_sprint = app
-                                        .state::<AppState>()
-                                        .focus_sprint_active
-                                        .load(std::sync::atomic::Ordering::Relaxed);
-                                    if !in_sprint || urgency == "urgent" {
-                                        if let Ok(mut ms) = app.state::<AppState>().mascot_state.lock() {
-                                            *ms = "alert".to_string();
+                                if let Some((title, urgency)) = detect_halo_queue_signal(&text) {
+                                    let sig = format!("{}:{}", title, preview.chars().take(48).collect::<String>());
+                                    if !seen_signals.iter().any(|s| s == &sig) {
+                                        if seen_signals.len() >= 64 {
+                                            seen_signals.pop_front();
                                         }
-                                        let _ = app.emit("rom://mascot-state", "alert");
+                                        seen_signals.push_back(sig);
+                                        let saved_item = db::add_radar_item(
+                                            &title,
+                                            &preview,
+                                            &urgency,
+                                            "ocr",
+                                            None,
+                                            None,
+                                            Some(&zone.label),
+                                        );
+                                        let _ = win32::show_thought_cloud_anchored(
+                                            &app,
+                                            win32::ThoughtCloudPayload {
+                                                kind: "notification".to_string(),
+                                                title: format!("HALO · {}", title),
+                                                preview: preview.chars().take(72).collect(),
+                                                full_text: format!("{}: {}", title, preview),
+                                                radar_id: saved_item.ok().map(|i| i.id),
+                                                reminder_id: None,
+                                                app_hint: Some("halo".to_string()),
+                                                source: Some("halo".to_string()),
+                                            },
+                                        );
+                                        alert_msg = Some(title);
+                                        let count = db::count_active_radar();
+                                        let in_sprint = app
+                                            .state::<AppState>()
+                                            .focus_sprint_active
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        if !in_sprint || urgency == "urgent" {
+                                            if let Ok(mut ms) = app.state::<AppState>().mascot_state.lock() {
+                                                *ms = "alert".to_string();
+                                            }
+                                            let _ = app.emit("rom://mascot-state", "alert");
+                                        }
+                                        let _ = app.emit("rom://alert-count", count);
+                                        let _ = app.emit("rom://radar-updated", count);
+                                        tray::update_tray_visuals(&app);
                                     }
-                                    let _ = app.emit("rom://alert-count", count);
-                                    let _ = app.emit("rom://radar-updated", count);
-                                    tray::update_tray_visuals(&app);
                                 }
-                            }
 
-                            let _ = app.emit(
-                                "rom://ocr-status",
-                                OcrWatchStatus {
-                                    active: true,
-                                    last_text_preview: preview,
-                                    black_frame_detected: false,
-                                    last_alert: alert_msg,
-                                },
-                            );
+                                let _ = app.emit(
+                                    "rom://ocr-status",
+                                    OcrWatchStatus {
+                                        active: true,
+                                        last_text_preview: preview,
+                                        black_frame_detected: false,
+                                        last_alert: alert_msg,
+                                    },
+                                );
+                            }
                         }
                     }
                 }

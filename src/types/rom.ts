@@ -118,7 +118,7 @@ export interface RomSettings {
   ollamaNumCtx: number;
   ramGuardrailMinFreeGb: number;
   voiceEnabled: boolean;
-  voiceBackend: "neural_piper" | "kokoro_sherpa" | "windows_native" | "off";
+  voiceBackend: "neural_piper" | "windows_native" | "off";
   voicePreset: VoicePreset;
   orbColor: OrbColorPreset;
   orbClickToTalk: boolean;

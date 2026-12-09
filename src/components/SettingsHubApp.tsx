@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Brain,
   ChevronDown,
@@ -36,6 +36,7 @@ import type {
   ThemeId,
   UpdateInfo,
   UpdateProgressEvent,
+  VaultSubTab,
   VoicePreset,
   VoiceProgressEvent,
   VoiceStatus,
@@ -85,7 +86,7 @@ import {
   unloadOllamaModel,
   updateSettings,
 } from "../lib/tauriApi";
-import { ROM_THEMES, getThemeMeta, themeCssVars } from "../lib/themes";
+import { ROM_THEMES, applyDocumentTheme, getThemeMeta, themeCssVars } from "../lib/themes";
 import { listWindowsVoices, type WindowsVoiceOption } from "../lib/windowsVoice";
 import { ORB_COLOR_PRESETS } from "../skins/registry";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
@@ -114,6 +115,15 @@ const POPUP_STYLES: { id: PopupStyle; name: string }[] = [
   { id: "card", name: "Slim Card" },
 ];
 
+function formatLocalReminderDueAt(date: Date): string {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const min = String(date.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+}
+
 export const SettingsHubApp: React.FC = () => {
   const [tab, setTab] = useState<SimpleTab>("general");
   const [settings, setSettings] = useState<RomSettings>(DEFAULT_SETTINGS);
@@ -139,13 +149,25 @@ export const SettingsHubApp: React.FC = () => {
   // Brain, Memory & Today drawers
   const [brainStatus, setBrainStatus] = useState<SecondBrainStatus | null>(null);
   const [brainPathDraft, setBrainPathDraft] = useState("");
-  const [brainMsg, setBrainMsg] = useState<string | null>(null);
+  const [brainMsg, setBrainMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [memorySub, setMemorySub] = useState<"memory" | "vault">("memory");
+  const [vaultInitialSubTab, setVaultInitialSubTab] = useState<VaultSubTab>("fixes");
+  const [showMemoryVault, setShowMemoryVault] = useState(false);
   const [showAdvancedToday, setShowAdvancedToday] = useState(false);
   const [recallStats, setRecallStats] = useState<ScreenRecallStats | null>(null);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [newRemTitle, setNewRemTitle] = useState("");
   const [newRemMinutes, setNewRemMinutes] = useState("30");
+
+  // Debounced pebble size & dirty tracking for secret inputs
+  const [sizeDraft, setSizeDraft] = useState<number>(DEFAULT_SETTINGS.mascotSize);
+  const sizeTimerRef = useRef<number | null>(null);
+  const dirtyFieldsRef = useRef({
+    token: false,
+    geminiKey: false,
+    lanUrl: false,
+    lanKey: false,
+  });
 
   // Updates & maintenance
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -204,87 +226,127 @@ export const SettingsHubApp: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
+    let voiceClearTimer: number | null = null;
+    let modelClearTimer: number | null = null;
+
     void getSettings().then((s) => {
+      if (disposed) return;
       setSettings(s);
+      setSizeDraft(s.mascotSize);
       setTokenDraft(s.githubUpdateToken || "");
       setGeminiKeyDraft(s.geminiApiKey || "");
       setLanUrlDraft(s.lanServerUrl || "");
       setLanKeyDraft(s.lanServerApiKey || "");
       if (s.geminiApiKey) {
-        void listGeminiModels().then(setGeminiModels).catch(() => {});
+        void listGeminiModels().then((list) => {
+          if (!disposed) setGeminiModels(list);
+        }).catch(() => {});
       }
       if (s.lanServerUrl) {
-        void listLanServerModels(s.lanServerUrl).then(setLanModels).catch(() => {});
+        void listLanServerModels(s.lanServerUrl).then((list) => {
+          if (!disposed) setLanModels(list);
+        }).catch(() => {});
       }
     });
-    void getAppVersion().then(setAppVersion);
+    void getAppVersion().then((v) => {
+      if (!disposed) setAppVersion(v);
+    });
     void refreshDiagnostics();
     void getModelProgress().then((p) => {
-      if (p && !p.done) setModelProgress(p);
+      if (!disposed && p && !p.done) setModelProgress(p);
     });
 
     const unlisteners: Array<() => void> = [];
-    void onRomEvent<RomSettings>("rom://settings-updated", (s) => {
-      setSettings(s);
-      setTokenDraft(s.githubUpdateToken || "");
-      setGeminiKeyDraft(s.geminiApiKey || "");
-      setLanUrlDraft(s.lanServerUrl || "");
-      setLanKeyDraft(s.lanServerApiKey || "");
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext).then((u) =>
-      unlisteners.push(u)
+    const register = (p: Promise<() => void>) => {
+      void p.then((u) => {
+        if (disposed) u();
+        else unlisteners.push(u);
+      });
+    };
+
+    register(
+      onRomEvent<RomSettings>("rom://settings-updated", (s) => {
+        setSettings(s);
+        setSizeDraft(s.mascotSize);
+        if (!dirtyFieldsRef.current.token) setTokenDraft(s.githubUpdateToken || "");
+        if (!dirtyFieldsRef.current.geminiKey) setGeminiKeyDraft(s.geminiApiKey || "");
+        if (!dirtyFieldsRef.current.lanUrl) setLanUrlDraft(s.lanServerUrl || "");
+        if (!dirtyFieldsRef.current.lanKey) setLanKeyDraft(s.lanServerApiKey || "");
+      })
     );
-    void onRomEvent<number | { level: number }>("rom://audio-level", (ev) => {
-      const raw = typeof ev === "number" ? ev : ev?.level ?? 0;
-      const lvl = Math.max(0, Math.min(1, raw));
-      setPreviewAudio(lvl);
-      setPreviewState(lvl > 0.04 ? "speaking" : "idle");
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<VoiceProgressEvent>("rom://voice-progress", (ev) => {
-      setVoiceProgress(ev);
-      if (ev.done) {
-        void getVoiceStatus().then(setVoiceStatus);
-        if (!ev.error) {
-          setTimeout(() => setVoiceProgress(null), 2600);
+    register(onRomEvent<ActiveWindowContext>("rom://active-context", setActiveContext));
+    register(
+      onRomEvent<number | { level: number }>("rom://audio-level", (ev) => {
+        const raw = typeof ev === "number" ? ev : ev?.level ?? 0;
+        const lvl = Math.max(0, Math.min(1, raw));
+        setPreviewAudio(lvl);
+        setPreviewState(lvl > 0.04 ? "speaking" : "idle");
+      })
+    );
+    register(
+      onRomEvent<VoiceProgressEvent>("rom://voice-progress", (ev) => {
+        setVoiceProgress(ev);
+        if (ev.done) {
+          void getVoiceStatus().then((st) => {
+            if (!disposed) setVoiceStatus(st);
+          });
+          if (!ev.error) {
+            if (voiceClearTimer !== null) window.clearTimeout(voiceClearTimer);
+            voiceClearTimer = window.setTimeout(() => setVoiceProgress(null), 2600);
+          }
         }
-      }
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<ModelProgressEvent>("rom://model-progress", (ev) => {
-      setModelProgress(ev);
-      if (ev.done && !ev.error) {
-        void refreshDiagnostics();
-        setTimeout(() => setModelProgress(null), 3000);
-      }
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<SttProgressEvent>("rom://stt-progress", (ev) => {
-      setSttProgress(ev);
-      if (ev.done) void getSttStatus().then(setSttStatus);
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<UpdateInfo>("rom://update-available", setUpdateInfo).then((u) =>
-      unlisteners.push(u)
+      })
     );
-    void onRomEvent<UpdateProgressEvent>("rom://update-progress", setUpdProgress).then((u) =>
-      unlisteners.push(u)
+    register(
+      onRomEvent<ModelProgressEvent>("rom://model-progress", (ev) => {
+        setModelProgress(ev);
+        if (ev.done && !ev.error) {
+          void refreshDiagnostics();
+          if (modelClearTimer !== null) window.clearTimeout(modelClearTimer);
+          modelClearTimer = window.setTimeout(() => setModelProgress(null), 3000);
+        }
+      })
     );
-    void onRomEvent<SettingsSection | string>("rom://settings-section", (sec) => {
-      if (sec === "memory") {
-        setTab("brain");
-      } else if (sec === "today") {
+    register(
+      onRomEvent<SttProgressEvent>("rom://stt-progress", (ev) => {
+        setSttProgress(ev);
+        if (ev.done) {
+          void getSttStatus().then((st) => {
+            if (!disposed) setSttStatus(st);
+          });
+        }
+      })
+    );
+    register(onRomEvent<UpdateInfo>("rom://update-available", setUpdateInfo));
+    register(onRomEvent<UpdateProgressEvent>("rom://update-progress", setUpdProgress));
+    register(
+      onRomEvent<SettingsSection | string>("rom://settings-section", (sec) => {
+        if (sec === "memory" || sec === "ai_voice") {
+          setTab("brain");
+        } else if (sec === "today") {
+          setTab("system");
+          setShowAdvancedToday(true);
+        } else if (sec === "shortcuts" || sec === "updates") {
+          setTab("system");
+        } else {
+          setTab("general");
+        }
+      })
+    );
+    register(
+      onRomEvent<boolean>("rom://trigger-update-check", () => {
         setTab("system");
-        setShowAdvancedToday(true);
-      } else if (sec === "shortcuts" || sec === "updates") {
-        setTab("system");
-      } else {
-        setTab("general");
-      }
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<boolean>("rom://trigger-update-check", () => {
-      setTab("system");
-      void runUpdateCheck();
-    }).then((u) => unlisteners.push(u));
-    void onRomEvent<boolean>("rom://reminders-updated", () => {
-      void listReminders(false).then(setReminders);
-    }).then((u) => unlisteners.push(u));
+        void runUpdateCheck();
+      })
+    );
+    register(
+      onRomEvent<boolean>("rom://reminders-updated", () => {
+        void listReminders(false).then((list) => {
+          if (!disposed) setReminders(list);
+        });
+      })
+    );
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") void hideSettingsWindow();
@@ -298,6 +360,10 @@ export const SettingsHubApp: React.FC = () => {
     }
 
     return () => {
+      disposed = true;
+      if (voiceClearTimer !== null) window.clearTimeout(voiceClearTimer);
+      if (modelClearTimer !== null) window.clearTimeout(modelClearTimer);
+      if (sizeTimerRef.current !== null) window.clearTimeout(sizeTimerRef.current);
       window.removeEventListener("keydown", onKeyDown);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.removeEventListener?.("voiceschanged", refreshWinVoices);
@@ -325,12 +391,13 @@ export const SettingsHubApp: React.FC = () => {
   const handleTestVoice = async () => {
     setTestingVoice(true);
     setPreviewState("speaking");
-    void setMascotState("speaking", 0);
+    void setMascotState("speaking");
     try {
-      await speakText("Hello, I am Rom. All systems are online and running locally.");
+      await speakText("Hello, I am Rom. All systems are online and ready.");
     } finally {
       setTestingVoice(false);
       setPreviewState("idle");
+      void setMascotState("idle");
     }
   };
 
@@ -347,6 +414,17 @@ export const SettingsHubApp: React.FC = () => {
 
   const theme = getThemeMeta(settings.theme);
   const vars = themeCssVars(theme) as React.CSSProperties;
+
+  useEffect(() => {
+    applyDocumentTheme(theme);
+  }, [theme]);
+
+  const footerCaption =
+    settings.cloudProvider === "lan_server"
+      ? "Private Home GPU Server (LAN) + local voice."
+      : settings.cloudProvider === "gemini"
+        ? "Google Gemini API + local voice & storage."
+        : "100% local AI & neural voice.";
 
   return (
     <div style={vars} className="w-full h-full p-1 bg-transparent">
@@ -389,6 +467,7 @@ export const SettingsHubApp: React.FC = () => {
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              aria-label="Minimize settings window"
               onClick={() => void minimizeSettingsWindow()}
               title="Minimize"
               style={{ color: "var(--rom-text-sec)" }}
@@ -398,10 +477,11 @@ export const SettingsHubApp: React.FC = () => {
             </button>
             <button
               type="button"
+              aria-label="Close settings window"
               onClick={() => void hideSettingsWindow()}
               title="Close (Esc)"
               style={{ color: "var(--rom-text-sec)" }}
-              className="rounded-[4px] p-1.5 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer"
+              className="rounded-[4px] p-1.5 hover:bg-[var(--rom-danger-bg)] hover:text-[var(--rom-danger)] cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -417,13 +497,14 @@ export const SettingsHubApp: React.FC = () => {
             }}
             className="w-40 shrink-0 border-r p-2.5 flex flex-col justify-between"
           >
-            <div className="space-y-1">
+            <nav aria-label="Settings sections" className="space-y-1">
               {NAV_ITEMS.map((item) => {
                 const active = tab === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
+                    aria-current={active ? "page" : undefined}
                     onClick={() => setTab(item.id)}
                     style={{
                       backgroundColor: active ? "var(--rom-accent-soft)" : "transparent",
@@ -434,18 +515,21 @@ export const SettingsHubApp: React.FC = () => {
                     {item.icon}
                     <span className="truncate">{item.label}</span>
                     {item.id === "system" && updateInfo?.updateAvailable && (
-                      <span className="ml-auto w-2 h-2 rounded-full bg-amber-400" />
+                      <span
+                        style={{ backgroundColor: "var(--rom-warning)" }}
+                        className="ml-auto w-2 h-2 rounded-full"
+                      />
                     )}
                   </button>
                 );
               })}
-            </div>
+            </nav>
 
             <div
               style={{ color: "var(--rom-text-muted)", borderColor: "var(--rom-border)" }}
               className="pt-2.5 border-t text-[10px] leading-relaxed"
             >
-              100% local AI &amp; neural voice.
+              {footerCaption}
             </div>
           </aside>
 
@@ -568,7 +652,13 @@ export const SettingsHubApp: React.FC = () => {
                     <div>
                       <div className="font-semibold text-xs flex items-center gap-2">
                         <span>Voice</span>
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-semibold">
+                        <span
+                          style={{
+                            backgroundColor: "var(--rom-success-bg)",
+                            color: "var(--rom-success)",
+                          }}
+                          className="px-1.5 py-0.5 rounded text-[9px] font-semibold"
+                        >
                           {settings.voiceBackend === "neural_piper"
                             ? voiceStatus?.neuralInstalled
                               ? "Offline Neural Ready"
@@ -582,9 +672,11 @@ export const SettingsHubApp: React.FC = () => {
                     </div>
                     <input
                       type="checkbox"
+                      aria-label="Enable voice output"
                       checked={settings.voiceEnabled}
                       onChange={(e) => void patch({ voiceEnabled: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </div>
 
@@ -707,7 +799,9 @@ export const SettingsHubApp: React.FC = () => {
                     </div>
                   )}
                   {voiceProgress?.error && (
-                    <div className="text-[10px] text-rose-400">{voiceProgress.error}</div>
+                    <div style={{ color: "var(--rom-danger)" }} className="text-[10px]">
+                      {voiceProgress.error}
+                    </div>
                   )}
 
                   <label className="flex items-center justify-between gap-3 cursor-pointer pt-1 border-t border-[var(--rom-border)]">
@@ -721,7 +815,8 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.orbClickToTalk !== false}
                       onChange={(e) => void patch({ orbClickToTalk: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
 
@@ -731,7 +826,8 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.voiceAutoMuteOnCall}
                       onChange={(e) => void patch({ voiceAutoMuteOnCall: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
                 </div>
@@ -740,16 +836,25 @@ export const SettingsHubApp: React.FC = () => {
                 <div className="rom-panel p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-4">
                     <span className="font-medium text-[11px]">
-                      Pebble Size ({settings.mascotSize}px)
+                      Pebble Size ({sizeDraft}px)
                     </span>
                     <input
                       type="range"
+                      aria-label="Pebble size"
                       min={80}
                       max={184}
                       step={8}
-                      value={settings.mascotSize}
-                      onChange={(e) => void patch({ mascotSize: Number(e.target.value) })}
-                      className="w-40 accent-emerald-400 cursor-pointer"
+                      value={sizeDraft}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setSizeDraft(next);
+                        if (sizeTimerRef.current !== null) window.clearTimeout(sizeTimerRef.current);
+                        sizeTimerRef.current = window.setTimeout(() => {
+                          void patch({ mascotSize: next });
+                        }, 160);
+                      }}
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-40 cursor-pointer"
                     />
                   </div>
 
@@ -760,6 +865,8 @@ export const SettingsHubApp: React.FC = () => {
                         <button
                           key={t.id}
                           type="button"
+                          aria-label={`Use ${t.name} theme`}
+                          aria-pressed={settings.theme === t.id}
                           title={t.name}
                           onClick={() => void patch({ theme: t.id as ThemeId })}
                           style={{
@@ -785,7 +892,8 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.autoFollowWorkspace !== false}
                       onChange={(e) => void patch({ autoFollowWorkspace: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
 
@@ -800,7 +908,8 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.stealthOnScreenShare}
                       onChange={(e) => void patch({ stealthOnScreenShare: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
                 </div>
@@ -824,15 +933,14 @@ export const SettingsHubApp: React.FC = () => {
                       <div className="font-semibold text-xs flex items-center gap-2">
                         <span>AI Brain</span>
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
-                            settings.cloudProvider === "lan_server" && settings.lanServerUrl && settings.lanServerModel
-                              ? "bg-emerald-500/20 text-emerald-300"
-                              : settings.cloudProvider === "gemini" && settings.geminiApiKey
-                                ? "bg-emerald-500/20 text-emerald-300"
-                                : ollama?.activeModelInstalled
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : "bg-amber-500/20 text-amber-300"
-                          }`}
+                          style={
+                            (settings.cloudProvider === "lan_server" && settings.lanServerUrl && settings.lanServerModel) ||
+                            (settings.cloudProvider === "gemini" && settings.geminiApiKey) ||
+                            (settings.cloudProvider === "local" && ollama?.activeModelInstalled)
+                              ? { backgroundColor: "var(--rom-success-bg)", color: "var(--rom-success)" }
+                              : { backgroundColor: "var(--rom-warning-bg)", color: "var(--rom-warning)" }
+                          }
+                          className="px-1.5 py-0.5 rounded text-[9px] font-semibold"
                         >
                           {settings.cloudProvider === "lan_server"
                             ? settings.lanServerModel
@@ -948,8 +1056,12 @@ export const SettingsHubApp: React.FC = () => {
                       <div className="flex items-center gap-1.5">
                         <input
                           type="text"
+                          aria-label="Home GPU server URL"
                           value={lanUrlDraft}
-                          onChange={(e) => setLanUrlDraft(e.target.value)}
+                          onChange={(e) => {
+                            dirtyFieldsRef.current.lanUrl = true;
+                            setLanUrlDraft(e.target.value);
+                          }}
                           placeholder="http://192.168.1.50:11434 or https://ai.yourdomain.com"
                           className="rom-input flex-1 px-2.5 py-1 text-[11px] font-mono"
                         />
@@ -974,6 +1086,8 @@ export const SettingsHubApp: React.FC = () => {
                                 lanServerModel: res.model,
                                 lanServerApiKey: keyTrim,
                               });
+                              dirtyFieldsRef.current.lanUrl = false;
+                              dirtyFieldsRef.current.lanKey = false;
                               setLanMsg({
                                 ok: true,
                                 text: `Connected (${res.latencyMs}ms) · ${res.model} warm in VRAM · ${res.reply}`,
@@ -1000,8 +1114,12 @@ export const SettingsHubApp: React.FC = () => {
                         </div>
                         <input
                           type="password"
+                          aria-label="Home GPU server API token"
                           value={lanKeyDraft}
-                          onChange={(e) => setLanKeyDraft(e.target.value)}
+                          onChange={(e) => {
+                            dirtyFieldsRef.current.lanKey = true;
+                            setLanKeyDraft(e.target.value);
+                          }}
                           placeholder="Optional — only if your HTTPS proxy/tunnel requires a Bearer token"
                           className="rom-input w-full px-2.5 py-1 text-[11px]"
                         />
@@ -1013,9 +1131,8 @@ export const SettingsHubApp: React.FC = () => {
 
                       {lanMsg && (
                         <div
-                          className={`text-[10px] ${
-                            lanMsg.ok ? "text-emerald-300" : "text-rose-400"
-                          }`}
+                          style={{ color: lanMsg.ok ? "var(--rom-success)" : "var(--rom-danger)" }}
+                          className="text-[10px]"
                         >
                           {lanMsg.text}
                         </div>
@@ -1103,8 +1220,12 @@ export const SettingsHubApp: React.FC = () => {
                       <div className="flex items-center gap-1.5">
                         <input
                           type="password"
+                          aria-label="Google AI Studio API key"
                           value={geminiKeyDraft}
-                          onChange={(e) => setGeminiKeyDraft(e.target.value)}
+                          onChange={(e) => {
+                            dirtyFieldsRef.current.geminiKey = true;
+                            setGeminiKeyDraft(e.target.value);
+                          }}
                           placeholder="Paste your Paid / Ultra-linked AI Studio key (encrypted locally)"
                           className="rom-input flex-1 px-2.5 py-1 text-[11px]"
                         />
@@ -1120,6 +1241,7 @@ export const SettingsHubApp: React.FC = () => {
                                 cloudProvider: "gemini",
                                 geminiApiKey: keyTrim,
                               });
+                              dirtyFieldsRef.current.geminiKey = false;
                               const res = await testGeminiConnection(
                                 keyTrim,
                                 settings.geminiModel || "gemini-2.5-flash"
@@ -1148,9 +1270,8 @@ export const SettingsHubApp: React.FC = () => {
 
                       {geminiMsg && (
                         <div
-                          className={`text-[10px] ${
-                            geminiMsg.ok ? "text-emerald-300" : "text-rose-400"
-                          }`}
+                          style={{ color: geminiMsg.ok ? "var(--rom-success)" : "var(--rom-danger)" }}
+                          className="text-[10px]"
                         >
                           {geminiMsg.text}
                         </div>
@@ -1215,7 +1336,7 @@ export const SettingsHubApp: React.FC = () => {
                     !ollama?.activeModelInstalled && (
                       <div className="flex items-center justify-between gap-3 pt-1 border-t border-[var(--rom-border)]">
                         <span style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                          Download built-in offline model (~2.7 GB)
+                          Download built-in offline model ({settings.ollamaModel || "local GGUF"})
                         </span>
                         <button
                           type="button"
@@ -1257,7 +1378,8 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.autoWebSearch}
                       onChange={(e) => void patch({ autoWebSearch: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
                 </div>
@@ -1268,7 +1390,13 @@ export const SettingsHubApp: React.FC = () => {
                     <div>
                       <div className="font-semibold text-xs flex items-center gap-2">
                         <span>Second Brain Folder</span>
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[9px] font-semibold">
+                        <span
+                          style={{
+                            backgroundColor: "var(--rom-success-bg)",
+                            color: "var(--rom-success)",
+                          }}
+                          className="px-1.5 py-0.5 rounded text-[9px] font-semibold"
+                        >
                           _raw/ read-only
                         </span>
                       </div>
@@ -1278,15 +1406,18 @@ export const SettingsHubApp: React.FC = () => {
                     </div>
                     <input
                       type="checkbox"
+                      aria-label="Enable Second Brain folder"
                       checked={settings.secondBrainEnabled}
                       onChange={(e) => void patch({ secondBrainEnabled: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </div>
 
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
+                      aria-label="Second Brain folder path"
                       value={brainPathDraft}
                       onChange={(e) => setBrainPathDraft(e.target.value)}
                       placeholder="Folder path (e.g. C:\Users\You\RomBrain)"
@@ -1299,9 +1430,9 @@ export const SettingsHubApp: React.FC = () => {
                         try {
                           const st = await initSecondBrain(brainPathDraft.trim() || undefined);
                           setBrainStatus(st);
-                          setBrainMsg("Ready");
+                          setBrainMsg({ ok: true, text: "Ready" });
                         } catch (e) {
-                          setBrainMsg(String(e));
+                          setBrainMsg({ ok: false, text: String(e) });
                         }
                       }}
                       className="rom-btn px-2.5 py-1 text-[10px] cursor-pointer"
@@ -1318,14 +1449,19 @@ export const SettingsHubApp: React.FC = () => {
                     </button>
                   </div>
                   {brainMsg && (
-                    <div className="text-[10px] text-emerald-300">{brainMsg}</div>
+                    <div
+                      style={{ color: brainMsg.ok ? "var(--rom-success)" : "var(--rom-danger)" }}
+                      className="text-[10px]"
+                    >
+                      {brainMsg.text}
+                    </div>
                   )}
                 </div>
 
                 {/* Desktop Actions Safety */}
                 <div className="rom-panel p-3.5 space-y-2.5">
                   <div className="flex items-center gap-2 font-semibold text-xs">
-                    <Shield className="w-3.5 h-3.5 text-emerald-400" />
+                    <Shield className="w-3.5 h-3.5" style={{ color: "var(--rom-success)" }} />
                     <span>Desktop Actions Safety</span>
                   </div>
 
@@ -1340,7 +1476,8 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.allowActions}
                       onChange={(e) => void patch({ allowActions: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
 
@@ -1350,50 +1487,60 @@ export const SettingsHubApp: React.FC = () => {
                       type="checkbox"
                       checked={settings.askBeforeAction}
                       onChange={(e) => void patch({ askBeforeAction: e.target.checked })}
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      style={{ accentColor: "var(--rom-accent)" }}
+                      className="w-4 h-4 cursor-pointer"
                     />
                   </label>
                 </div>
 
                 {/* Saved Memories & Fix Vault (Clean Collapsible Drawer) */}
-                <details className="rom-panel p-3">
+                <details
+                  open={showMemoryVault}
+                  onToggle={(e) => setShowMemoryVault((e.target as HTMLDetailsElement).open)}
+                  className="rom-panel p-3"
+                >
                   <summary className="flex items-center justify-between cursor-pointer text-[11px] font-semibold list-none">
                     <span>Saved Memories &amp; Fix Vault</span>
                     <ChevronDown className="w-3.5 h-3.5 opacity-60" />
                   </summary>
-                  <div className="pt-3 mt-3 border-t border-[var(--rom-border)] space-y-3">
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setMemorySub("memory")}
-                        style={{
-                          backgroundColor:
-                            memorySub === "memory" ? "var(--rom-accent-soft)" : "var(--rom-bg-input)",
-                          color: memorySub === "memory" ? "var(--rom-accent)" : "var(--rom-text-sec)",
-                        }}
-                        className="rounded-[5px] px-2.5 py-1 text-[10px] font-medium cursor-pointer"
-                      >
-                        Memories
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setMemorySub("vault")}
-                        style={{
-                          backgroundColor:
-                            memorySub === "vault" ? "var(--rom-accent-soft)" : "var(--rom-bg-input)",
-                          color: memorySub === "vault" ? "var(--rom-accent)" : "var(--rom-text-sec)",
-                        }}
-                        className="rounded-[5px] px-2.5 py-1 text-[10px] font-medium cursor-pointer"
-                      >
-                        Fix Vault
-                      </button>
+                  {showMemoryVault && (
+                    <div className="pt-3 mt-3 border-t border-[var(--rom-border)] space-y-3">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setMemorySub("memory")}
+                          style={{
+                            backgroundColor:
+                              memorySub === "memory" ? "var(--rom-accent-soft)" : "var(--rom-bg-input)",
+                            color: memorySub === "memory" ? "var(--rom-accent)" : "var(--rom-text-sec)",
+                          }}
+                          className="rounded-[5px] px-2.5 py-1 text-[10px] font-medium cursor-pointer"
+                        >
+                          Memories
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVaultInitialSubTab("fixes");
+                            setMemorySub("vault");
+                          }}
+                          style={{
+                            backgroundColor:
+                              memorySub === "vault" ? "var(--rom-accent-soft)" : "var(--rom-bg-input)",
+                            color: memorySub === "vault" ? "var(--rom-accent)" : "var(--rom-text-sec)",
+                          }}
+                          className="rounded-[5px] px-2.5 py-1 text-[10px] font-medium cursor-pointer"
+                        >
+                          Fix Vault
+                        </button>
+                      </div>
+                      {memorySub === "memory" ? (
+                        <MemoryPanel activeClient={activeContext?.detectedClient} />
+                      ) : (
+                        <VaultTab initialSubTab={vaultInitialSubTab} />
+                      )}
                     </div>
-                    {memorySub === "memory" ? (
-                      <MemoryPanel activeClient={activeContext?.detectedClient} />
-                    ) : (
-                      <VaultTab initialSubTab="fixes" />
-                    )}
-                  </div>
+                  )}
                 </details>
               </>
             )}
@@ -1490,7 +1637,11 @@ export const SettingsHubApp: React.FC = () => {
                       </div>
                     </div>
                   )}
-                  {updErr && <div className="text-[10px] text-rose-400">{updErr}</div>}
+                  {updErr && (
+                    <div style={{ color: "var(--rom-danger)" }} className="text-[10px]">
+                      {updErr}
+                    </div>
+                  )}
                   {updateInfo?.releasePageUrl && updateInfo.updateAvailable && (
                     <button
                       type="button"
@@ -1509,7 +1660,7 @@ export const SettingsHubApp: React.FC = () => {
                     <div>
                       <div className="font-semibold text-[11px]">Live Diagnostic Log</div>
                       <div style={{ color: "var(--rom-text-muted)" }} className="text-[10px]">
-                        Millisecond timings &amp; errors for voice, vision, Gemini, and actions (secrets redacted).
+                        Millisecond timings &amp; errors for voice, vision, AI, and actions (secrets redacted).
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -1601,7 +1752,7 @@ export const SettingsHubApp: React.FC = () => {
                       )}
                     </div>
                     {sttProgress && !sttProgress.done && (
-                      <div className="text-[10px] text-emerald-300">
+                      <div style={{ color: "var(--rom-success)" }} className="text-[10px]">
                         {sttProgress.status} ({sttProgress.percent}%)
                       </div>
                     )}
@@ -1644,7 +1795,7 @@ export const SettingsHubApp: React.FC = () => {
                           e.preventDefault();
                           if (!newRemTitle.trim()) return;
                           const mins = Math.max(1, Number(newRemMinutes) || 30);
-                          const dueAt = new Date(Date.now() + mins * 60_000).toISOString();
+                          const dueAt = formatLocalReminderDueAt(new Date(Date.now() + mins * 60_000));
                           await addReminder({
                             title: newRemTitle.trim(),
                             dueAt,
@@ -1657,6 +1808,7 @@ export const SettingsHubApp: React.FC = () => {
                       >
                         <input
                           type="text"
+                          aria-label="Reminder title"
                           value={newRemTitle}
                           onChange={(e) => setNewRemTitle(e.target.value)}
                           placeholder="Remind me to..."
@@ -1664,6 +1816,7 @@ export const SettingsHubApp: React.FC = () => {
                         />
                         <input
                           type="number"
+                          aria-label="Minutes from now"
                           min={1}
                           value={newRemMinutes}
                           onChange={(e) => setNewRemMinutes(e.target.value)}
@@ -1682,7 +1835,8 @@ export const SettingsHubApp: React.FC = () => {
                           {reminders.slice(0, 5).map((r) => (
                             <div
                               key={r.id}
-                              className="flex items-center justify-between gap-2 text-[11px] rounded bg-black/20 px-2 py-1"
+                              style={{ backgroundColor: "var(--rom-surface-subtle)" }}
+                              className="flex items-center justify-between gap-2 text-[11px] rounded px-2 py-1"
                             >
                               <span className="truncate">{r.title}</span>
                               <div className="flex items-center gap-1 shrink-0">
@@ -1708,6 +1862,7 @@ export const SettingsHubApp: React.FC = () => {
                                 </button>
                                 <button
                                   type="button"
+                                  aria-label={`Delete reminder "${r.title}"`}
                                   onClick={async () => {
                                     await deleteReminder(r.id);
                                     setReminders(await listReminders(false));
@@ -1723,17 +1878,24 @@ export const SettingsHubApp: React.FC = () => {
                       )}
                     </div>
 
-                    {/* Focus Radar */}
-                    <div className="pt-2 border-t border-[var(--rom-border)]">
-                      <RadarTab
-                        settings={settings}
-                        activeContext={activeContext}
-                        contextAnchor={null}
-                        teamsState={null}
-                        onClearAnchor={() => void clearContextAnchor()}
-                        onJumpToCalls={() => setTab("brain")}
-                      />
-                    </div>
+                    {/* Focus Radar (mounted only when drawer is open) */}
+                    {showAdvancedToday && (
+                      <div className="pt-2 border-t border-[var(--rom-border)]">
+                        <RadarTab
+                          settings={settings}
+                          activeContext={activeContext}
+                          contextAnchor={null}
+                          teamsState={null}
+                          onClearAnchor={() => void clearContextAnchor()}
+                          onJumpToCalls={() => {
+                            setTab("brain");
+                            setShowMemoryVault(true);
+                            setMemorySub("vault");
+                            setVaultInitialSubTab("calls");
+                          }}
+                        />
+                      </div>
+                    )}
 
                     {/* Maintenance & Optional Token */}
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--rom-border)]">
@@ -1767,14 +1929,21 @@ export const SettingsHubApp: React.FC = () => {
                     <div className="flex items-center gap-1.5">
                       <input
                         type="password"
+                        aria-label="Optional GitHub update token"
                         value={tokenDraft}
-                        onChange={(e) => setTokenDraft(e.target.value)}
+                        onChange={(e) => {
+                          dirtyFieldsRef.current.token = true;
+                          setTokenDraft(e.target.value);
+                        }}
                         placeholder="Optional GitHub token (private updates)"
                         className="rom-input flex-1 px-2 py-1 text-[10px]"
                       />
                       <button
                         type="button"
-                        onClick={() => void patch({ githubUpdateToken: tokenDraft.trim() })}
+                        onClick={async () => {
+                          await patch({ githubUpdateToken: tokenDraft.trim() });
+                          dirtyFieldsRef.current.token = false;
+                        }}
                         className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
                       >
                         Save

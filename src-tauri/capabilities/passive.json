@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "passive",
+  "description": "Least-privilege capabilities for passive overlay, snip, cloud, and quick menu windows",
+  "windows": ["quickmenu", "cloud", "snip", "overlay"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size"
+  ]
+}

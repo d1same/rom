@@ -19,7 +19,40 @@ export interface RomThemeMeta {
   textPrimary: string;
   textSecondary: string;
   textMuted: string;
+  success: string;
+  successBg: string;
+  warning: string;
+  warningBg: string;
+  danger: string;
+  dangerBg: string;
+  info: string;
+  infoBg: string;
+  surfaceSubtle: string;
 }
+
+const DARK_SEMANTICS = {
+  success: "#6ee7b7",
+  successBg: "rgba(16, 185, 129, 0.14)",
+  warning: "#fcd34d",
+  warningBg: "rgba(245, 158, 11, 0.14)",
+  danger: "#fda4af",
+  dangerBg: "rgba(244, 63, 94, 0.15)",
+  info: "#7dd3fc",
+  infoBg: "rgba(56, 189, 248, 0.14)",
+  surfaceSubtle: "rgba(255, 255, 255, 0.03)",
+} as const;
+
+const LIGHT_SEMANTICS = {
+  success: "#15803d",
+  successBg: "rgba(21, 128, 61, 0.11)",
+  warning: "#b45309",
+  warningBg: "rgba(180, 83, 9, 0.11)",
+  danger: "#be123c",
+  dangerBg: "rgba(190, 18, 60, 0.10)",
+  info: "#0369a1",
+  infoBg: "rgba(3, 105, 161, 0.10)",
+  surfaceSubtle: "rgba(0, 0, 0, 0.035)",
+} as const;
 
 export const ROM_THEMES: RomThemeMeta[] = [
   {
@@ -41,6 +74,7 @@ export const ROM_THEMES: RomThemeMeta[] = [
     textPrimary: "#eef1f4",
     textSecondary: "#b4bdc8",
     textMuted: "#747e8a",
+    ...DARK_SEMANTICS,
   },
   {
     id: "carbon_amber",
@@ -61,6 +95,7 @@ export const ROM_THEMES: RomThemeMeta[] = [
     textPrimary: "#f2efe9",
     textSecondary: "#c2bbb0",
     textMuted: "#847c71",
+    ...DARK_SEMANTICS,
   },
   {
     id: "nordic_slate",
@@ -81,6 +116,7 @@ export const ROM_THEMES: RomThemeMeta[] = [
     textPrimary: "#eef2f7",
     textSecondary: "#b0bccb",
     textMuted: "#707e90",
+    ...DARK_SEMANTICS,
   },
   {
     id: "espresso_copper",
@@ -101,6 +137,7 @@ export const ROM_THEMES: RomThemeMeta[] = [
     textPrimary: "#f3ede9",
     textSecondary: "#c4b6ad",
     textMuted: "#887970",
+    ...DARK_SEMANTICS,
   },
   {
     id: "monochrome_ink",
@@ -121,6 +158,7 @@ export const ROM_THEMES: RomThemeMeta[] = [
     textPrimary: "#fafafa",
     textSecondary: "#b8b8c0",
     textMuted: "#76767f",
+    ...DARK_SEMANTICS,
   },
   {
     id: "paper_light",
@@ -140,7 +178,8 @@ export const ROM_THEMES: RomThemeMeta[] = [
     bgHover: "#e7e8e4",
     textPrimary: "#16181a",
     textSecondary: "#454b52",
-    textMuted: "#737a82",
+    textMuted: "#5f6670",
+    ...LIGHT_SEMANTICS,
   },
 ];
 
@@ -174,5 +213,21 @@ export function themeCssVars(theme: RomThemeMeta): Record<string, string> {
     "--rom-text": theme.textPrimary,
     "--rom-text-sec": theme.textSecondary,
     "--rom-text-muted": theme.textMuted,
+    "--rom-success": theme.success,
+    "--rom-success-bg": theme.successBg,
+    "--rom-warning": theme.warning,
+    "--rom-warning-bg": theme.warningBg,
+    "--rom-danger": theme.danger,
+    "--rom-danger-bg": theme.dangerBg,
+    "--rom-info": theme.info,
+    "--rom-info-bg": theme.infoBg,
+    "--rom-surface-subtle": theme.surfaceSubtle,
   };
+}
+
+export function applyDocumentTheme(theme: RomThemeMeta): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.classList.toggle("dark", !theme.isLight);
+  root.style.colorScheme = theme.isLight ? "light" : "dark";
 }

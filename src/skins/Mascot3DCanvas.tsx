@@ -31,6 +31,8 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   onWebGlError,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const initialSizeRef = useRef(size);
   const propsRef = useRef({ state, orbColor, lookX, lookY, audioLevel });
   propsRef.current = { state, orbColor, lookX, lookY, audioLevel };
 
@@ -38,19 +40,25 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   const squishStartRef = useRef<number>(0);
   const userOrbitYawRef = useRef<number>(0);
   const dragRef = useRef<{ active: boolean; lastX: number }>({ active: false, lastX: 0 });
+  const trickNonce = trickSignal?.nonce ?? null;
 
   useEffect(() => {
-    if (trickSignal) {
+    if (trickSignal && trickNonce !== null) {
       trickRef.current = { trick: trickSignal.trick, start: performance.now() };
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trickSignal?.nonce]);
+  }, [trickNonce, trickSignal]);
 
   useEffect(() => {
     if (squishNonce > 0) {
       squishStartRef.current = performance.now();
     }
   }, [squishNonce]);
+
+  useEffect(() => {
+    if (rendererRef.current) {
+      rendererRef.current.setSize(size, size);
+    }
+  }, [size]);
 
   useEffect(() => {
     const container = hostRef.current;
@@ -68,12 +76,19 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       return;
     }
 
+    rendererRef.current = renderer;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     renderer.setPixelRatio(dpr);
-    renderer.setSize(size, size);
+    renderer.setSize(initialSizeRef.current, initialSizeRef.current);
     renderer.setClearColor(0x000000, 0);
     renderer.toneMapping = THREE.NoToneMapping;
     container.replaceChildren(renderer.domElement);
+
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      onWebGlError?.();
+    };
+    renderer.domElement.addEventListener("webglcontextlost", onContextLost);
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
@@ -92,12 +107,17 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
     let lastFrameMs = performance.now();
     let rafId = 0;
     const t0 = performance.now();
+    const reducedMotionQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    let prefersReduced = reducedMotionQuery?.matches ?? false;
+    let paused = document.hidden;
 
-    const animate = (now: number) => {
-      rafId = window.requestAnimationFrame(animate);
+    const renderFrame = (now: number) => {
       const dt = Math.min((now - lastFrameMs) * 0.001, 0.08);
       lastFrameMs = now;
-      const t = (now - t0) * 0.001;
+      const t = prefersReduced ? 0 : (now - t0) * 0.001;
       const { state: st, orbColor: colorPreset, lookX: lx, lookY: ly, audioLevel: liveAudio } =
         propsRef.current;
 
@@ -109,20 +129,23 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       smoothEyeY += (ly - smoothEyeY) * 0.16;
 
       let posY = 0;
-      let extraYaw = 0;
       let extraPitch = 0;
       let scale = 1;
 
-      if (st === "alert") {
-        posY = Math.abs(Math.sin(t * 5.2)) * 0.10;
-      } else if (st === "celebrate") {
-        posY = Math.abs(Math.sin(t * 4.5)) * 0.14;
+      if (!prefersReduced) {
+        if (st === "alert") {
+          posY = Math.abs(Math.sin(t * 5.2)) * 0.10;
+        } else if (st === "celebrate") {
+          posY = Math.abs(Math.sin(t * 4.5)) * 0.14;
+        } else if (st === "sleeping") {
+          posY = -0.05;
+        }
       } else if (st === "sleeping") {
         posY = -0.05;
       }
 
       let activeTrick: { trick: MascotTrick; progress: number } | null = null;
-      if (trickRef.current) {
+      if (trickRef.current && !prefersReduced) {
         const elapsed = (now - trickRef.current.start) * 0.001;
         const tr = trickRef.current.trick;
         const dur = tr === "dance" ? 1.4 : 1.05;
@@ -136,7 +159,7 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
         }
       }
 
-      if (squishStartRef.current > 0) {
+      if (squishStartRef.current > 0 && !prefersReduced) {
         const se = (now - squishStartRef.current) * 0.001;
         if (se < 0.34) {
           scale *= 1 + Math.exp(-se * 11) * Math.sin(se * 24) * 0.09;
@@ -146,24 +169,61 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       }
 
       pivot.position.set(0, posY, 0);
-      pivot.rotation.set(smoothPitch + extraPitch, smoothYaw + extraYaw, 0);
+      pivot.rotation.set(smoothPitch + extraPitch, smoothYaw, 0);
       pivot.scale.setScalar(scale);
 
       pebble.update(dt, t, st, liveAudio, colorPreset, smoothEyeX, smoothEyeY, activeTrick);
       renderer.render(scene, camera);
     };
 
-    rafId = window.requestAnimationFrame(animate);
+    const animate = (now: number) => {
+      if (paused) {
+        rafId = 0;
+        return;
+      }
+      rafId = window.requestAnimationFrame(animate);
+      renderFrame(now);
+    };
+
+    const startLoop = () => {
+      if (!paused && rafId === 0) {
+        lastFrameMs = performance.now();
+        rafId = window.requestAnimationFrame(animate);
+      }
+    };
+
+    const onVisibility = () => {
+      paused = document.hidden;
+      if (paused && rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      } else {
+        startLoop();
+      }
+    };
+
+    const onMotionChange = (ev: MediaQueryListEvent) => {
+      prefersReduced = ev.matches;
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    reducedMotionQuery?.addEventListener("change", onMotionChange);
+    renderFrame(performance.now());
+    startLoop();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      reducedMotionQuery?.removeEventListener("change", onMotionChange);
+      renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+      rendererRef.current = null;
       pebble.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [size, onWebGlError]);
+  }, [onWebGlError]);
 
   return (
     <div

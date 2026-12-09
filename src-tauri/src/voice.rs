@@ -198,21 +198,39 @@ async fn download_file_progress(
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| e.to_string())?;
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         downloaded += bytes.len() as u64;
-        if total > 0 {
-            let pct = pct_start + ((downloaded * pct_span as u64) / total) as u32;
+        if let Some(span_pct) = (downloaded * pct_span as u64).checked_div(total) {
+            let pct = pct_start + (span_pct as u32).min(pct_span);
             if pct >= last_pct + 3 || pct == pct_start + pct_span {
                 last_pct = pct;
                 emit_voice_progress(app, pct.min(99), label, false, None);
             }
         }
     }
-    file.flush().map_err(|e| e.to_string())?;
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     drop(file);
     let _ = fs::remove_file(dest);
-    fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(())
 }
 
@@ -232,13 +250,29 @@ pub async fn install_neural_voice(app: AppHandle, voice_id: String) -> Result<Vo
     }
 
     let result: Result<(), String> = async {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects downloading neural voice");
+            }
+            if attempt.url().scheme() != "https" {
+                return attempt.error("Refused non-HTTPS redirect downloading neural voice");
+            }
+            let host = attempt.url().host_str().unwrap_or("");
+            if !security::is_trusted_github_redirect_host(host)
+                && !security::is_trusted_hf_redirect_host(host)
+            {
+                return attempt.error("Refused redirect to untrusted host downloading neural voice");
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
             .user_agent("RomDesktopAssistant/1.0")
             .timeout(Duration::from_secs(240))
+            .redirect(redirect_policy)
             .build()
             .map_err(|e| e.to_string())?;
 
-        // 1. Download & extract piper_windows_amd64.zip if not installed
+        // 1. Download & extract piper_windows_amd64.zip if not installed (with Zip-Slip path containment!)
         if find_piper_exe().is_none() {
             let zip_path = piper_dir().join("piper_windows_amd64.zip");
             emit_voice_progress(&app, 4, "Downloading local neural voice engine...", false, None);
@@ -256,27 +290,50 @@ pub async fn install_neural_voice(app: AppHandle, voice_id: String) -> Result<Vo
             emit_voice_progress(&app, 38, "Extracting neural voice engine...", false, None);
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let zip_clone = zip_path.clone();
                 let dest_dir = piper_dir();
-                let out = Command::new("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Expand-Archive -LiteralPath $env:ROM_PIPER_ZIP -DestinationPath $env:ROM_PIPER_DIR -Force",
-                    ])
-                    .env("ROM_PIPER_ZIP", zip_path.to_string_lossy().to_string())
-                    .env("ROM_PIPER_DIR", dest_dir.to_string_lossy().to_string())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map_err(|e| format!("Failed extracting Piper: {}", e))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "Failed extracting Piper: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    // Zip-Slip hardened extraction (verifies every entry stays strictly inside dest_dir)
+                    let ps = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$destRoot = [System.IO.Path]::GetFullPath($env:ROM_PIPER_DIR)
+if (-not $destRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destRoot += [System.IO.Path]::DirectorySeparatorChar }
+$zip = $null
+try {
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ROM_PIPER_ZIP)
+  foreach ($entry in $zip.Entries) {
+    if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $entry.FullName))
+    if (-not $targetPath.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "Refused zip-slip path: $($entry.FullName)"
+    }
+    $parent = [System.IO.Path]::GetDirectoryName($targetPath)
+    if (-not [System.IO.Directory]::Exists($parent)) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }
+    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+  }
+} finally {
+  if ($zip) { $zip.Dispose() }
+}
+"#;
+                    let out = Command::new("powershell.exe")
+                        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                        .env("ROM_PIPER_ZIP", zip_clone.to_string_lossy().to_string())
+                        .env("ROM_PIPER_DIR", dest_dir.to_string_lossy().to_string())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .map_err(|e| format!("Failed extracting Piper: {}", e))?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "Failed extracting Piper: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
             }
             let _ = fs::remove_file(&zip_path);
         }
@@ -428,7 +485,8 @@ fn compute_wav_rms_envelope(wav_bytes: &[u8]) -> (Vec<f32>, u64) {
             data_len = chunk_sz.min(wav_bytes.len().saturating_sub(data_start));
             break;
         }
-        pos = pos.saturating_add(8).saturating_add(chunk_sz);
+        // RIFF chunks are word-aligned (padded by 1 byte when chunk_sz is odd)
+        pos = pos.saturating_add(8).saturating_add(chunk_sz + (chunk_sz & 1));
     }
 
     let bytes_per_sec = (sample_rate as usize) * channels * 2;
@@ -545,6 +603,7 @@ fn spawn_warm_piper_daemon(
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed spawning warm Piper daemon: {}", e))?;
+    crate::win32::assign_child_to_job_object(&child);
 
     let stdin = child
         .stdin
@@ -837,6 +896,8 @@ fn play_wav_native_synced(app: &AppHandle, ready: ReadyPiperWav, gen_before: u64
         }
     }
 
+    // Purge PlaySoundW before removing the WAV so USB/Bluetooth driver lag never leaks locked temp WAVs
+    stop_win32_playsound();
     let _ = app.emit("rom://audio-level", 0.0_f32);
     let _ = fs::remove_file(&ready.wav_path);
 }
@@ -946,8 +1007,13 @@ fn ensure_speech_worker(app: AppHandle) {
                             let _ = fs::remove_file(&ready_wav.wav_path);
                         }
                     }
-                } else if let Ok(Ok(stale)) = handle.join() {
-                    let _ = fs::remove_file(&stale.wav_path);
+                } else {
+                    // Detach cancelled prefetch cleanup so barge-in / interrupting utterances never block on join()
+                    std::thread::spawn(move || {
+                        if let Ok(Ok(stale)) = handle.join() {
+                            let _ = fs::remove_file(&stale.wav_path);
+                        }
+                    });
                 }
             }
 
@@ -1161,14 +1227,16 @@ fn strip_markdown_for_speech(input: &str) -> String {
         if in_code_block {
             continue;
         }
-        let cleaned = trimmed
+        let stripped_bullet = trimmed
+            .trim_start_matches("### ")
+            .trim_start_matches("## ")
+            .trim_start_matches("# ")
+            .trim_start_matches("- ")
+            .trim_start_matches("* ");
+        let cleaned = stripped_bullet
             .replace("**", "")
             .replace("__", "")
-            .replace('`', "")
-            .replace("### ", "")
-            .replace("## ", "")
-            .replace("# ", "")
-            .replace("- ", "");
+            .replace('`', "");
         if !cleaned.is_empty() {
             out.push_str(&cleaned);
             if cleaned.ends_with(['.', '!', '?', ':', ';']) {

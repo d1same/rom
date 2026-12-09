@@ -665,8 +665,31 @@ async fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(PathBu
     Ok((main_dest, mmproj_dest_opt))
 }
 
+fn server_startup_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+static ACTIVE_BUILTIN_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveRequestGuard;
+impl ActiveRequestGuard {
+    fn enter() -> Self {
+        ACTIVE_BUILTIN_REQUESTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        ACTIVE_BUILTIN_REQUESTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Ensures our private `llama-server.exe` is running on 127.0.0.1:11439 with the requested model loaded.
 async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) -> Result<(), String> {
+    // Serialize concurrent startups so two requests never double-spawn llama-server.exe on port 11439!
+    let _startup_guard = server_startup_lock().lock().await;
+
     // Check if already running with the same model
     {
         if let Ok(mut guard) = server_slot().lock() {
@@ -728,6 +751,7 @@ async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) ->
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch built-in llama-server.exe: {}", e))?;
+    crate::win32::assign_child_to_job_object(&child);
 
     if let Ok(mut guard) = server_slot().lock() {
         *guard = Some(RunningServer {
@@ -737,7 +761,7 @@ async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) ->
         });
     }
 
-    // Wait for /health to report ready (up to 45s on slower CPUs)
+    // Wait for /health to report ready (up to 45s on slower CPUs), exiting early if process crashed
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -746,6 +770,14 @@ async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) ->
 
     for _ in 0..90 {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Ok(mut guard) = server_slot().lock() {
+            if let Some(srv) = guard.as_mut() {
+                if let Ok(Some(status)) = srv.child.try_wait() {
+                    *guard = None;
+                    return Err(format!("Built-in AI server exited unexpectedly ({}).", status));
+                }
+            }
+        }
         if let Ok(resp) = client.get(&health_url).send().await {
             if resp.status().is_success() {
                 return Ok(());
@@ -753,10 +785,11 @@ async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) ->
         }
     }
 
+    stop_llama_server();
     Err("Built-in AI engine took too long to load the model into RAM. Try phi4-mini or close a few browser tabs.".to_string())
 }
 
-/// Streams a chat (text + optional PNG screenshots) through the private built-in `llama-server.exe`!
+/// Streams a chat (text + optional JPEG/PNG screenshots) through the private built-in `llama-server.exe`!
 pub async fn stream_chat_builtin(
     app: &AppHandle,
     model_id: &str,
@@ -766,16 +799,23 @@ pub async fn stream_chat_builtin(
     num_ctx: u32,
     request_id: &str,
 ) -> Result<String, String> {
+    let _active_guard = ActiveRequestGuard::enter();
     let started = Instant::now();
     diag::log_line("LOCAL_AI", &format!("stream_chat_builtin start req={} model={}", request_id, model_id));
     ensure_server_running(app, model_id, num_ctx).await?;
 
     let user_content = if let Some(imgs) = images_base64.filter(|v| !v.is_empty()) {
         let mut parts = vec![serde_json::json!({ "type": "text", "text": user_prompt })];
-        for b64 in imgs {
+        for raw_b64 in imgs {
+            let b64 = raw_b64
+                .trim()
+                .strip_prefix("data:image/jpeg;base64,")
+                .or_else(|| raw_b64.trim().strip_prefix("data:image/png;base64,"))
+                .unwrap_or(raw_b64.trim());
+            let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
             parts.push(serde_json::json!({
                 "type": "image_url",
-                "image_url": { "url": format!("data:image/png;base64,{}", b64) }
+                "image_url": { "url": format!("data:{};base64,{}", mime, b64) }
             }));
         }
         serde_json::Value::Array(parts)
@@ -794,17 +834,18 @@ pub async fn stream_chat_builtin(
     });
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
+        .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", LLAMA_PORT);
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Built-in AI server request failed: {}", e))?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(45),
+        client.post(&url).json(&body).send(),
+    )
+    .await
+    .map_err(|_| "Built-in AI server timed out before responding.".to_string())?
+    .map_err(|e| format!("Built-in AI server request failed: {}", e))?;
 
     if !resp.status().is_success() {
         let st = resp.status();
@@ -813,21 +854,23 @@ pub async fn stream_chat_builtin(
     }
 
     let mut full_text = String::new();
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
+    let mut emitted_done = false;
     let mut stream = resp.bytes_stream();
 
-    while let Some(item) = stream.next().await {
+    'outer: while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| e.to_string())?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
 
-        while let Some(nl) = buffer.find('\n') {
-            let line = buffer[..nl].trim().to_string();
-            buffer.drain(..=nl);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if line.is_empty() || !line.starts_with("data:") {
                 continue;
             }
             let payload = line.trim_start_matches("data:").trim();
             if payload == "[DONE]" {
+                emitted_done = true;
                 let _ = app.emit(
                     "rom://ai-chunk",
                     AiChunkEvent {
@@ -836,7 +879,7 @@ pub async fn stream_chat_builtin(
                         done: true,
                     },
                 );
-                break;
+                break 'outer;
             }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
                 if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
@@ -870,6 +913,17 @@ pub async fn stream_chat_builtin(
                 }
             }
         }
+    }
+
+    if !emitted_done {
+        let _ = app.emit(
+            "rom://ai-chunk",
+            AiChunkEvent {
+                request_id: request_id.to_string(),
+                delta: String::new(),
+                done: true,
+            },
+        );
     }
 
     // Refresh idle timer
@@ -924,20 +978,27 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
         {
             let _ = ensure_model_downloaded(&app_boot, &model_id).await;
         }
-        if stt_backend == "whisper_builtin" {
-            if crate::audio::ensure_whisper_installed(app_boot.clone(), &stt_model)
+        if stt_backend == "whisper_builtin"
+            && crate::audio::ensure_whisper_installed(app_boot.clone(), &stt_model)
                 .await
                 .is_ok()
-            {
-                crate::audio::prewarm_whisper_server(&app_boot);
-            }
+        {
+            let app_pw = app_boot.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::audio::prewarm_whisper_server(&app_pw);
+            })
+            .await;
         }
     });
 
     // 2. Idle RAM Watchdog: cleanly terminates llama-server.exe after keep_alive (default 3m) -> <100 MB idle!
+    // Never kills llama-server while an active generation request is in flight!
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            if ACTIVE_BUILTIN_REQUESTS.load(Ordering::Acquire) > 0 {
+                continue;
+            }
             let keep_alive_str = {
                 let st = app.state::<AppState>();
                 let res = st
@@ -955,7 +1016,9 @@ pub fn spawn_builtin_bootstrap_and_idle_watchdog(app: AppHandle) {
             };
             if let Ok(mut guard) = server_slot().lock() {
                 if let Some(srv) = guard.as_ref() {
-                    if srv.last_used.elapsed().as_secs() >= max_idle_secs {
+                    if srv.last_used.elapsed().as_secs() >= max_idle_secs
+                        && ACTIVE_BUILTIN_REQUESTS.load(Ordering::Acquire) == 0
+                    {
                         if let Some(mut old) = guard.take() {
                             let _ = old.child.kill();
                             let _ = old.child.wait();

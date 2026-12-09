@@ -353,13 +353,14 @@ fn enumerate_desktop_windows(
         }
 
         let state = &mut *(lparam.0 as *mut CollectState);
-        if state.items.len() >= 18 {
-            return BOOL(0);
+        let raw_id = hwnd.0 as isize;
+        let is_important = raw_id == state.fg_raw || raw_id == state.cursor_raw;
+        if state.items.len() >= 64 && !is_important {
+            return BOOL(1);
         }
         let cx = x + width / 2;
         let cy = y + height / 2;
         let mon_idx = find_monitor_for_point(state.monitors, cx, cy);
-        let raw_id = hwnd.0 as isize;
         state.items.push(OpenWindowSummary {
             app_name,
             title,
@@ -452,15 +453,23 @@ pub fn inspect_desktop_awareness(
     // 1. Check explicit monitor target ("monitor 2", "left screen", etc.)
     if let Some(mon_idx) = parse_monitor_hint(&hint_str, &monitors) {
         if let Some(m) = monitors.iter().find(|m| m.index == mon_idx) {
-            inspected_label = format!(
-                "{}{}",
-                m.label,
-                m.top_window
-                    .as_deref()
-                    .map(|t| format!(" ({})", t))
-                    .unwrap_or_default()
-            );
-            target_rect = Some((m.x, m.y, m.width as i32, m.height as i32));
+            if let Some(ref top_title) = m.top_window {
+                if policy::is_private_window("", top_title) {
+                    privacy_blocked = true;
+                    inspected_label = format!("Private window paused on {}", m.label);
+                }
+            }
+            if !privacy_blocked {
+                inspected_label = format!(
+                    "{}{}",
+                    m.label,
+                    m.top_window
+                        .as_deref()
+                        .map(|t| format!(" ({})", t))
+                        .unwrap_or_default()
+                );
+                target_rect = Some((m.x, m.y, m.width as i32, m.height as i32));
+            }
         }
     }
 
@@ -604,8 +613,8 @@ pub fn inspect_desktop_awareness(
 
     if !privacy_blocked {
         if let Some((rx, ry, rw, rh)) = target_rect {
-            let clamped_w = rw.clamp(160, 2560);
-            let clamped_h = rh.clamp(120, 1440);
+            let clamped_w = rw.clamp(160, 3840);
+            let clamped_h = rh.clamp(120, 2160);
             final_inspected_rect = Some([rx, ry, clamped_w, clamped_h]);
             if let Ok((mut rgba, black_frame)) = win32::capture_region_rgba(rx, ry, clamped_w, clamped_h) {
                 if !black_frame {

@@ -38,15 +38,23 @@ pub struct DesktopActionResult {
 }
 
 const BLOCKED_TARGET_APPS: &[&str] = &[
+    "rom.exe",
     "regedit",
     "mmc.exe",
     "taskmgr",
     "consent.exe",
     "cmd.exe",
+    "conhost.exe",
+    "openconsole.exe",
     "powershell",
     "pwsh",
     "windowsterminal",
     "wt.exe",
+    "wsl.exe",
+    "mintty.exe",
+    "git-bash.exe",
+    "alacritty.exe",
+    "searchhost.exe",
     "diskpart",
     "gpedit",
     "secpol",
@@ -57,6 +65,22 @@ const BLOCKED_TARGET_APPS: &[&str] = &[
     "keepass",
     "dashlane",
     "lastpass",
+    "protonpass",
+];
+
+const BLOCKED_TITLE_SUBSTRINGS: &[&str] = &[
+    "registry editor",
+    "task manager",
+    "administrator:",
+    "windows powershell",
+    "command prompt",
+    "user account control",
+    "1password",
+    "bitwarden",
+    "keepass",
+    "dashlane",
+    "lastpass",
+    "proton pass",
 ];
 
 const SAFE_KEY_COMBOS: &[&str] = &[
@@ -89,11 +113,26 @@ const SAFE_KEY_COMBOS: &[&str] = &[
 
 pub fn is_blocked_target_window(app_name: &str, window_title: &str) -> bool {
     let app_low = app_name.trim().to_ascii_lowercase();
-    if app_low != "rom.exe" && policy::is_private_window(app_name, window_title) {
+    let title_low = window_title.trim().to_ascii_lowercase();
+
+    // Never automate Rom's own UI windows (blocks self-clicking Settings toggles)
+    if app_low == "rom.exe" || title_low.starts_with("rom —") {
         return true;
     }
-    let combined = format!("{} {}", app_low, window_title.to_ascii_lowercase());
-    BLOCKED_TARGET_APPS.iter().any(|b| combined.contains(b))
+    // Fail closed if elevated/PPL process prevented reading app_name while a title is present
+    if app_low.is_empty() && !title_low.is_empty() {
+        return true;
+    }
+    if policy::is_private_window(app_name, window_title) {
+        return true;
+    }
+    if BLOCKED_TARGET_APPS.iter().any(|b| app_low.contains(b)) {
+        return true;
+    }
+    if app_low == "explorer.exe" && title_low == "run" {
+        return true;
+    }
+    BLOCKED_TITLE_SUBSTRINGS.iter().any(|b| title_low.contains(b))
 }
 
 pub fn is_safe_key_combo(combo: &str) -> bool {
@@ -123,13 +162,15 @@ pub fn validate_action_policy(
 
     match req.kind.as_str() {
         "click" | "double_click" | "right_click" => {
-            if req.x.is_none() || req.y.is_none() {
-                return Err("Click action requires both x and y coordinates.".to_string());
+            match (req.x, req.y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {}
+                _ => return Err("Click action requires finite x and y coordinates.".to_string()),
             }
         }
         "click_and_type" => {
-            if req.x.is_none() || req.y.is_none() {
-                return Err("click_and_type requires both x and y coordinates.".to_string());
+            match (req.x, req.y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {}
+                _ => return Err("click_and_type requires finite x and y coordinates.".to_string()),
             }
             let txt = req.text.as_deref().unwrap_or("").trim();
             if txt.is_empty() {
@@ -250,9 +291,8 @@ fn live_target_window_at(
                 let root = GetAncestor(raw, GA_ROOT);
                 let cand = if root.0.is_null() { raw } else { root };
                 if let Some((a, t)) = read_root_window_identity(cand) {
-                    if !a.eq_ignore_ascii_case("rom.exe") {
-                        return (Some(cand), a, t);
-                    }
+                    // Do NOT skip rom.exe here — return it so validate_action_policy blocks self-clicking!
+                    return (Some(cand), a, t);
                 }
             }
         }
@@ -360,17 +400,13 @@ pub fn execute_desktop_action(
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_screen_xy(app: &AppHandle, raw_x: f64, raw_y: f64) -> (i32, i32) {
+fn resolve_screen_xy(_app: &AppHandle, raw_x: f64, raw_y: f64) -> (i32, i32) {
     if (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y) {
-        if let Some(mascot) = app.get_webview_window("mascot") {
-            if let Ok(Some(mon)) = mascot.current_monitor() {
-                let pos = mon.position();
-                let size = mon.size();
-                let px = pos.x + (raw_x * size.width as f64).round() as i32;
-                let py = pos.y + (raw_y * size.height as f64).round() as i32;
-                return (px, py);
-            }
-        }
+        // Resolve normalized desktop coordinates against full multi-monitor virtual bounds
+        let (vx, vy, vw, vh) = crate::win32::get_virtual_screen_bounds();
+        let px = vx + (raw_x * vw as f64).round() as i32;
+        let py = vy + (raw_y * vh as f64).round() as i32;
+        return (px, py);
     }
     (raw_x.round() as i32, raw_y.round() as i32)
 }
@@ -764,7 +800,23 @@ mod tests {
         };
         assert!(validate_action_policy(true, &req, "1Password.exe", "1Password Vault").is_err());
         assert!(validate_action_policy(true, &req, "regedit.exe", "Registry Editor").is_err());
+        assert!(validate_action_policy(true, &req, "rom.exe", "Rom — Command HUD").is_err());
+        assert!(validate_action_policy(true, &req, "", "Elevated Admin Console").is_err());
+        assert!(validate_action_policy(true, &req, "conhost.exe", "Windows Console").is_err());
         assert!(validate_action_policy(true, &req, "notepad.exe", "Scratchpad").is_ok());
+
+        let nan_click = DesktopActionRequest {
+            kind: "click".to_string(),
+            x: Some(f64::NAN),
+            y: Some(0.5),
+            text: None,
+            key_combo: None,
+            scroll_delta: None,
+            label: None,
+            clear_first: None,
+            press_enter: None,
+        };
+        assert!(validate_action_policy(true, &nan_click, "notepad.exe", "Scratchpad").is_err());
 
         let cat = DesktopActionRequest {
             kind: "click_and_type".to_string(),

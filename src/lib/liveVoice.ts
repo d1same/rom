@@ -18,13 +18,29 @@ export interface LiveVoiceCallbacks {
   onError: (message: string) => void;
 }
 
-function downsampleTo16k(samples: Float32Array, inputRate: number): Int16Array {
+function resampleTo16k(samples: Float32Array, inputRate: number): Int16Array {
   const targetRate = 16000;
-  if (inputRate <= targetRate) {
+  if (inputRate === targetRate) {
     const out = new Int16Array(samples.length);
     for (let i = 0; i < samples.length; i++) {
       const s = Math.max(-1, Math.min(1, samples[i]));
       out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+  // Linear upsampling for 8 kHz / 11.025 kHz Bluetooth HFP headsets so Whisper never receives 2x chipmunk audio!
+  if (inputRate < targetRate) {
+    const ratio = inputRate / targetRate;
+    const outLen = Math.max(1, Math.round(samples.length / ratio));
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const srcPos = i * ratio;
+      const idx = Math.floor(srcPos);
+      const frac = srcPos - idx;
+      const s0 = samples[Math.min(idx, samples.length - 1)] ?? 0;
+      const s1 = samples[Math.min(idx + 1, samples.length - 1)] ?? s0;
+      const v = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
+      out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
     }
     return out;
   }
@@ -87,6 +103,7 @@ function encodeWav16kBase64(pcm16: Int16Array): string {
 export class LocalLiveVoiceSession {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
   private processor: ScriptProcessorNode | null = null;
   private silentGain: GainNode | null = null;
   private running = false;
@@ -150,17 +167,27 @@ export class LocalLiveVoiceSession {
       },
     });
 
-    const ctx = new AudioContext();
-    if (ctx.state === "suspended") {
-      await ctx.resume().catch(() => {});
+    let ctx: AudioContext;
+    let src: MediaStreamAudioSourceNode;
+    let proc: ScriptProcessorNode;
+    let silentGain: GainNode;
+    try {
+      ctx = new AudioContext();
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
+      src = ctx.createMediaStreamSource(stream);
+      proc = ctx.createScriptProcessor(2048, 1, 1);
+      silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw err;
     }
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(2048, 1, 1);
-    const silentGain = ctx.createGain();
-    silentGain.gain.value = 0;
 
     this.stream = stream;
     this.ctx = ctx;
+    this.sourceNode = src;
     this.processor = proc;
     this.silentGain = silentGain;
     this.running = true;
@@ -225,8 +252,7 @@ export class LocalLiveVoiceSession {
         this.assistantBusy ||
         now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS
       ) {
-        this.preRoll.push(copy);
-        if (this.preRoll.length > 6) this.preRoll.shift();
+        this.preRoll = [];
         return;
       }
 
@@ -244,6 +270,7 @@ export class LocalLiveVoiceSession {
           this.speechStartMs = now;
           this.lastVoiceMs = now;
           this.chunks = [...this.preRoll, copy];
+          this.preRoll = [];
           this.cb.onStatusChange("capturing");
         } else {
           // Keep ~260ms pre-roll ring buffer so the first syllable is never clipped!
@@ -261,6 +288,7 @@ export class LocalLiveVoiceSession {
         if (silenceDur >= neededSilence || totalDur >= MAX_UTTERANCE_MS) {
           const captured = this.chunks;
           this.chunks = [];
+          this.preRoll = [];
           this.speechActive = false;
           if (totalDur >= MIN_SPEECH_MS) {
             void this.flushUtterance(captured, ctx.sampleRate);
@@ -291,7 +319,7 @@ export class LocalLiveVoiceSession {
         merged.set(c, off);
         off += c.length;
       }
-      const pcm16 = downsampleTo16k(merged, sampleRate);
+      const pcm16 = resampleTo16k(merged, sampleRate);
       const b64 = encodeWav16kBase64(pcm16);
       logFrontendDiag(
         "VOICE_UI",
@@ -327,6 +355,11 @@ export class LocalLiveVoiceSession {
     this.chunks = [];
     this.preRoll = [];
     try {
+      this.sourceNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
       this.processor?.disconnect();
     } catch {
       // ignore
@@ -346,6 +379,7 @@ export class LocalLiveVoiceSession {
     } catch {
       // ignore
     }
+    this.sourceNode = null;
     this.processor = null;
     this.silentGain = null;
     this.ctx = null;

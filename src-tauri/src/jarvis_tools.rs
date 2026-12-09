@@ -403,9 +403,20 @@ pub fn gemini_jarvis_tools(allow_actions: bool) -> Value {
 // FAST ZERO-DEPENDENCY DETERMINISTIC MATH EVALUATOR (<0.1ms)
 // =========================================================================
 
+const MAX_MATH_LEN: usize = 256;
+const MAX_MATH_DEPTH: usize = 64;
+
 /// Evaluates arithmetic expressions safely without eval/shells:
 /// supports `+`, `-`, `*`, `/`, `^`, parentheses, decimals, and `X% of Y` / `X%`.
 pub fn evaluate_math_expression(raw: &str) -> Result<String, String> {
+    use std::sync::OnceLock;
+    static PCT_OF_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static PCT_SOLO_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static LEAD_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+    if raw.len() > MAX_MATH_LEN {
+        return Err("Math expression is too long (max 256 characters).".to_string());
+    }
     let mut s = raw
         .trim()
         .replace(',', "")
@@ -414,21 +425,24 @@ pub fn evaluate_math_expression(raw: &str) -> Result<String, String> {
         .replace('−', "-");
 
     // Normalize natural phrasing: "15% of 240" -> "(15 / 100) * 240"
-    let pct_re = regex::Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)")
-        .map_err(|e| e.to_string())?;
+    let pct_re = PCT_OF_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)").unwrap()
+    });
     s = pct_re.replace_all(&s, "(($1 / 100) * $2)").to_string();
 
     // Normalize trailing standalone percent: "20%" -> "(20 / 100)"
-    let pct_solo = regex::Regex::new(r"(\d+(?:\.\d+)?)\s*%").map_err(|e| e.to_string())?;
+    let pct_solo = PCT_SOLO_RE.get_or_init(|| regex::Regex::new(r"(\d+(?:\.\d+)?)\s*%").unwrap());
     s = pct_solo.replace_all(&s, "($1 / 100)").to_string();
 
     // Strip natural leading words like "what is", "calculate", "="
-    let lead_re = regex::Regex::new(r"(?i)^(?:what(?:'s|\s+is)\s+|calculate\s+|compute\s+|solve\s+)").unwrap();
+    let lead_re = LEAD_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^(?:what(?:'s|\s+is)\s+|calculate\s+|compute\s+|solve\s+)").unwrap()
+    });
     s = lead_re.replace(&s, "").trim().trim_end_matches(['?', '=', '.']).to_string();
 
     let tokens = tokenize_math(&s)?;
     let mut pos = 0usize;
-    let val = parse_expr(&tokens, &mut pos)?;
+    let val = parse_expr(&tokens, &mut pos, 0)?;
     if pos != tokens.len() {
         return Err("Unexpected characters in math expression.".to_string());
     }
@@ -499,17 +513,20 @@ fn tokenize_math(input: &str) -> Result<Vec<MathTok>, String> {
     Ok(out)
 }
 
-fn parse_expr(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
-    let mut left = parse_term(toks, pos)?;
+fn parse_expr(toks: &[MathTok], pos: &mut usize, depth: usize) -> Result<f64, String> {
+    if depth > MAX_MATH_DEPTH {
+        return Err("Math expression is too deeply nested.".to_string());
+    }
+    let mut left = parse_term(toks, pos, depth + 1)?;
     while *pos < toks.len() {
         match toks[*pos] {
             MathTok::Plus => {
                 *pos += 1;
-                left += parse_term(toks, pos)?;
+                left += parse_term(toks, pos, depth + 1)?;
             }
             MathTok::Minus => {
                 *pos += 1;
-                left -= parse_term(toks, pos)?;
+                left -= parse_term(toks, pos, depth + 1)?;
             }
             _ => break,
         }
@@ -517,17 +534,20 @@ fn parse_expr(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
     Ok(left)
 }
 
-fn parse_term(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
-    let mut left = parse_power(toks, pos)?;
+fn parse_term(toks: &[MathTok], pos: &mut usize, depth: usize) -> Result<f64, String> {
+    if depth > MAX_MATH_DEPTH {
+        return Err("Math expression is too deeply nested.".to_string());
+    }
+    let mut left = parse_unary(toks, pos, depth + 1)?;
     while *pos < toks.len() {
         match toks[*pos] {
             MathTok::Star => {
                 *pos += 1;
-                left *= parse_power(toks, pos)?;
+                left *= parse_unary(toks, pos, depth + 1)?;
             }
             MathTok::Slash => {
                 *pos += 1;
-                let r = parse_power(toks, pos)?;
+                let r = parse_unary(toks, pos, depth + 1)?;
                 if r == 0.0 {
                     return Err("Division by zero.".to_string());
                 }
@@ -539,34 +559,44 @@ fn parse_term(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
     Ok(left)
 }
 
-fn parse_power(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
-    let base = parse_unary(toks, pos)?;
+// Standard mathematical precedence: `-2^2 == -(2^2) == -4`, while `2^-3 == 0.125`.
+fn parse_unary(toks: &[MathTok], pos: &mut usize, depth: usize) -> Result<f64, String> {
+    if depth > MAX_MATH_DEPTH {
+        return Err("Math expression is too deeply nested.".to_string());
+    }
+    if *pos < toks.len() {
+        match toks[*pos] {
+            MathTok::Plus => {
+                *pos += 1;
+                return parse_unary(toks, pos, depth + 1);
+            }
+            MathTok::Minus => {
+                *pos += 1;
+                return Ok(-parse_unary(toks, pos, depth + 1)?);
+            }
+            _ => {}
+        }
+    }
+    parse_power(toks, pos, depth + 1)
+}
+
+fn parse_power(toks: &[MathTok], pos: &mut usize, depth: usize) -> Result<f64, String> {
+    if depth > MAX_MATH_DEPTH {
+        return Err("Math expression is too deeply nested.".to_string());
+    }
+    let base = parse_primary(toks, pos, depth + 1)?;
     if *pos < toks.len() && matches!(toks[*pos], MathTok::Caret) {
         *pos += 1;
-        let exp = parse_power(toks, pos)?;
+        let exp = parse_unary(toks, pos, depth + 1)?;
         return Ok(base.powf(exp));
     }
     Ok(base)
 }
 
-fn parse_unary(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
-    if *pos < toks.len() {
-        match toks[*pos] {
-            MathTok::Plus => {
-                *pos += 1;
-                return parse_unary(toks, pos);
-            }
-            MathTok::Minus => {
-                *pos += 1;
-                return Ok(-parse_unary(toks, pos)?);
-            }
-            _ => {}
-        }
+fn parse_primary(toks: &[MathTok], pos: &mut usize, depth: usize) -> Result<f64, String> {
+    if depth > MAX_MATH_DEPTH {
+        return Err("Math expression is too deeply nested.".to_string());
     }
-    parse_primary(toks, pos)
-}
-
-fn parse_primary(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
     if *pos >= toks.len() {
         return Err("Unexpected end of math expression.".to_string());
     }
@@ -577,7 +607,7 @@ fn parse_primary(toks: &[MathTok], pos: &mut usize) -> Result<f64, String> {
         }
         MathTok::LParen => {
             *pos += 1;
-            let val = parse_expr(toks, pos)?;
+            let val = parse_expr(toks, pos, depth + 1)?;
             if *pos >= toks.len() || !matches!(toks[*pos], MathTok::RParen) {
                 return Err("Missing closing parenthesis.".to_string());
             }
@@ -598,7 +628,13 @@ mod tests {
         assert_eq!(evaluate_math_expression("(1200 + 450) / 3").unwrap(), "550");
         assert_eq!(evaluate_math_expression("15% of 240").unwrap(), "36");
         assert_eq!(evaluate_math_expression("2^10").unwrap(), "1024");
+        assert_eq!(evaluate_math_expression("-2^2").unwrap(), "-4");
+        assert_eq!(evaluate_math_expression("2^-3").unwrap(), "0.125");
         assert!(evaluate_math_expression("10 / 0").is_err());
+        let deep = format!("{}1{}", "(".repeat(90), ")".repeat(90));
+        assert!(evaluate_math_expression(&deep).is_err());
+        let too_long = "1+".repeat(150);
+        assert!(evaluate_math_expression(&too_long).is_err());
     }
 
     #[test]

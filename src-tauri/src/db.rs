@@ -107,17 +107,38 @@ pub fn db_path() -> PathBuf {
 
 pub fn open_conn() -> Result<Connection, String> {
     let conn = Connection::open(db_path()).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
+/// Builds a safe FTS5 OR-query from user text: strips punctuation-only tokens (e.g. `--`),
+/// quotes every token so reserved FTS5 operators (`NOT`, `AND`, `OR`, `NEAR`) never trigger syntax errors.
+pub fn build_fts5_or_query(raw: &str, min_len: usize, max_tokens: usize) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|t| t.len() >= min_len && t.chars().any(|c| c.is_alphanumeric()))
+        .take(max_tokens)
+        .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" OR "))
+    }
+}
+
 pub fn init_db() -> Result<(), String> {
     let conn = open_conn()?;
+    // Enable WAL mode once at startup (not on every query, which would contend for an exclusive write lock)
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+        .map_err(|e| e.to_string())?;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS focus_radar (
@@ -308,9 +329,29 @@ pub fn init_db() -> Result<(), String> {
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_traces_distilled ON execution_traces(distilled, id);
+        CREATE INDEX IF NOT EXISTS idx_timeline_day ON timeline_events(day, id);
+        CREATE INDEX IF NOT EXISTS idx_radar_completed ON focus_radar(completed, id);
+        CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(completed, fired, due_at);
+        CREATE INDEX IF NOT EXISTS idx_call_threads_status ON call_threads(status, day);
+
+        CREATE TRIGGER IF NOT EXISTS screen_recall_au AFTER UPDATE ON screen_recall BEGIN
+            INSERT INTO screen_recall_fts(screen_recall_fts, rowid, app_name, window_title, client, extracted_text)
+            VALUES ('delete', old.id, old.app_name, old.window_title, COALESCE(old.client, ''), old.extracted_text);
+            INSERT INTO screen_recall_fts(rowid, app_name, window_title, client, extracted_text)
+            VALUES (new.id, new.app_name, new.window_title, COALESCE(new.client, ''), new.extracted_text);
+        END;
         "#,
     )
     .map_err(|e| e.to_string())?;
+    // Lightweight retention pruning at startup (keeps timeline_events & completed focus_radar bounded to 90 days)
+    let cutoff_day = (Local::now() - chrono::Duration::days(90))
+        .format("%Y-%m-%d")
+        .to_string();
+    let _ = conn.execute("DELETE FROM timeline_events WHERE day < ?1", params![cutoff_day]);
+    let _ = conn.execute(
+        "DELETE FROM focus_radar WHERE completed = 1 AND substr(created_at, 1, 10) < ?1",
+        params![cutoff_day],
+    );
     Ok(())
 }
 
@@ -357,10 +398,8 @@ pub fn list_radar_items(include_completed: bool) -> Result<Vec<FocusRadarItem>, 
         .map_err(|e| e.to_string())?;
 
     let mut out = Vec::new();
-    for row in rows {
-        if let Ok(item) = row {
-            out.push(item);
-        }
+    for item in rows.flatten() {
+        out.push(item);
     }
     Ok(out)
 }
@@ -377,21 +416,30 @@ pub fn add_radar_item(
     let conn = open_conn()?;
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-    // Prevent exact duplicate active radar spam from OCR / toast polling
-    let exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM focus_radar WHERE completed = 0 AND lower(title) = lower(?1)",
-            params![title.trim()],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if exists > 0 {
-        let existing = list_radar_items(false)?
-            .into_iter()
-            .find(|i| i.title.eq_ignore_ascii_case(title.trim()));
-        if let Some(item) = existing {
-            return Ok(item);
-        }
+    // Prevent exact duplicate active radar spam from OCR / toast polling (on the same connection!)
+    if let Ok(existing) = conn.query_row(
+        "SELECT id, title, detail, urgency, source, client, ticket_id, window_hint, completed, created_at, completed_at
+         FROM focus_radar
+         WHERE completed = 0 AND lower(title) = lower(?1)
+         ORDER BY id DESC LIMIT 1",
+        params![title.trim()],
+        |r| {
+            Ok(FocusRadarItem {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                detail: r.get(2)?,
+                urgency: r.get(3)?,
+                source: r.get(4)?,
+                client: r.get(5)?,
+                ticket_id: r.get(6)?,
+                window_hint: r.get(7)?,
+                completed: r.get::<_, i64>(8)? != 0,
+                created_at: r.get(9)?,
+                completed_at: r.get(10)?,
+            })
+        },
+    ) {
+        return Ok(existing);
     }
 
     conn.execute(
@@ -526,18 +574,9 @@ pub fn search_fix_vault(query: &str, limit: usize) -> Result<Vec<FixVaultEntry>,
     }
 
     // Build safe FTS5 OR-query from alphanumeric tokens (handles Event IDs, hex codes, phrases cleanly)
-    let tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
-        .take(10)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-
-    if tokens.is_empty() {
+    let Some(fts_expr) = build_fts5_or_query(trimmed, 2, 10) else {
         return Ok(vec![]);
-    }
-
-    let fts_expr = tokens.join(" OR ");
+    };
     let mut stmt = conn
         .prepare(
             "SELECT f.id, f.title, f.symptom, f.root_cause, f.resolution, f.error_codes, f.tags, f.times_reused, f.created_at
@@ -814,10 +853,31 @@ pub fn upsert_call_thread(
         .map_err(|e| e.to_string())?;
     }
 
-    list_call_threads()?
-        .into_iter()
-        .find(|c| c.caller_label.eq_ignore_ascii_case(caller_label))
-        .ok_or_else(|| "Failed to read call thread".to_string())
+    let row_id = existing_id.unwrap_or_else(|| conn.last_insert_rowid());
+    conn.query_row(
+        "SELECT id, caller_label, is_meeting, status, client, started_at, ended_at, duration_sec, transcript_notes, summary, promises_json, halo_note
+         FROM call_threads WHERE id = ?1",
+        params![row_id],
+        |r| {
+            let p_str: String = r.get(10)?;
+            let promises: Vec<String> = serde_json::from_str(&p_str).unwrap_or_default();
+            Ok(CallThreadRecord {
+                id: r.get(0)?,
+                caller_label: r.get(1)?,
+                is_meeting: r.get::<_, i64>(2)? != 0,
+                status: r.get(3)?,
+                client: r.get(4)?,
+                started_at: r.get(5)?,
+                ended_at: r.get(6)?,
+                duration_sec: r.get(7)?,
+                transcript_notes: r.get(8)?,
+                summary: r.get(9)?,
+                promises,
+                halo_note: r.get(11)?,
+            })
+        },
+    )
+    .map_err(|e| format!("Failed to read call thread: {}", e))
 }
 
 pub fn update_call_thread_notes(
@@ -1017,34 +1077,40 @@ pub fn list_memories(
         return Ok(out);
     }
 
-    let tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
-        .take(12)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-    if tokens.is_empty() {
+    let Some(fts_expr) = build_fts5_or_query(trimmed, 2, 12) else {
         return Ok(vec![]);
-    }
-
-    let fts_expr = tokens.join(" OR ");
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.id, m.category, m.title, m.content, m.client, m.tags, m.pinned, m.importance, m.recall_count, m.last_recalled_at, m.created_at, m.updated_at
-             FROM rom_memory_fts fts
-             JOIN rom_memory m ON m.id = fts.rowid
-             WHERE rom_memory_fts MATCH ?1
-             ORDER BY m.pinned DESC, bm25(rom_memory_fts, 1.0, 3.0, 2.0, 3.5, 2.0) ASC
-             LIMIT ?2",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map(params![fts_expr, lim], map_memory_row)
-        .map_err(|e| e.to_string())?;
-    let mut res: Vec<MemoryEntry> = rows.filter_map(Result::ok).collect();
+    };
+    let mut res: Vec<MemoryEntry> = Vec::new();
     if let Some(cat) = cat_filter {
-        res.retain(|m| m.category == cat);
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.category, m.title, m.content, m.client, m.tags, m.pinned, m.importance, m.recall_count, m.last_recalled_at, m.created_at, m.updated_at
+                 FROM rom_memory_fts fts
+                 JOIN rom_memory m ON m.id = fts.rowid
+                 WHERE rom_memory_fts MATCH ?1 AND m.category = ?2
+                 ORDER BY m.pinned DESC, bm25(rom_memory_fts, 1.0, 3.0, 2.0, 3.5, 2.0) ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![fts_expr, cat, lim], map_memory_row)
+            .map_err(|e| e.to_string())?;
+        res.extend(rows.filter_map(Result::ok));
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.category, m.title, m.content, m.client, m.tags, m.pinned, m.importance, m.recall_count, m.last_recalled_at, m.created_at, m.updated_at
+                 FROM rom_memory_fts fts
+                 JOIN rom_memory m ON m.id = fts.rowid
+                 WHERE rom_memory_fts MATCH ?1
+                 ORDER BY m.pinned DESC, bm25(rom_memory_fts, 1.0, 3.0, 2.0, 3.5, 2.0) ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![fts_expr, lim], map_memory_row)
+            .map_err(|e| e.to_string())?;
+        res.extend(rows.filter_map(Result::ok));
     }
     Ok(res)
 }
@@ -1102,14 +1168,7 @@ pub fn recall_memories(
     }
 
     // 3. FTS5 BM25 contextual search on query words
-    let tokens: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 3)
-        .take(12)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-    if !tokens.is_empty() && selected.len() < max_items {
-        let fts_expr = tokens.join(" OR ");
+    if let (Some(fts_expr), true) = (build_fts5_or_query(query, 3, 12), selected.len() < max_items) {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT m.id, m.category, m.title, m.content, m.client, m.tags, m.pinned, m.importance, m.recall_count, m.last_recalled_at, m.created_at, m.updated_at
              FROM rom_memory_fts fts
@@ -1299,16 +1358,8 @@ pub fn record_screen_recall(
 pub fn search_screen_recall(query: &str, limit: usize) -> Result<Vec<ScreenRecallEntry>, String> {
     let conn = open_conn()?;
     let lim = limit.clamp(1, 25) as i64;
-    let tokens: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2)
-        .take(6)
-        .map(|w| format!("{}*", w))
-        .collect();
-
     let mut out = Vec::new();
-    if !tokens.is_empty() {
-        let fts_q = tokens.join(" OR ");
+    if let Some(fts_q) = build_fts5_or_query(query, 2, 6) {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT r.id, r.app_name, r.window_title, r.client, r.extracted_text, r.captured_at
              FROM screen_recall_fts f
@@ -1502,14 +1553,42 @@ pub fn delete_reminder(id: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns all unfired, incomplete reminders whose `due_at <= now` and marks them `fired = 1`.
+fn next_repeating_due_at(current_due: &str, repeat_rule: &str) -> Option<String> {
+    use chrono::{Datelike, NaiveDateTime, Weekday};
+    let rule = repeat_rule.trim().to_ascii_lowercase();
+    if rule.is_empty() || rule == "none" {
+        return None;
+    }
+    let dt = NaiveDateTime::parse_from_str(current_due.trim(), "%Y-%m-%d %H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(current_due.trim(), "%Y-%m-%d %H:%M:%S"))
+        .ok()?;
+    let next_dt = match rule.as_str() {
+        "daily" => dt + chrono::Duration::days(1),
+        "weekly" => dt + chrono::Duration::days(7),
+        "weekdays" => {
+            let mut d = dt + chrono::Duration::days(1);
+            while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+                d += chrono::Duration::days(1);
+            }
+            d
+        }
+        _ => return None,
+    };
+    Some(next_dt.format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// Returns all unfired, incomplete reminders whose `due_at <= now` and atomically marks them `fired = 1`
+/// (or advances `due_at` for repeating reminders).
 pub fn take_due_reminders() -> Vec<ReminderItem> {
-    let Ok(conn) = open_conn() else {
+    let Ok(mut conn) = open_conn() else {
         return vec![];
     };
     let now_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let Ok(tx) = conn.transaction() else {
+        return vec![];
+    };
     let mut due = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = tx.prepare(
         "SELECT id, title, notes, category, due_at, repeat_rule, fired, completed, created_at
          FROM reminders
          WHERE completed = 0 AND fired = 0 AND due_at <= ?1
@@ -1535,8 +1614,16 @@ pub fn take_due_reminders() -> Vec<ReminderItem> {
     }
 
     for r in &due {
-        let _ = conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![r.id]);
+        if let Some(next_due) = next_repeating_due_at(&r.due_at, &r.repeat_rule) {
+            let _ = tx.execute(
+                "UPDATE reminders SET due_at = ?1, fired = 0 WHERE id = ?2",
+                params![next_due, r.id],
+            );
+        } else {
+            let _ = tx.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![r.id]);
+        }
     }
+    let _ = tx.commit();
     due
 }
 
@@ -1794,16 +1881,20 @@ pub fn recall_procedural_skills(domain_hint: &str, limit: usize) -> Vec<Procedur
         return Vec::new();
     };
     let low = domain_hint.trim().to_ascii_lowercase();
+    let escaped = low
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
     let mut out = Vec::new();
     if !low.is_empty() {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT domain_key, goal_pattern, action_hint, success_count
              FROM procedural_skills
-             WHERE ?1 LIKE '%' || domain_key || '%' OR domain_key LIKE '%' || ?1 || '%'
+             WHERE instr(?1, domain_key) > 0 OR domain_key LIKE '%' || ?2 || '%' ESCAPE '\\'
              ORDER BY success_count DESC, updated_at DESC
-             LIMIT ?2",
+             LIMIT ?3",
         ) {
-            if let Ok(rows) = stmt.query_map(params![low, limit as i64], |r| {
+            if let Ok(rows) = stmt.query_map(params![low, escaped, limit as i64], |r| {
                 Ok(ProceduralSkill {
                     domain_key: r.get(0)?,
                     goal_pattern: r.get(1)?,
@@ -2023,5 +2114,21 @@ mod tests {
             )
             .unwrap();
         assert!(avoid_hint.starts_with("Avoid repeating failed act_on_screen"));
+    }
+
+    #[test]
+    fn quotes_fts5_boolean_keywords_and_operators_safely() {
+        let q = build_fts5_or_query("NOT working --force OR timeout NEAR/2", 2, 10).unwrap();
+        assert!(q.contains("\"working\"*"));
+        assert!(q.contains("\"force\"*"));
+        assert!(q.contains("\"timeout\"*"));
+        assert!(!q.contains("--"));
+        // Verify SQLite FTS5 actually parses the generated MATCH query without error
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIRTUAL TABLE t_fts USING fts5(body); INSERT INTO t_fts VALUES ('timeout error');").unwrap();
+        let hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM t_fts WHERE t_fts MATCH ?1", params![q], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hits, 1);
     }
 }

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useId } from "react";
 import type { MascotState, OrbColorPreset } from "../types/rom";
 
 interface Props {
@@ -24,6 +24,10 @@ export const KiboPebbleSvg: React.FC<Props> = ({
   lookX = 0,
   lookY = 0,
 }) => {
+  const uid = useId().replace(/:/g, "");
+  const auraId = `kibo-aura-${uid}`;
+  const matteId = `kibo-matte-${uid}`;
+  const eyeId = `kibo-eye-${uid}`;
   const pal = PALETTES[orbColor] ?? PALETTES.cyan;
   const ex = (lookX * 5).toFixed(1);
   const ey = (lookY * 4).toFixed(1);
@@ -31,26 +35,26 @@ export const KiboPebbleSvg: React.FC<Props> = ({
   const isSpeak = state === "speaking" || state === "on_call";
 
   return (
-    <svg viewBox="0 0 220 220" className="w-full h-full">
+    <svg viewBox="0 0 220 220" className="w-full h-full" aria-hidden="true">
       <defs>
-        <radialGradient id="kibo-aura" cx="50%" cy="50%" r="50%">
+        <radialGradient id={auraId} cx="50%" cy="50%" r="50%">
           <stop offset="0%" stopColor={pal.halo} stopOpacity="0.62" />
           <stop offset="56%" stopColor={pal.halo} stopOpacity="0.24" />
           <stop offset="100%" stopColor={pal.halo} stopOpacity="0" />
         </radialGradient>
-        <linearGradient id="kibo-matte" x1="35%" y1="0%" x2="55%" y2="100%">
+        <linearGradient id={matteId} x1="35%" y1="0%" x2="55%" y2="100%">
           <stop offset="0%" stopColor={pal.crown} />
           <stop offset="52%" stopColor={pal.mid} />
           <stop offset="100%" stopColor={pal.base} />
         </linearGradient>
-        <linearGradient id="kibo-eye" x1="0%" y1="0%" x2="0%" y2="100%">
+        <linearGradient id={eyeId} x1="0%" y1="0%" x2="0%" y2="100%">
           <stop offset="0%" stopColor="#fff6de" />
           <stop offset="100%" stopColor="#e8cc9e" />
         </linearGradient>
       </defs>
 
       {/* Soft luminous ceramic radial halo */}
-      <circle cx="110" cy="108" r="98" fill="url(#kibo-aura)" />
+      <circle cx="110" cy="108" r="98" fill={`url(#${auraId})`} />
 
       {/* Delicate concentric studio acoustic rings */}
       <circle
@@ -87,7 +91,7 @@ export const KiboPebbleSvg: React.FC<Props> = ({
       {/* Sculpted matte stoneware ceramic pebble silhouette */}
       <path
         d="M 110 54 C 145 54, 168 74, 170 112 C 172 146, 150 162, 110 162 C 70 162, 48 146, 50 112 C 52 74, 75 54, 110 54 Z"
-        fill="url(#kibo-matte)"
+        fill={`url(#${matteId})`}
         stroke={pal.halo}
         strokeOpacity="0.16"
         strokeWidth="1.2"
@@ -109,14 +113,14 @@ export const KiboPebbleSvg: React.FC<Props> = ({
           <>
             <rect x="81" y="96" width="14" height="27" rx="7" fill="#14110f" opacity="0.38" />
             <rect x="125" y="96" width="14" height="27" rx="7" fill="#14110f" opacity="0.38" />
-            <rect x="81" y="94" width="14" height="27" rx="7" fill="url(#kibo-eye)" />
-            <rect x="125" y="94" width="14" height="27" rx="7" fill="url(#kibo-eye)" />
+            <rect x="81" y="94" width="14" height="27" rx="7" fill={`url(#${eyeId})`} />
+            <rect x="125" y="94" width="14" height="27" rx="7" fill={`url(#${eyeId})`} />
           </>
         )}
         {isSpeak && (
           <>
             <rect x="100" y="131" width="20" height="6" rx="3" fill="#14110f" opacity="0.34" />
-            <rect x="100" y="130" width="20" height="6" rx="3" fill="url(#kibo-eye)" opacity="0.95" />
+            <rect x="100" y="130" width="20" height="6" rx="3" fill={`url(#${eyeId})`} opacity="0.95" />
           </>
         )}
       </g>

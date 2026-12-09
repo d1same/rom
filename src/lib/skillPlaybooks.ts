@@ -120,39 +120,6 @@ const SKILL_PLAYBOOKS: SkillPlaybook[] = [
 ];
 
 /**
- * Synchronous matcher for built-in dynamic playbooks (up to 2).
- */
-export function selectSkillPlaybooks(
-  userText: string,
-  windowLabel = "",
-  activeSession?: ActiveSessionContext | null
-): string {
-  const haystack = [
-    userText,
-    windowLabel,
-    activeSession?.site ?? "",
-    activeSession?.targetApp ?? "",
-    activeSession?.query ?? "",
-  ]
-    .filter(Boolean)
-    .join(" | ");
-
-  if (!haystack.trim()) return "";
-
-  const matched: string[] = [];
-  for (const pb of SKILL_PLAYBOOKS) {
-    if (pb.trigger.test(haystack)) {
-      matched.push(`- ${pb.guidance}`);
-      if (matched.length >= 2) break;
-    }
-  }
-
-  return matched.length > 0
-    ? `<active_skill_playbooks>\n${matched.join("\n")}\n</active_skill_playbooks>`
-    : "";
-}
-
-/**
  * Unified skill resolver: merges relevant built-in dynamic playbooks with any user-dropped
  * `SKILL.md` / `.md` skills in `%APPDATA%\Rom\skills\` (safety-scanned & hot-reloaded in Rust).
  * Adds zero tokens when nothing matches.
@@ -163,8 +130,7 @@ export async function resolveActiveSkills(
   activeSession?: ActiveSessionContext | null
 ): Promise<string> {
   const lines: string[] = [];
-  const haystack = [
-    userText,
+  const sessionContext = [
     windowLabel,
     activeSession?.site ?? "",
     activeSession?.targetApp ?? "",
@@ -172,12 +138,13 @@ export async function resolveActiveSkills(
   ]
     .filter(Boolean)
     .join(" | ");
+  const haystack = [userText, sessionContext].filter(Boolean).join(" | ");
 
   if (!haystack.trim()) return "";
 
   // 1. User-dropped SKILL.md files take top priority (up to 2, already safety-scanned in Rust)
   try {
-    const customSkills = await matchUserSkills(userText, windowLabel);
+    const customSkills = await matchUserSkills(userText, sessionContext);
     for (const sk of customSkills.slice(0, 2)) {
       lines.push(`- USER SKILL (${sk.name}): ${sk.instructions}`);
     }

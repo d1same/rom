@@ -341,10 +341,26 @@ fn classify_notification_source(primary_id: &str, joined_lower: &str) -> (String
     }
 }
 
-/// Zero-MSIX Windows 11 notification catch-up: safely shadow-copies `wpndatabase.db` + `-wal`
-/// to %TEMP% (never locking WpnUserService) and parses new desktop notifications across ALL apps
-/// along with the originating Windows app identity so the user can view, read, open, or mark done.
-fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, String, String, String)> {
+fn file_stamp(p: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(p).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((mtime, meta.len()))
+}
+
+/// Zero-MSIX Windows 11 notification catch-up: skips copying `wpndatabase.db` when unchanged
+/// (eliminating SSD write amplification), shadow-copies only on change, and scrubs secrets/OTPs.
+fn poll_windows_notifications(
+    seen_ids: &mut HashSet<i64>,
+    last_wpn_stamp: &mut Option<(Option<(u64, u64)>, Option<(u64, u64)>)>,
+) -> Vec<(String, String, String, String)> {
+    use std::sync::OnceLock;
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+
     let mut results = Vec::new();
     let Some(local_app) = dirs::data_local_dir() else {
         return results;
@@ -357,6 +373,13 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
     if !src_db.exists() {
         return results;
     }
+
+    // Fast change-detection: avoid copying a 2–20 MB DB every 5s when no notification arrived!
+    let cur_stamp = (file_stamp(&src_db), file_stamp(&notif_dir.join("wpndatabase.db-wal")));
+    if last_wpn_stamp.as_ref() == Some(&cur_stamp) {
+        return results;
+    }
+    *last_wpn_stamp = Some(cur_stamp);
 
     let tmp_dir = security::private_cache_dir().join("wpn_shadow");
     let _ = fs::create_dir_all(&tmp_dir);
@@ -387,7 +410,7 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
                 .or_else(|_| conn.prepare(query_fallback));
 
             if let Ok(mut stmt) = stmt_res {
-                let tag_re = Regex::new(r"<text[^>]*>([^<]+)</text>").ok();
+                let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<text[^>]*>([^<]+)</text>").unwrap());
                 let initial_seed = seen_ids.is_empty();
 
                 if let Ok(rows) = stmt.query_map([], |r| {
@@ -402,25 +425,36 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
                         if seen_ids.contains(&id) {
                             continue;
                         }
+                        // Bound seen_ids memory over multi-week uptimes
+                        if seen_ids.len() > 2048 {
+                            if let Some(&min_id) = seen_ids.iter().min() {
+                                seen_ids.remove(&min_id);
+                            }
+                        }
                         seen_ids.insert(id);
                         if initial_seed {
                             continue; // Don't flood Inbox with old notifications on first boot
                         }
 
-                        // Never echo Rom's own notifications
-                        if primary_id.to_lowercase().contains("d1same.rom") {
+                        // Never echo Rom's own notifications or password-manager/authenticator alerts
+                        let pid_low = primary_id.to_lowercase();
+                        if pid_low.contains("d1same.rom")
+                            || pid_low.contains("bitwarden")
+                            || pid_low.contains("1password")
+                            || pid_low.contains("keepass")
+                            || pid_low.contains("authy")
+                            || pid_low.contains("authenticator")
+                        {
                             continue;
                         }
 
                         let xml = String::from_utf8_lossy(&bytes);
                         let mut texts = Vec::new();
-                        if let Some(ref re) = tag_re {
-                            for cap in re.captures_iter(&xml) {
-                                if let Some(m) = cap.get(1) {
-                                    let t = decode_xml_entities(m.as_str());
-                                    if !t.is_empty() {
-                                        texts.push(t);
-                                    }
+                        for cap in tag_re.captures_iter(&xml) {
+                            if let Some(m) = cap.get(1) {
+                                let t = decode_xml_entities(m.as_str());
+                                if !t.is_empty() {
+                                    texts.push(t);
                                 }
                             }
                         }
@@ -428,9 +462,9 @@ fn poll_windows_notifications(seen_ids: &mut HashSet<i64>) -> Vec<(String, Strin
                             continue;
                         }
 
-                        let title = texts[0].clone();
+                        let title = policy::redact_notification_text(&texts[0]);
                         let body = if texts.len() > 1 {
-                            texts[1..].join(" — ")
+                            policy::redact_notification_text(&texts[1..].join(" — "))
                         } else {
                             String::new()
                         };
@@ -493,20 +527,24 @@ pub fn spawn_background_observer(app: AppHandle) {
         let mut current_client: Option<String> = None;
         let mut current_ticket: Option<String> = None;
         let mut dwell_start = Instant::now();
-        let mut last_timeline_flush = Instant::now();
+        let mut unflushed_start = Instant::now();
         let mut rabbit_nudged_key = String::new();
         let mut reading_nudged_key = String::new();
+        let mut last_emitted_ctx_key = String::new();
+        let mut last_emitted_ctx_min: u64 = u64::MAX;
 
         let mut last_toast_poll = Instant::now();
         let mut seen_toast_ids: HashSet<i64> = HashSet::new();
+        let mut last_wpn_stamp: Option<(Option<(u64, u64)>, Option<(u64, u64)>)> = None;
         let mut last_recall_poll = Instant::now();
         let mut last_reminder_poll = Instant::now();
         let mut last_download_poll = Instant::now();
+        let mut last_teams_poll = Instant::now();
         let mut seen_downloads: HashSet<String> = HashSet::new();
         // Seed existing Downloads so we only notice newly downloaded files
         if let Some(dl_dir) = dirs::download_dir() {
             if let Ok(entries) = fs::read_dir(&dl_dir) {
-                for e in entries.flatten() {
+                for e in entries.flatten().take(1024) {
                     seen_downloads.insert(e.file_name().to_string_lossy().to_string());
                 }
             }
@@ -515,6 +553,7 @@ pub fn spawn_background_observer(app: AppHandle) {
         let mut prev_teams_in_call = false;
         let mut prev_teams_on_hold = false;
         let mut prev_active_caller: Option<String> = None;
+        let mut prev_held_callers: Vec<String> = Vec::new();
 
         loop {
             thread::sleep(Duration::from_millis(1500));
@@ -537,7 +576,10 @@ pub fn spawn_background_observer(app: AppHandle) {
 
             // 1. Active Window Focus, Dwell, Context-Switch Anchor & Auto-Timeline
             if let Some((app_name, title)) = get_foreground_window_info() {
-                if !app_name.eq_ignore_ascii_case("rom.exe") && !title.is_empty() {
+                if !app_name.eq_ignore_ascii_case("rom.exe")
+                    && !title.is_empty()
+                    && !policy::is_private_window(&app_name, &title)
+                {
                     let client = extract_client_name(&title, &known_clients);
                     let ticket = extract_ticket_id(&title);
                     let key = format!("{}::{}", app_name, ticket.as_deref().unwrap_or(&title));
@@ -545,15 +587,19 @@ pub fn spawn_background_observer(app: AppHandle) {
                     let is_reading = is_reading_heavy_window(&title);
 
                     if key != current_key {
-                        let elapsed = dwell_start.elapsed().as_secs();
-                        if !current_key.is_empty() && elapsed >= 20 {
+                        // Only flush the UNFLUSHED remainder so >60s sessions are NEVER double-counted!
+                        let unflushed_sec = unflushed_start.elapsed().as_secs();
+                        let total_dwell = dwell_start.elapsed().as_secs();
+                        if !current_key.is_empty() && unflushed_sec >= 15 {
                             let _ = db::record_timeline_chunk(
                                 &current_app,
                                 &current_title,
                                 current_client.as_deref(),
                                 current_ticket.as_deref(),
-                                elapsed,
+                                unflushed_sec,
                             );
+                        }
+                        if !current_key.is_empty() && total_dwell >= 20 {
                             // If leaving deep-work (Halo/RDP/Cordon) into Teams/Outlook, anchor it!
                             if is_deep_work_app(&current_app, &current_title) && (is_teams || app_name.to_lowercase().contains("outlook")) {
                                 let anchor = ContextAnchor {
@@ -576,7 +622,7 @@ pub fn spawn_background_observer(app: AppHandle) {
                         current_client = client.clone();
                         current_ticket = ticket.clone();
                         dwell_start = Instant::now();
-                        last_timeline_flush = Instant::now();
+                        unflushed_start = Instant::now();
 
                         // Record into Rom's rolling recent-activity ring buffer (last 8 windows)
                         let activity_item = RecentActivityItem {
@@ -592,15 +638,16 @@ pub fn spawn_background_observer(app: AppHandle) {
                             hist.truncate(8);
                             let _ = app.emit("rom://recent-activity", hist.clone());
                         }
-                    } else if last_timeline_flush.elapsed().as_secs() >= 60 {
+                    } else if unflushed_start.elapsed().as_secs() >= 60 {
+                        let chunk = unflushed_start.elapsed().as_secs();
                         let _ = db::record_timeline_chunk(
                             &current_app,
                             &current_title,
                             current_client.as_deref(),
                             current_ticket.as_deref(),
-                            60,
+                            chunk,
                         );
-                        last_timeline_flush = Instant::now();
+                        unflushed_start = Instant::now();
                     }
 
                     let dwell_sec = dwell_start.elapsed().as_secs();
@@ -616,7 +663,12 @@ pub fn spawn_background_observer(app: AppHandle) {
                     if let Ok(mut g) = app.state::<AppState>().active_context.lock() {
                         *g = Some(ctx.clone());
                     }
-                    let _ = app.emit("rom://active-context", ctx);
+                    let dwell_min = dwell_sec / 60;
+                    if last_emitted_ctx_key != current_key || last_emitted_ctx_min != dwell_min {
+                        last_emitted_ctx_key = current_key.clone();
+                        last_emitted_ctx_min = dwell_min;
+                        let _ = app.emit("rom://active-context", ctx);
+                    }
 
                     // Rabbit-Hole Brake nudge
                     if dwell_sec >= rabbit_min * 60 && rabbit_nudged_key != current_key {
@@ -650,21 +702,18 @@ pub fn spawn_background_observer(app: AppHandle) {
             // 2. Zero-MSIX Toast Notification Catch-Up (every 5s — fast, interactive & actionable!)
             if toast_enabled && last_toast_poll.elapsed().as_secs() >= 5 {
                 last_toast_poll = Instant::now();
-                let new_toasts = poll_windows_notifications(&mut seen_toast_ids);
+                let new_toasts = poll_windows_notifications(&mut seen_toast_ids, &mut last_wpn_stamp);
                 if !new_toasts.is_empty() {
                     let mut latest_cloud: Option<win32::ThoughtCloudPayload> = None;
+                    let mut latest_cloud_urgent = false;
                     for (title, body, src, app_hint) in new_toasts {
                         let joined_low = format!("{} {}", title, body).to_lowercase();
-                        let urgency = if joined_low.contains("urgent")
+                        let is_urgent = joined_low.contains("urgent")
                             || joined_low.contains("down")
                             || joined_low.contains("sla")
                             || joined_low.contains("critical")
-                            || joined_low.contains("missed call")
-                        {
-                            "urgent"
-                        } else {
-                            "normal"
-                        };
+                            || joined_low.contains("missed call");
+                        let urgency = if is_urgent { "urgent" } else { "normal" };
                         let detected_client = extract_client_name(&format!("{} {}", title, body), &known_clients);
                         let detected_ticket = extract_ticket_id(&format!("{} {}", title, body));
                         let saved = db::add_radar_item(
@@ -692,16 +741,19 @@ pub fn spawn_background_observer(app: AppHandle) {
                             "outlook_new" => "OUTLOOK NEW".to_string(),
                             other => other.to_uppercase(),
                         };
-                        latest_cloud = Some(win32::ThoughtCloudPayload {
-                            kind: "notification".to_string(),
-                            title: format!("{} · {}", display_src, title.chars().take(44).collect::<String>()),
-                            preview,
-                            full_text,
-                            radar_id,
-                            reminder_id: None,
-                            app_hint: Some(app_hint),
-                            source: Some(src),
-                        });
+                        if !latest_cloud_urgent || is_urgent {
+                            latest_cloud_urgent = is_urgent;
+                            latest_cloud = Some(win32::ThoughtCloudPayload {
+                                kind: "notification".to_string(),
+                                title: format!("{} · {}", display_src, title.chars().take(44).collect::<String>()),
+                                preview,
+                                full_text,
+                                radar_id,
+                                reminder_id: None,
+                                app_hint: Some(app_hint),
+                                source: Some(src),
+                            });
+                        }
                     }
                     let count = db::count_active_radar();
                     let in_sprint = app
@@ -726,12 +778,14 @@ pub fn spawn_background_observer(app: AppHandle) {
                 }
             }
 
-            // 3. Microsoft Teams Call & Hold-Switch State Machine
-            if teams_enabled {
+            // 3. Microsoft Teams Call & Hold-Switch State Machine (every 3s to reduce COM/process churn)
+            if teams_enabled && last_teams_poll.elapsed().as_secs() >= 3 {
+                last_teams_poll = Instant::now();
                 let teams = detect_teams_live_state();
                 let changed = teams.in_call != prev_teams_in_call
                     || teams.on_hold != prev_teams_on_hold
-                    || teams.active_caller != prev_active_caller;
+                    || teams.active_caller != prev_active_caller
+                    || teams.held_callers != prev_held_callers;
 
                 if changed {
                     if teams.in_call {
@@ -761,9 +815,12 @@ pub fn spawn_background_observer(app: AppHandle) {
                         let _ = app.emit("rom://mascot-state", new_anim);
                         tray::update_tray_visuals(&app);
                     } else if prev_teams_in_call {
-                        // Call ended -> mark open thread ended & restore idle (or focus sprint)
+                        // Call ended -> mark open & held threads ended & restore idle (or focus sprint)
                         if let Some(ref last_caller) = prev_active_caller {
                             let _ = db::upsert_call_thread(last_caller, false, "ended", None);
+                        }
+                        for held in &prev_held_callers {
+                            let _ = db::upsert_call_thread(held, false, "ended", None);
                         }
                         let restore = if app
                             .state::<AppState>()
@@ -785,6 +842,7 @@ pub fn spawn_background_observer(app: AppHandle) {
                     prev_teams_in_call = teams.in_call;
                     prev_teams_on_hold = teams.on_hold;
                     prev_active_caller = teams.active_caller;
+                    prev_held_callers = teams.held_callers;
                 }
             }
 
@@ -796,16 +854,25 @@ pub fn spawn_background_observer(app: AppHandle) {
                 && !policy::is_private_window(&current_app, &current_title)
             {
                 last_recall_poll = Instant::now();
-                if let Some(png_bytes) = win32::capture_foreground_window_png() {
-                    if let Ok(raw_text) = ocr::recognize_png_bytes(&png_bytes) {
-                        let safe_text = policy::redact_sensitive_text(&raw_text);
-                        let _ = db::record_screen_recall(
-                            &current_app,
-                            &current_title,
-                            current_client.as_deref(),
-                            &safe_text,
-                            recall_days,
-                        );
+                // Re-verify live foreground window right before capture to prevent Alt-Tab TOCTOU!
+                if let Some((live_app, live_title)) = get_foreground_window_info() {
+                    if !policy::is_private_window(&live_app, &live_title) {
+                        if let Some(png_bytes) = win32::capture_foreground_window_png() {
+                            let live_client = extract_client_name(&live_title, &known_clients);
+                            // Offload WinRT OCR so a slow OCR call never stalls the observer loop
+                            thread::spawn(move || {
+                                if let Ok(raw_text) = ocr::recognize_png_bytes(&png_bytes) {
+                                    let safe_text = policy::redact_sensitive_text(&raw_text);
+                                    let _ = db::record_screen_recall(
+                                        &live_app,
+                                        &live_title,
+                                        live_client.as_deref(),
+                                        &safe_text,
+                                        recall_days,
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
             }

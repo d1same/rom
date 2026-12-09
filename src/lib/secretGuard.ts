@@ -14,13 +14,18 @@ const SECRET_RULES: SecretRule[] = [
   },
   {
     kind: "Private Key Block",
-    regex: /-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----/g,
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g,
     replacement: "[REDACTED_PRIVATE_KEY]",
   },
   {
-    kind: "JWT / Bearer Token",
+    kind: "JWT Token",
     regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replacement: "[REDACTED_JWT]",
+  },
+  {
+    kind: "Bearer Auth Token",
+    regex: /\bBearer\s+[A-Za-z0-9._/+=-]{16,}/gi,
+    replacement: "Bearer [REDACTED_TOKEN]",
   },
   {
     kind: "AWS Access Key",
@@ -28,18 +33,23 @@ const SECRET_RULES: SecretRule[] = [
     replacement: "[REDACTED_AWS_KEY]",
   },
   {
+    kind: "Google / Gemini API Key",
+    regex: /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+    replacement: "[REDACTED_GOOGLE_KEY]",
+  },
+  {
     kind: "Azure / M365 Client Secret",
-    regex: /\b[A-Za-z0-9_~.-]{3,8}~[A-Za-z0-9_~.-]{25,45}\b/g,
+    regex: /(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3,8}~[A-Za-z0-9_~.-]{25,45}(?![A-Za-z0-9_~.-])/g,
     replacement: "[REDACTED_AZURE_SECRET]",
   },
   {
-    kind: "GitHub Personal Access Token",
-    regex: /\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/g,
+    kind: "GitHub Access Token",
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
     replacement: "[REDACTED_GITHUB_TOKEN]",
   },
   {
     kind: "API Secret Key",
-    regex: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\bsk[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{20,}\b/g,
     replacement: "[REDACTED_API_KEY]",
   },
   {
@@ -48,8 +58,18 @@ const SECRET_RULES: SecretRule[] = [
     replacement: "[REDACTED_SLACK_TOKEN]",
   },
   {
+    kind: "JSON / Quoted Credential",
+    regex: /(["']?(?:password|passwd|pwd|laps|secret|api[_-]?key|token)["']?\s*[:=]\s*)"([^"\r\n]{4,})"/gi,
+    replacement: '$1"[REDACTED_SECRET]"',
+  },
+  {
     kind: "Password / Credential Assignment",
-    regex: /((?:password|passwd|pwd|laps|secret|api[_-]?key|token)\s*[:=]\s*)(["']?)[^\s"';\r\n]{6,}\2/gi,
+    regex: /((?:password|passwd|pwd|laps|secret|api[_-]?key|token)\s*[:=]\s*)'([^'\r\n]{4,})'/gi,
+    replacement: "$1'[REDACTED_SECRET]'",
+  },
+  {
+    kind: "Password / Credential Assignment",
+    regex: /((?:password|passwd|pwd|laps|secret|api[_-]?key|token)\s*[:=]\s*)[^\s"'`,\r\n]{6,}/gi,
     replacement: "$1[REDACTED_SECRET]",
   },
 ];

@@ -205,6 +205,7 @@ fn ensure_warm_whisper_running(model_key: &str, language_mode: &str) -> Result<b
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed spawning warm whisper-server: {}", e))?;
+    crate::win32::assign_child_to_job_object(&child);
 
     *guard = Some(WarmWhisperDaemon {
         model_key: norm_key.clone(),
@@ -283,14 +284,25 @@ pub async fn transcribe_wav_via_warm_server(
     {
         use base64::Engine;
 
-        let (model_key, language_mode) = app
+        let (model_key, language_mode, known_clients) = app
             .state::<AppState>()
             .settings
             .lock()
-            .map(|s| (s.stt_whisper_model.clone(), s.stt_language.clone()))
-            .unwrap_or_else(|_| ("small-q5_1".to_string(), "auto".to_string()));
+            .map(|s| {
+                (
+                    s.stt_whisper_model.clone(),
+                    s.stt_language.clone(),
+                    s.known_clients.clone(),
+                )
+            })
+            .unwrap_or_else(|_| ("small-q5_1".to_string(), "auto".to_string(), vec![]));
 
-        if !ensure_warm_whisper_running(&model_key, &language_mode)? {
+        let mk_clone = model_key.clone();
+        let lm_clone = language_mode.clone();
+        let ready = tokio::task::spawn_blocking(move || ensure_warm_whisper_running(&mk_clone, &lm_clone))
+            .await
+            .map_err(|e| e.to_string())??;
+        if !ready {
             return Ok(None);
         }
 
@@ -311,7 +323,7 @@ pub async fn transcribe_wav_via_warm_server(
             .as_bytes(),
         );
         body.extend_from_slice(&raw);
-        let vocab_prompt = "Rom, Halo, HaloPSA, IT Glue, N-able, N-sight, N-central, RMM, Outlook, Teams, Amazon, Mac Mini, Best Buy, PowerShell, Active Directory, Intune, Entra, Jira, SharePoint, ConnectWise, NinjaOne, Excel, Chrome.";
+        let vocab_prompt = build_whisper_vocab_prompt(&known_clients);
         body.extend_from_slice(
             format!(
                 "\r\n--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{b}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n--{b}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{p}\r\n--{b}--\r\n",
@@ -808,8 +820,10 @@ fn capture_with_whisper(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+    static MIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = MIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let wav_path = security::private_cache_dir()
-        .join(format!("rom_ephemeral_mic_{}.wav", std::process::id()));
+        .join(format!("rom_ephemeral_mic_{}_{}.wav", std::process::id(), seq));
     let _ = fs::remove_file(&wav_path);
 
     // Record 5.5s crisp 16kHz 16-bit mono PCM via native Windows WinMM (zero external dependencies)
@@ -836,11 +850,12 @@ $outFile = $env:ROM_MIC_WAV
 [RomMci]::mciSendStringW("close $alias", $null, 0, [IntPtr]::Zero) | Out-Null
 "#;
 
-    let rec = Command::new("powershell.exe")
+    let mut rec_cmd = Command::new("powershell.exe");
+    rec_cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", rec_ps])
         .env("ROM_MIC_WAV", wav_path.to_string_lossy().to_string())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .creation_flags(CREATE_NO_WINDOW);
+    let rec = run_command_with_timeout(rec_cmd, Duration::from_secs(12))
         .map_err(|e| format!("Microphone capture failed: {}", e))?;
 
     if !rec.status.success() || !wav_path.exists() {
@@ -886,10 +901,9 @@ $outFile = $env:ROM_MIC_WAV
         }
     }
 
-    let out = Command::new(whisper_cli)
-        .args(&args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let mut wh_cmd = Command::new(whisper_cli);
+    wh_cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+    let out = run_command_with_timeout(wh_cmd, Duration::from_secs(14));
 
     // Zero-retention privacy: immediately delete the ephemeral mic clip!
     let _ = fs::remove_file(&wav_path);
@@ -916,12 +930,34 @@ $outFile = $env:ROM_MIC_WAV
     Ok(cleaned)
 }
 
-/// Helper that runs a child command with a hard timeout so local STT can never hang indefinitely.
+/// Sweeps any orphaned ephemeral `.wav` files left behind in `%APPDATA%\Rom\cache` after a crash.
+pub fn sweep_stale_cache_wavs() {
+    let cache = security::private_cache_dir();
+    for dir in [cache.clone(), cache.join("piper_wavs")] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Helper that runs a child command with a hard timeout AND drains stdout/stderr concurrently
+/// so Windows' 4 KB anonymous pipe buffer can NEVER deadlock verbose child processes!
 #[cfg(target_os = "windows")]
 fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    use std::io::Read;
     use std::process::Stdio;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -929,17 +965,45 @@ fn run_command_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let started = std::time::Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(Some(status)) => {
+                let stdout = out_reader.join().unwrap_or_default();
+                let stderr = err_reader.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
                     return Err("Local speech transcription timed out.".to_string());
                 }
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(25));
             }
             Err(e) => return Err(e.to_string()),
         }
