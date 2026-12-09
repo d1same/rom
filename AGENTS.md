@@ -11,8 +11,8 @@
 - Maintain [`FEATURES.md`](./FEATURES.md) as the living map of user-facing features and check adjacent features for regressions after every edit.
 
 ## 3. ONE-WAY vs. TWO-WAY DOORS
-- **Two-way doors** (reversible local edits, styling, drafts, prototypes, local tests, local `git commit`): Move fast and auto-verify.
-- **One-way doors** (pushing to remote / publishing live releases, deleting files/records, sending emails, billing/payments): **STOP and ask for explicit user approval first.** Archive instead of deleting whenever possible.
+- **Two-way doors** (reversible local edits, styling, drafts, prototypes, local tests, verified `git commit` and `git push`): Move fast and auto-verify.
+- **One-way doors** (deleting files/records, sending emails, billing/payments, destructive external changes): **STOP and ask for explicit user approval first.** Archive instead of deleting whenever possible.
 
 ## 4. CORRECTIONS BECOME AUTOMATED CHECKS
 - Do not write code comments making excuses for workarounds.
