@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+
+// Feed deterministic audio frames through the real live session. Only browser
+// devices, time and Tauri IPC are substituted. No microphone permission needed.
+export async function checkLiveVoice(loadTsModule) {
+  const saved = new Map();
+  const install = (name, value) => {
+    saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+  };
+  let now = 0;
+  let sampleRate = 48000;
+  let processor;
+  let track;
+  let suspended = false;
+  let playing = false;
+  let transcription = async () => "Yes";
+  const clips = [];
+  const states = [];
+  const transcripts = [];
+  const errors = [];
+  const queue = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const mediaDevices = {
+    async getUserMedia() {
+      const mic = { readyState: "live", stop() { this.readyState = "ended"; } };
+      track = mic;
+      return { getTracks: () => [mic], getAudioTracks: () => [mic] };
+    },
+  };
+  const node = () => ({ connect() {}, disconnect() {} });
+  class TestAudioContext {
+    state = suspended ? "suspended" : "running";
+    sampleRate = sampleRate;
+    createMediaStreamSource = node;
+    createGain = () => ({ ...node(), gain: { value: 1 } });
+    createScriptProcessor(frameSize) {
+      processor = { ...node(), frameSize };
+      return processor;
+    }
+    async close() { this.state = "closed"; }
+    async resume() { throw new Error("Audio access blocked"); }
+  }
+  const feed = (duration, volume = 0) => {
+    const frame = new Float32Array(processor.frameSize);
+    for (let i = 0; i < frame.length; i++) {
+      frame[i] = volume * Math.cos((2 * Math.PI * i * 220) / sampleRate);
+    }
+    const step = 1000 * frame.length / sampleRate;
+    for (let t = 0; t < duration; t += step) {
+      now += step;
+      processor.onaudioprocess({ inputBuffer: { getChannelData: () => frame } });
+    }
+  };
+  const bridge = {
+    emitAudioLevel: async () => {},
+    setMascotState: async () => {},
+    getVoiceStatus: async () => ({ isSpeaking: playing }),
+    logFrontendDiag: () => {},
+    transcribeWavBase64: async (wav) => {
+      clips.push(Buffer.from(wav, "base64"));
+      return transcription();
+    },
+  };
+
+  try {
+    install("performance", { now: () => now });
+    install("navigator", { mediaDevices });
+    install("AudioContext", TestAudioContext);
+    install("SpeechSynthesisUtterance", class {});
+    install("window", {
+      btoa,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      speechSynthesis: {
+        getVoices: () => [],
+        speak: (utterance) => queue.push(utterance),
+        cancel: () => {},
+        speaking: false,
+        pending: false,
+      },
+    });
+    const { LocalLiveVoiceSession, isStopVoiceRequest } = loadTsModule("src/lib/liveVoice.ts", { "./tauriApi": bridge });
+    assert.ok(isStopVoiceRequest("Hey, Rom, please stop listening."));
+    assert.ok(isStopVoiceRequest("Turn the mic off, please!"));
+    assert.ok(!isStopVoiceRequest("Don't stop listening."));
+    assert.ok(!isStopVoiceRequest("Why did you stop listening?"));
+    const session = new LocalLiveVoiceSession({
+      onStatusChange: (state) => states.push(state),
+      onUtterance: (text) => transcripts.push(text),
+      onError: (error) => errors.push(error),
+    });
+    await session.start();
+    await settle();
+
+    // A brief reply immediately after startup must not be lost to a phantom echo tail.
+    feed(170, 0.18);
+    feed(1000);
+    await settle();
+    assert.deepEqual(transcripts, ["Yes"]);
+    assert.equal(clips[0].toString("ascii", 0, 4), "RIFF");
+    assert.equal(clips[0].readUInt32LE(24), 16000);
+    assert.equal(clips[0].readUInt32LE(40), clips[0].length - 44);
+    assert.ok(clips[0].readInt16LE(44) > 4000, "first syllable should reach transcription");
+
+    feed(1, 0.4);
+    feed(1400);
+    session.setAssistantBusy(true);
+    feed(300, 0.2);
+    session.setAssistantBusy(false);
+    feed(1400);
+    assert.equal(clips.length, 1, "a tap or busy-time audio must not become a command");
+
+    playing = true;
+    session.setAssistantSpeaking(true);
+    now += 23000;
+    feed(100, 0.2);
+    await settle();
+    feed(350, 0.2);
+    feed(1400);
+    assert.equal(clips.length, 1, "a long spoken reply must stay gated");
+    playing = false;
+    now += 3000; // Simulate a missed idle event.
+    feed(100);
+    await settle();
+    feed(500, 0.2);
+    feed(1000);
+    assert.equal(clips.length, 1, "speaker echo after playback should stay gated");
+    feed(400, 0.2);
+    now += 1800; // WebView scheduling latency is not recorded silence.
+    feed(600);
+    feed(300, 0.1);
+    feed(1400);
+    await settle();
+    assert.equal(clips.length, 2);
+    assert.ok(clips[1].length > 2 * 32000, "both clauses should reach the same WAV");
+    assert.equal(states.at(-1), "listening");
+    session.stop();
+
+    sampleRate = 8000;
+    await session.start();
+    feed(800);
+    feed(15100, 0.16);
+    await settle();
+    const seconds = (clips[2].length - 44) / 32000;
+    assert.ok(seconds >= 15 && seconds <= 15.36, "Bluetooth speech should fit the full recognition window");
+    assert.equal(clips[2].readUInt32LE(24), 16000);
+    const lastSecond = clips[2].subarray(44 + 32000 * 14, 44 + 32000 * 15);
+    assert.ok(lastSecond.some((byte) => byte !== 0), "final phrase should still contain audio");
+
+    let finish;
+    transcription = () => new Promise((resolve) => { finish = resolve; });
+    feed(230, 0.2);
+    feed(1400);
+    session.stop();
+    await session.start();
+    finish("Open my calendar");
+    await settle();
+    assert.deepEqual(transcripts, ["Yes", "Yes", "Yes"], "stale transcripts must not trigger a new session");
+    track.onended();
+    assert.equal(states.at(-1), "off");
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /disconnected/i);
+
+    const pending = session.start();
+    session.stop();
+    await pending;
+    assert.equal(track.readyState, "ended", "stop should release a late permission grant");
+    assert.equal(states.at(-1), "off");
+
+    suspended = true;
+    await assert.rejects(session.start(), /Audio access blocked/);
+    assert.equal(track.readyState, "ended", "audio initialization failure must release the microphone");
+    assert.equal(states.at(-1), "off");
+
+    const { WindowsSpeechController } = loadTsModule("src/lib/windowsVoice.ts", { "./tauriApi": bridge });
+    const changes = [];
+    const voice = new WindowsSpeechController({ onSpeakingChange: (state) => changes.push(state) });
+    voice.speak({ text: "First sentence." });
+    voice.speak({ text: "Second sentence." });
+    window.speechSynthesis.speaking = true;
+    queue[0].onstart();
+    queue[0].onend();
+    queue[0].onerror();
+    assert.deepEqual(changes, [true], "the mic should stay gated between sentences");
+    queue[1].onstart();
+    queue[1].onend();
+    assert.equal(changes.at(-1), false, "final onend releases the mic even before WebView updates its flags");
+
+    const spoken = [];
+    let playingText = "";
+    const { StreamingSpeechBuffer } = loadTsModule("src/lib/speechStream.ts", {
+      "./tauriApi": {
+        speakTextQueued: async (text) => { spoken.push(text); playingText = text; },
+        stopSpeaking: async () => { playingText = ""; },
+      },
+    });
+    const speech = new StreamingSpeechBuffer();
+    speech.push("The total is $49.");
+    speech.push("99.\n``");
+    speech.push("`text\nSample code. More code.\n```\n");
+    const summary = "Here are the details " + "from this long report ".repeat(40) + "through the last entry.";
+    speech.push(summary);
+    speech.flush();
+    await settle();
+    assert.equal(spoken.join(" "), "The total is $49.99. " + summary);
+    assert.ok(spoken.every((s) => s.length <= 650), "speech chunks should fit the native limit");
+    const count = spoken.length;
+    speech.push("This sentence is no longer wanted. ");
+    speech.cancel();
+    speech.flush();
+    await settle();
+    assert.equal(spoken.length, count, "an interruption should discard speech awaiting IPC");
+    const newer = new StreamingSpeechBuffer();
+    newer.push("New reply.");
+    newer.flush();
+    await settle();
+    speech.cancel();
+    assert.equal(playingText, "New reply.", "late cancellation should leave newer playback alone");
+    console.log("  PASS  Live voice capture, local WAV, echo lock, interruptions, cleanup and playback recovery");
+  } finally {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+}

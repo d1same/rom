@@ -155,9 +155,12 @@ export class WindowsSpeechController {
     utt.rate = Math.max(0.75, Math.min(1.4, payload.speed || 1.0));
     utt.pitch = 1.0;
 
+    // WebView2 may still report synth.speaking inside onend. Track queued
+    // utterances ourselves so the last one reliably releases the mic.
+    let finished = false;
+    this.speakingCount += 1;
     utt.onstart = () => {
-      if (myGen !== this.uttGen) return;
-      this.speakingCount += 1;
+      if (myGen !== this.uttGen || finished) return;
       this.pulseEnergy = 0.72;
       this.onSpeakingChange?.(true);
       void setMascotState("speaking");
@@ -165,15 +168,16 @@ export class WindowsSpeechController {
     };
 
     utt.onboundary = () => {
-      if (myGen !== this.uttGen) return;
+      if (myGen !== this.uttGen || finished) return;
       // Trigger a natural voice-amplitude pulse on each spoken word!
       this.pulseEnergy = 0.62 + Math.random() * 0.32;
     };
 
     const finish = () => {
-      if (myGen !== this.uttGen) return;
+      if (myGen !== this.uttGen || finished) return;
+      finished = true;
       this.speakingCount = Math.max(0, this.speakingCount - 1);
-      if (this.speakingCount === 0 && !synth.speaking && !synth.pending) {
+      if (this.speakingCount === 0) {
         this.stopEnvelopeLoop();
         this.onSpeakingChange?.(false);
         void setMascotState("idle");
@@ -183,7 +187,11 @@ export class WindowsSpeechController {
     utt.onend = finish;
     utt.onerror = finish;
 
-    synth.speak(utt);
+    try {
+      synth.speak(utt);
+    } catch {
+      finish();
+    }
   }
 
   stop(): void {

@@ -120,7 +120,7 @@ pub fn is_blocked_target_window(app_name: &str, window_title: &str) -> bool {
         return true;
     }
     // Fail closed if elevated/PPL process prevented reading app_name while a title is present
-    if app_low.is_empty() && !title_low.is_empty() {
+    if app_low.is_empty() {
         return true;
     }
     if policy::is_private_window(app_name, window_title) {
@@ -219,182 +219,36 @@ pub fn validate_action_policy(
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn read_root_window_identity(hwnd: windows::Win32::Foundation::HWND) -> Option<(String, String)> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    };
-
-    if hwnd.0.is_null() {
-        return None;
-    }
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        let title = if len > 0 {
-            let mut buf = vec![0u16; (len + 1) as usize];
-            let copied = GetWindowTextW(hwnd, &mut buf);
-            String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string()
-        } else {
-            String::new()
-        };
-
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let mut app_name = String::new();
-        if pid != 0 {
-            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut path_buf = vec![0u16; 512];
-                let mut sz = path_buf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    proc_h,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(path_buf.as_mut_ptr()),
-                    &mut sz,
-                )
-                .is_ok()
-                {
-                    let full = String::from_utf16_lossy(&path_buf[..sz as usize]);
-                    app_name = std::path::Path::new(&full)
-                        .file_name()
-                        .map(|f| f.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                }
-                let _ = CloseHandle(proc_h);
-            }
-        }
-        Some((app_name, title))
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn live_target_window_at(
-    app: &AppHandle,
-    req: &DesktopActionRequest,
-) -> (Option<windows::Win32::Foundation::HWND>, String, String) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT,
-    };
-
-    let mut target_hwnd: Option<windows::Win32::Foundation::HWND> = None;
-
-    if let (Some(rx), Some(ry)) = (req.x, req.y) {
-        let (px, py) = resolve_screen_xy(app, rx, ry);
-        unsafe {
-            let raw = WindowFromPoint(POINT { x: px, y: py });
-            if !raw.0.is_null() {
-                let root = GetAncestor(raw, GA_ROOT);
-                let cand = if root.0.is_null() { raw } else { root };
-                if let Some((a, t)) = read_root_window_identity(cand) {
-                    // Do NOT skip rom.exe here — return it so validate_action_policy blocks self-clicking!
-                    return (Some(cand), a, t);
-                }
-            }
-        }
-    }
-
-    let fg = unsafe { GetForegroundWindow() };
-    if let Some((a, t)) = read_root_window_identity(fg) {
-        if !a.eq_ignore_ascii_case("rom.exe") {
-            target_hwnd = Some(fg);
-            return (target_hwnd, a, t);
-        }
-    }
-
-    // Fallback to last tracked work window from observer
-    let (active_app, active_title) = app
-        .state::<AppState>()
-        .active_context
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .map(|c| (c.app_name, c.window_title))
-        .unwrap_or_default();
-    (target_hwnd, active_app, active_title)
-}
-
-#[cfg(target_os = "windows")]
-fn ensure_window_focused(hwnd: windows::Win32::Foundation::HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow,
-        SW_RESTORE,
-    };
-    if hwnd.0.is_null() {
-        return;
-    }
-    unsafe {
-        if GetForegroundWindow() == hwnd {
-            return;
-        }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-    }
-    std::thread::sleep(std::time::Duration::from_millis(25));
-}
+mod target;
+pub use target::{preview as preview_desktop_action, TargetPreview};
 
 pub fn execute_desktop_action(
     app: &AppHandle,
     req: DesktopActionRequest,
+    expected_target: &str,
 ) -> Result<DesktopActionResult, String> {
-    let allow_actions = app
-        .state::<AppState>()
-        .settings
-        .lock()
-        .map(|s| s.allow_actions)
-        .unwrap_or(false);
-
-    #[cfg(target_os = "windows")]
-    let (target_hwnd, active_app, active_title) = live_target_window_at(app, &req);
-
-    #[cfg(not(target_os = "windows"))]
-    let (active_app, active_title) = app
-        .state::<AppState>()
-        .active_context
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .map(|c| (c.app_name, c.window_title))
-        .unwrap_or_default();
-
-    if let Err(err) = validate_action_policy(allow_actions, &req, &active_app, &active_title) {
-        diag::log_line(
-            "ACTION",
-            &format!(
-                "BLOCKED kind={} app='{}' title='{}' reason='{}'",
-                req.kind,
-                active_app,
-                active_title.chars().take(50).collect::<String>(),
-                err
-            ),
-        );
-        return Err(err);
-    }
-
     #[cfg(target_os = "windows")]
     {
-        let res = execute_windows_input(app, &req, target_hwnd);
-        match &res {
-            Ok(r) => diag::log_line(
-                "ACTION",
-                &format!("OK kind={} app='{}' msg='{}'", req.kind, active_app, r.message),
-            ),
-            Err(e) => diag::log_line(
-                "ACTION",
-                &format!("ERR kind={} app='{}' err='{}'", req.kind, active_app, e),
-            ),
+        let (hwnd, preview) = target::checked_target(app, &req)?;
+        if expected_target != preview.token {
+            return Err("The target window changed. Ask again to confirm the new target.".into());
         }
-        res
+        target::ensure_window_focused(hwnd);
+        let verify_focus = || {
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd {
+                Ok(())
+            } else {
+                Err("The target lost focus. Stopped desktop input.".to_string())
+            }
+        };
+        verify_focus()?;
+        let result = execute_windows_input(app, &req, verify_focus);
+        diag::log_line("ACTION", &format!("kind={} ok={}", req.kind, result.is_ok()));
+        result
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = (app, req, expected_target);
         Err("Desktop automation is supported on Windows 11.".to_string())
     }
 }
@@ -415,7 +269,7 @@ fn resolve_screen_xy(_app: &AppHandle, raw_x: f64, raw_y: f64) -> (i32, i32) {
 fn execute_windows_input(
     app: &AppHandle,
     req: &DesktopActionRequest,
-    target_hwnd: Option<windows::Win32::Foundation::HWND>,
+    verify_focus: impl Fn() -> Result<(), String>,
 ) -> Result<DesktopActionResult, String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -426,8 +280,19 @@ fn execute_windows_input(
     };
     use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
+    let input_failed = std::cell::Cell::new(false);
     let send_inputs = |inputs: &[INPUT]| unsafe {
-        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        if SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize != inputs.len() {
+            input_failed.set(true);
+        }
+    };
+
+    let check_input = || {
+        if input_failed.get() {
+            Err("Windows did not accept all of the requested input.".to_string())
+        } else {
+            Ok(())
+        }
     };
 
     let send_vk_combo = |vks: &[VIRTUAL_KEY]| {
@@ -458,27 +323,10 @@ fn execute_windows_input(
         send_inputs(&seq);
     };
 
-    // Atomic instant typing: uses clipboard Ctrl+V + restore for >= 16 chars or multiline text
-    // so full messages appear in ONE single flash (~50ms) instead of stuttering character-by-character.
-    let send_text_fast = |raw_text: &str| {
+    // Send Unicode directly. Replacing the clipboard would lose non-text formats
+    // and could overwrite a copy the user makes while typing is in flight.
+    let send_text_fast = |raw_text: &str| -> Result<(), String> {
         let normalized = raw_text.replace("\r\n", "\n");
-        let use_clipboard_paste = normalized.chars().count() >= 16 || normalized.contains('\n');
-        if use_clipboard_paste {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let prev = cb.get_text().ok();
-                if cb.set_text(normalized.clone()).is_ok() {
-                    std::thread::sleep(std::time::Duration::from_millis(12));
-                    send_vk_combo(&[VK_CONTROL, VIRTUAL_KEY(b'V' as u16)]);
-                    std::thread::sleep(std::time::Duration::from_millis(55));
-                    if let Some(old) = prev {
-                        let _ = cb.set_text(old);
-                    }
-                    return;
-                }
-            }
-        }
-
-        // Fast single-batch Unicode SendInput for short strings (zero chunk sleeps!)
         let mut batch: Vec<INPUT> = Vec::with_capacity(normalized.len() * 2 + 8);
         let flush_batch = |buf: &mut Vec<INPUT>| {
             if !buf.is_empty() {
@@ -490,6 +338,8 @@ fn execute_windows_input(
         for ch in normalized.chars() {
             if ch == '\n' {
                 flush_batch(&mut batch);
+                check_input()?;
+                verify_focus()?;
                 send_vk_combo(&[VK_SHIFT, VK_RETURN]);
                 std::thread::sleep(std::time::Duration::from_millis(8));
                 continue;
@@ -520,7 +370,9 @@ fn execute_windows_input(
                 });
             }
         }
+        verify_focus()?;
         flush_batch(&mut batch);
+        check_input()
     };
 
     match req.kind.as_str() {
@@ -561,12 +413,8 @@ fn execute_windows_input(
                 },
             );
 
-            if let Some(hwnd) = target_hwnd {
-                ensure_window_focused(hwnd);
-            }
-
             unsafe {
-                let _ = SetCursorPos(px, py);
+                SetCursorPos(px, py).map_err(|_| "Could not move the pointer.")?;
             }
             std::thread::sleep(std::time::Duration::from_millis(22));
 
@@ -601,27 +449,38 @@ fn execute_windows_input(
                 send_inputs(&up);
             };
 
+            verify_focus()?;
             click_once();
+            check_input()?;
             if req.kind == "double_click" {
                 std::thread::sleep(std::time::Duration::from_millis(45));
+                verify_focus()?;
                 click_once();
+                check_input()?;
             }
 
             if req.kind == "click_and_type" {
                 std::thread::sleep(std::time::Duration::from_millis(45));
+                verify_focus()?;
                 if req.clear_first.unwrap_or(false) {
                     send_vk_combo(&[VK_CONTROL, VIRTUAL_KEY(b'A' as u16)]);
                     std::thread::sleep(std::time::Duration::from_millis(15));
+                    check_input()?;
+                    verify_focus()?;
                     send_vk_combo(&[VK_BACK]);
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 let raw_text = req.text.as_deref().unwrap_or("");
                 if !raw_text.is_empty() {
-                    send_text_fast(raw_text);
+                    check_input()?;
+                    verify_focus()?;
+                    send_text_fast(raw_text)?;
                 }
                 if req.press_enter.unwrap_or(false) {
                     std::thread::sleep(std::time::Duration::from_millis(25));
+                    verify_focus()?;
                     send_vk_combo(&[VK_RETURN]);
+                    check_input()?;
                 }
                 return Ok(DesktopActionResult {
                     ok: true,
@@ -640,11 +499,8 @@ fn execute_windows_input(
             })
         }
         "type_text" => {
-            if let Some(hwnd) = target_hwnd {
-                ensure_window_focused(hwnd);
-            }
             let raw_text = req.text.as_deref().unwrap_or("");
-            send_text_fast(raw_text);
+            send_text_fast(raw_text)?;
 
             Ok(DesktopActionResult {
                 ok: true,
@@ -652,9 +508,6 @@ fn execute_windows_input(
             })
         }
         "press_key" => {
-            if let Some(hwnd) = target_hwnd {
-                ensure_window_focused(hwnd);
-            }
             let combo = req
                 .key_combo
                 .as_deref()
@@ -715,19 +568,17 @@ fn execute_windows_input(
                 });
             }
             send_inputs(&seq);
+            check_input()?;
             Ok(DesktopActionResult {
                 ok: true,
                 message: format!("Pressed {}.", combo.to_uppercase()),
             })
         }
         "scroll" => {
-            if let Some(hwnd) = target_hwnd {
-                ensure_window_focused(hwnd);
-            }
             if let (Some(rx), Some(ry)) = (req.x, req.y) {
                 let (px, py) = resolve_screen_xy(app, rx, ry);
                 unsafe {
-                    let _ = SetCursorPos(px, py);
+                    SetCursorPos(px, py).map_err(|_| "Could not move the pointer.")?;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(45));
             }
@@ -745,7 +596,9 @@ fn execute_windows_input(
                         },
                     },
                 }];
+                verify_focus()?;
                 send_inputs(&inp);
+                check_input()?;
                 if i + 1 < ticks {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }

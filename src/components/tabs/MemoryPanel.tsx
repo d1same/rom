@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Brain, Pin, Plus, Search, Trash2 } from "lucide-react";
-import type { MemoryCategory, MemoryEntry, MemoryStats } from "../../types/rom";
+import type { MemoryCategory, MemoryEntry, MemoryStats, RomSettings } from "../../types/rom";
 import {
   deleteMemory,
   getMemoryStats,
@@ -19,7 +19,107 @@ const CATEGORIES: { id: "all" | MemoryCategory; label: string }[] = [
   { id: "glossary", label: "Accent / Jargon" },
 ];
 
-export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ activeClient }) => {
+type MemoryOptions = Pick<RomSettings, "memoryEnabled" | "memoryAutoLearn">;
+
+interface MemoryControlsProps {
+  settings: MemoryOptions;
+  onSave: (changes: Partial<MemoryOptions>) => Promise<void>;
+}
+
+export function MemoryControls({ settings, onSave }: MemoryControlsProps) {
+  const { memoryEnabled, memoryAutoLearn } = settings;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function change(key: keyof MemoryOptions, value: boolean) {
+    setSaving(true);
+    setError(false);
+    try {
+      await onSave({ [key]: value });
+    } catch {
+      setError(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const options = [
+    {
+      key: "memoryEnabled",
+      label: "Use memory in chat and voice",
+      detail: "Recall saved preferences and save details when you ask Rom to remember them.",
+    },
+    {
+      key: "memoryAutoLearn",
+      label: "Learn automatically",
+      detail: "Keep voice history and learn from corrections and successful tasks. When idle, Rom can use your configured home server to find useful details in past conversations.",
+    },
+  ] as const;
+
+  return (
+    <section aria-labelledby="memory-heading" className="rom-panel p-3.5 space-y-3">
+      <div className="flex items-center gap-2">
+        <Brain aria-hidden="true" className="w-4 h-4 text-[var(--rom-accent)]" strokeWidth={1.75} />
+        <h2 id="memory-heading" className="text-xs font-semibold">Memory &amp; learning</h2>
+        <span
+          role="status"
+          style={{
+            background: memoryEnabled ? "var(--rom-accent-soft)" : "var(--rom-bg-input)",
+            color: memoryEnabled ? "var(--rom-accent)" : "var(--rom-text-sec)",
+          }}
+          className="ml-auto rounded px-2 py-0.5 text-[10px] font-medium"
+        >
+          {saving ? "Saving…" : !memoryEnabled ? "Paused" : memoryAutoLearn ? "Automatic" : "On request"}
+        </span>
+      </div>
+      {options.map(({ key, label, detail }) => {
+        const paused = key === "memoryAutoLearn" && !memoryEnabled;
+        return (
+          <label
+            key={key}
+            className={`flex items-center justify-between gap-4 ${paused ? "cursor-not-allowed" : "cursor-pointer"}`}
+          >
+            <span>
+              <span className="block text-[11px] font-medium">{label}</span>
+              <span id={`${key}-detail`} className="block text-[11px] text-[var(--rom-text-sec)]">
+                {detail}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={label}
+              aria-describedby={`${key}-detail`}
+              checked={!paused && settings[key]}
+              disabled={saving || paused}
+              onChange={(event) => void change(key, event.target.checked)}
+              className="h-[18px] w-8 shrink-0 cursor-pointer appearance-none rounded-full bg-[var(--rom-text-muted)] p-0.5 transition-colors checked:bg-[var(--rom-accent)] after:block after:h-3.5 after:w-3.5 after:rounded-full after:bg-[var(--rom-bg-panel)] after:transition-transform checked:after:translate-x-3.5 disabled:cursor-not-allowed disabled:opacity-50 forced-colors:appearance-auto"
+            />
+          </label>
+        );
+      })}
+      <p className="rounded bg-[var(--rom-bg-input)] px-2.5 py-2 text-[11px] text-[var(--rom-text-sec)]">
+        {!memoryEnabled
+          ? `Your saved memories are still available below.${memoryAutoLearn ? " Automatic learning will resume when you turn memory back on." : ""}`
+          : memoryAutoLearn
+            ? "Try saying “I prefer short answers” or “I prefer detailed answers” to change how Rom replies."
+            : "To save a preference, say “Remember that I prefer short answers.”"}
+      </p>
+      {error && (
+        <p role="alert" className="text-[11px] text-[var(--rom-danger)]">
+          Rom couldn’t save the memory setting. Try again.
+        </p>
+      )}
+    </section>
+  );
+}
+
+interface MemoryPanelProps {
+  activeClient?: string | null;
+  memoryEnabled: boolean;
+}
+
+export const MemoryPanel: React.FC<MemoryPanelProps> = ({ activeClient, memoryEnabled }) => {
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [query, setQuery] = useState("");
@@ -93,14 +193,16 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
           <div className="min-w-0">
             <div className="font-semibold text-[var(--rom-text)]">Rom Long-Term Memory</div>
             <div className="text-[10px] text-[var(--rom-text-muted)]">
-              Automatically recalls relevant preferences, client setups & jargon every time you ask
+              {memoryEnabled
+                ? "Rom can use relevant preferences, client details and terms in replies."
+                : "Recall is off. You can still add and manage saved entries here."}
             </div>
           </div>
         </div>
         {stats && (
           <div className="text-right shrink-0 font-mono text-[10px]">
             <div style={{ color: "var(--rom-accent)" }} className="font-bold">
-              {stats.totalMemories} learned
+              {stats.totalMemories} saved
             </div>
             <div style={{ color: "var(--rom-text-muted)" }}>{stats.totalRecalls} recalls</div>
           </div>
@@ -181,6 +283,7 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
           />
           <input
             type="text"
+            aria-label="Search saved memories"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search Rom's memory..."
@@ -213,9 +316,11 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
       <div className="space-y-1.5">
         {memories.length === 0 ? (
           <div className="rom-panel p-3 text-center text-[11px] text-[var(--rom-text-muted)]">
-            No memories yet. Tell Rom{" "}
-            <strong className="text-[var(--rom-text)]">"remember that ..."</strong> in Chat or
-            teach a fact above — Rom gets smarter every day!
+            {query || catFilter !== "all"
+              ? "No saved memories match these filters."
+              : memoryEnabled
+                ? "Add a memory above or say “Remember that…” in chat or voice."
+                : "No saved memories yet. Add one above to use when memory is on."}
           </div>
         ) : (
           memories.map((m) => (
@@ -246,7 +351,7 @@ export const MemoryPanel: React.FC<{ activeClient?: string | null }> = ({ active
                   <button
                     type="button"
                     aria-label={m.pinned ? "Unpin memory" : "Pin memory"}
-                    title={m.pinned ? "Unpin (normal recall)" : "Pin (always recall on every chat)"}
+                    title={m.pinned ? "Unpin memory" : "Pin for priority when memory is on"}
                     onClick={async () => {
                       await togglePinMemory(m.id, !m.pinned);
                       await refresh();

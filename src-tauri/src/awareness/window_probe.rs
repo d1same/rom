@@ -1,0 +1,178 @@
+//! Use the same window geometry and privacy rules for foreground, monitor and region captures.
+
+use crate::{policy, uia, win32::CaptureError};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowDisplayAffinity, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WDA_EXCLUDEFROMCAPTURE,
+};
+
+pub(crate) fn identity(hwnd: HWND) -> (String, String) {
+    let title = unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..n as usize])
+            .trim()
+            .to_string()
+    };
+    (uia::process_name_for_hwnd(hwnd), title)
+}
+
+/// GetWindowRect includes invisible resize handles. A maximized window must not
+/// extend the capture into the private window on the neighboring display.
+pub(crate) fn bounds(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        if IsZoomed(hwnd).as_bool() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(mon, &mut info).as_bool() {
+                rect.left = rect.left.max(info.rcMonitor.left);
+                rect.top = rect.top.max(info.rcMonitor.top);
+                rect.right = rect.right.min(info.rcMonitor.right);
+                rect.bottom = rect.bottom.min(info.rcMonitor.bottom);
+            }
+        }
+        (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+    }
+}
+
+fn overlaps(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn blocked(app: &str, title: &str) -> bool {
+    app.is_empty() || policy::is_private_window(app, title)
+}
+
+/// Inspect all overlapping non-minimized windows, even untitled and tiny prompts.
+/// The first public title is never sufficient proof that an area is safe.
+pub(crate) fn capture_masks(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<Vec<RECT>, CaptureError> {
+    struct Probe {
+        area: RECT,
+        masks: Vec<RECT>,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let Some(r) = bounds(hwnd) else {
+            return BOOL(1);
+        };
+        let probe = &mut *(data.0 as *mut Probe);
+        if !overlaps(&probe.area, &r) {
+            return BOOL(1);
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            // With screen-share stealth turned off, Rom's HUD could otherwise detect
+            // its own watch instructions or pass the chat history to screen OCR.
+            let mut affinity = 0;
+            if GetWindowDisplayAffinity(hwnd, &mut affinity).is_err()
+                || affinity != WDA_EXCLUDEFROMCAPTURE.0
+            {
+                probe.masks.push(r);
+            }
+            return BOOL(1);
+        }
+        let (app, title) = identity(hwnd);
+        BOOL::from(!blocked(&app, &title))
+    }
+
+    let area = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width),
+        bottom: y.saturating_add(height),
+    };
+    let mut probe = Probe {
+        area,
+        masks: Vec::new(),
+    };
+    // EnumWindows also returns failure when the callback stops at a protected window.
+    unsafe { EnumWindows(Some(visit), LPARAM(&mut probe as *mut _ as isize)) }
+        .map_err(|_| CaptureError::Privacy)?;
+    Ok(probe.masks)
+}
+
+pub(crate) fn mask_window(image: &mut image::RgbaImage, x: i32, y: i32, window: RECT) {
+    let rel_x = |v: i32| v.saturating_sub(x).clamp(0, image.width() as i32) as u32;
+    let rel_y = |v: i32| v.saturating_sub(y).clamp(0, image.height() as i32) as u32;
+    let (left, right) = (rel_x(window.left), rel_x(window.right));
+    let (top, bottom) = (rel_y(window.top), rel_y(window.bottom));
+    for row in top..bottom {
+        for col in left..right {
+            image.put_pixel(col, row, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_displays_do_not_overlap_but_a_straddling_crop_does() {
+        let private = RECT {
+            left: -1920,
+            top: -180,
+            right: 0,
+            bottom: 900,
+        };
+        let public = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(!overlaps(&public, &private));
+        assert!(overlaps(&RECT { left: -1, ..public }, &private));
+        assert!(!overlaps(
+            &RECT {
+                left: -1,
+                top: 900,
+                ..public
+            },
+            &private
+        ));
+    }
+
+    #[test]
+    fn untitled_private_and_unreadable_processes_block_captures() {
+        assert!(blocked("Bitwarden.exe", ""));
+        assert!(blocked("chrome.exe", "Incognito"));
+        assert!(blocked("", "Unknown"));
+        assert!(!blocked("notepad.exe", "Schedule"));
+    }
+
+    #[test]
+    fn mask_only_hides_the_overlapping_part_of_rom_on_the_second_screen() {
+        let mut image = image::RgbaImage::from_pixel(10, 10, image::Rgba([255; 4]));
+        let hud = RECT {
+            left: -4,
+            top: -4,
+            right: 20,
+            bottom: 20,
+        };
+        mask_window(&mut image, -10, -10, hud);
+        assert_eq!(image.get_pixel(6, 6).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(9, 9).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(5, 6).0, [255; 4]);
+        assert_eq!(image.get_pixel(6, 5).0, [255; 4]);
+    }
+}

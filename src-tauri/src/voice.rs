@@ -142,15 +142,15 @@ pub fn get_status(app: &AppHandle) -> VoiceStatus {
         .lock()
         .map(|s| (s.voice_backend.clone(), s.voice_preset.clone()))
         .unwrap_or_else(|_| ("neural_piper".to_string(), "alan".to_string()));
-    let is_speaking = state.is_speaking.load(Ordering::Relaxed);
+    // WebView speech is driven by the mascot window. The HUD has a separate
+    // WebView and cannot observe its speechSynthesis queue directly.
+    let is_speaking = state.is_speaking.load(Ordering::Relaxed)
+        || (backend == "windows_native"
+            && state.mascot_state.lock().is_ok_and(|m| *m == "speaking"));
     let neural_ready = is_neural_voice_ready(&preset);
 
     VoiceStatus {
-        backend: if neural_ready {
-            "neural_piper".to_string()
-        } else {
-            backend
-        },
+        backend,
         neural_installed: neural_ready,
         active_voice: normalize_voice_id(&preset).to_string(),
         downloading: voice_dl_lock().load(Ordering::Relaxed),
@@ -427,11 +427,23 @@ fn stop_win32_playsound() {
     }
 }
 
-pub fn stop_speaking(app: &AppHandle) {
+fn cancel_pending_speech() {
+    let mut queue = speech_queue().lock().unwrap_or_else(|err| err.into_inner());
     speech_generation().fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut q) = speech_queue().lock() {
-        q.clear();
+    queue.clear();
+}
+
+fn dequeue_speech(expected: Option<u64>) -> Option<(String, u64)> {
+    let mut queue = speech_queue().lock().ok()?;
+    let generation = speech_generation().load(Ordering::SeqCst);
+    if expected.is_some_and(|prior| prior != generation) {
+        return None;
     }
+    queue.pop_front().map(|text| (text, generation))
+}
+
+pub fn stop_speaking(app: &AppHandle) {
+    cancel_pending_speech();
     let _ = app.emit("rom://windows-speak-stop", true);
     #[cfg(target_os = "windows")]
     stop_win32_playsound();
@@ -866,6 +878,10 @@ fn play_wav_native_synced(app: &AppHandle, ready: ReadyPiperWav, gen_before: u64
         .chain(std::iter::once(0))
         .collect();
 
+    if speech_generation().load(Ordering::SeqCst) != gen_before {
+        let _ = fs::remove_file(&ready.wav_path);
+        return;
+    }
     let started_ok = unsafe {
         PlaySoundW(
             PCWSTR(wide.as_ptr()),
@@ -957,6 +973,40 @@ fn play_sapi_fallback(app: &AppHandle, clean: &str, speed: f32) {
     let _ = (app, clean, speed);
 }
 
+#[cfg(target_os = "windows")]
+struct PrefetchedSpeech {
+    generation: u64,
+    handle: std::thread::JoinHandle<Result<ReadyPiperWav, String>>,
+}
+
+#[cfg(target_os = "windows")]
+fn prefetch_speech(app: &AppHandle, generation: u64) -> Option<PrefetchedSpeech> {
+    // Leave the sentence queued until synthesis succeeds. On failure the
+    // normal worker can retry it and use SAPI instead of losing the sentence.
+    let text = {
+        let queue = speech_queue().lock().ok()?;
+        if speech_generation().load(Ordering::SeqCst) != generation {
+            return None;
+        }
+        queue.front()?.clone()
+    };
+    let (speed, preset) = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .ok()
+        .map(|s| (s.voice_speed, s.voice_preset.clone()))?;
+    let exe = find_piper_exe()?;
+    let (model, config) = neural_voice_paths(&preset);
+    if !model.is_file() || !config.is_file() {
+        return None;
+    }
+    let handle = std::thread::spawn(move || {
+        synthesize_piper_wav(&exe, &model, &config, &preset, &text, speed)
+    });
+    Some(PrefetchedSpeech { generation, handle })
+}
+
 fn ensure_speech_worker(app: AppHandle) {
     if speech_worker_active()
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -967,40 +1017,18 @@ fn ensure_speech_worker(app: AppHandle) {
 
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
-        let mut prefetched: Option<(u64, std::thread::JoinHandle<Result<ReadyPiperWav, String>>)> = None;
+        let mut prefetched: Option<PrefetchedSpeech> = None;
 
         loop {
             let gen_now = speech_generation().load(Ordering::SeqCst);
 
             // Check if we already prefetched the next sentence in parallel during the previous sentence!
             #[cfg(target_os = "windows")]
-            if let Some((p_gen, handle)) = prefetched.take() {
+            if let Some(PrefetchedSpeech { generation: p_gen, handle }) = prefetched.take() {
                 if p_gen == gen_now {
                     if let Ok(Ok(ready_wav)) = handle.join() {
-                        if speech_generation().load(Ordering::SeqCst) == p_gen {
-                            // Kick off prefetch of the NEXT queued sentence in parallel before playing!
-                            let next_queued = speech_queue().lock().ok().and_then(|mut q| q.pop_front());
-                            if let Some(next_txt) = next_queued {
-                                let (spd, pst) = app
-                                    .state::<AppState>()
-                                    .settings
-                                    .lock()
-                                    .map(|s| (s.voice_speed, s.voice_preset.clone()))
-                                    .unwrap_or_else(|_| (1.0, "ryan".to_string()));
-                                if let Some(pe) = find_piper_exe() {
-                                    let (op, cp) = neural_voice_paths(&pst);
-                                    if op.is_file() && cp.is_file() {
-                                        let h = std::thread::spawn(move || {
-                                            synthesize_piper_wav(&pe, &op, &cp, &pst, &next_txt, spd)
-                                        });
-                                        prefetched = Some((p_gen, h));
-                                    } else if let Ok(mut q) = speech_queue().lock() {
-                                        q.push_front(next_txt);
-                                    }
-                                } else if let Ok(mut q) = speech_queue().lock() {
-                                    q.push_front(next_txt);
-                                }
-                            }
+                        if dequeue_speech(Some(p_gen)).is_some() {
+                            prefetched = prefetch_speech(&app, p_gen);
                             play_wav_native_synced(&app, ready_wav, p_gen);
                             continue;
                         } else {
@@ -1017,8 +1045,10 @@ fn ensure_speech_worker(app: AppHandle) {
                 }
             }
 
-            let next_item = speech_queue().lock().ok().and_then(|mut q| q.pop_front());
-            let Some(clean) = next_item else {
+            let Some((clean, gen_before)) = dequeue_speech(None) else {
+                // Publish idle while we still own the worker. Otherwise a new
+                // worker can start playback before this one unmutes the mic.
+                finish_speaking(&app);
                 speech_worker_active().store(false, Ordering::SeqCst);
                 let has_more = speech_queue()
                     .lock()
@@ -1031,11 +1061,9 @@ fn ensure_speech_worker(app: AppHandle) {
                 {
                     continue;
                 }
-                finish_speaking(&app);
                 break;
             };
 
-            let gen_before = speech_generation().load(Ordering::SeqCst);
             let (speed, preset) = {
                 let state = app.state::<AppState>();
                 state
@@ -1070,19 +1098,7 @@ fn ensure_speech_worker(app: AppHandle) {
                             speed,
                         ) {
                             if speech_generation().load(Ordering::SeqCst) == gen_before {
-                                // Pipeline: start synthesizing the NEXT sentence while this one plays!
-                                if let Some(next_txt) =
-                                    speech_queue().lock().ok().and_then(|mut q| q.pop_front())
-                                {
-                                    let pe = piper_exe.clone();
-                                    let op = onnx_path.clone();
-                                    let cp = cfg_path.clone();
-                                    let pst = preset.clone();
-                                    let h = std::thread::spawn(move || {
-                                        synthesize_piper_wav(&pe, &op, &cp, &pst, &next_txt, speed)
-                                    });
-                                    prefetched = Some((gen_before, h));
-                                }
+                                prefetched = prefetch_speech(&app, gen_before);
                                 play_wav_native_synced(&app, ready_wav, gen_before);
                                 played_piper = true;
                             } else {
@@ -1247,4 +1263,24 @@ fn strip_markdown_for_speech(input: &str) -> String {
         }
     }
     out.chars().take(650).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_prefetch_cannot_consume_the_next_reply() {
+        speech_queue()
+            .lock()
+            .unwrap()
+            .extend([String::from("Start."), String::from("Old follow-up.")]);
+        let (first, generation) = dequeue_speech(None).unwrap();
+        assert_eq!(first, "Start.");
+        cancel_pending_speech();
+        speech_queue().lock().unwrap().push_back("New reply.".into());
+        assert!(dequeue_speech(Some(generation)).is_none());
+        assert_eq!(dequeue_speech(None).unwrap().0, "New reply.");
+        assert!(dequeue_speech(None).is_none());
+    }
 }

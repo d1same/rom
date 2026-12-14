@@ -14,6 +14,7 @@ import {
   Mic,
   Minimize2,
   Monitor,
+  PanelsTopLeft,
   Radio,
   Send,
   Sparkles,
@@ -40,12 +41,12 @@ import {
   askOllamaStream,
   captureActiveWorkWindow,
   captureVoiceBrainDump,
+  claimMicrophone,
   clearClipboardNow,
   clearScreenOverlay,
   controlTeamsCall,
   copyToClipboard,
   createClassicOutlookDraft,
-  executeDesktopAction,
   fetchWebSnippet,
   focusWindowBeacon,
   getSecondBrainContext,
@@ -79,6 +80,7 @@ import {
   setMascotState,
   showScreenOverlay,
   speakText,
+  stopSpeaking,
   triggerMascotTrick,
   webSearch,
 } from "../../lib/tauriApi";
@@ -97,7 +99,7 @@ import { resolveActiveSkills } from "../../lib/skillPlaybooks";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 import { RichMessage } from "../ui/RichMessage";
-import { LocalLiveVoiceSession } from "../../lib/liveVoice";
+import { isStopVoiceRequest, LocalLiveVoiceSession } from "../../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../../lib/speechStream";
 import {
   type ActiveSessionContext,
@@ -112,9 +114,16 @@ import {
   formatDesktopAwarenessContext,
   locateVisualTargetWithAI,
   parseDirectSiteSearch,
+  readDisplays,
   runDesktopAgentTask,
   selectAwarenessImages,
 } from "../../lib/jarvisBrain";
+
+import { combineTyping, isApproval, performAction } from "../../lib/assistant/confirmation";
+import { appQuestion } from "../../lib/assistant/voiceRoutes";
+import { useAssistantSession } from "../../lib/assistant/useAssistantSession";
+import { learnReplyStyle, parseStylePreference, replyStylePrompt } from "../../lib/assistant/preferences";
+import { monitorHint, parseWatch } from "../../lib/assistant/screens";
 
 export type ChatMode = "ask" | "fix" | "shrink" | "reply";
 
@@ -137,6 +146,7 @@ interface ChatMessage {
   role: "user" | "rom";
   text: string;
   statusNote?: string;
+  localOnly?: boolean;
   imageBase64?: string;
   imageLabel?: string;
   webResults?: WebSearchResult[];
@@ -153,9 +163,6 @@ interface ChatMessage {
   wrongClientWarn?: { activeClient: string; mismatchedClient: string } | null;
   savedToMemory?: boolean;
   openedInOutlook?: boolean;
-  pendingAction?: DesktopActionRequest;
-  pendingThenType?: string;
-  actionStatus?: "pending" | "done" | "cancelled";
 }
 
 interface Props {
@@ -298,6 +305,7 @@ export const ChatTab: React.FC<Props> = ({
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const followBottomRef = useRef(true);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [input, setInput] = useState("");
@@ -311,7 +319,7 @@ export const ChatTab: React.FC<Props> = ({
   const streamGenRef = useRef(0);
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
-  const [liveVoiceStatus, setLiveVoiceStatus] = useState<"off" | "listening" | "capturing" | "transcribing">("off");
+  const [liveVoiceStatus, setLiveVoiceStatus] = useState<"off" | "starting" | "listening" | "capturing" | "transcribing">("off");
   const liveSessionRef = useRef<LocalLiveVoiceSession | null>(null);
   const liveAutoSpeakRef = useRef(false);
   const cancelAgentRef = useRef(false);
@@ -337,53 +345,117 @@ export const ChatTab: React.FC<Props> = ({
     onExpandedChange(needsExpand, messages.length);
   }, [messages.length, attachedImage, blackFrameWarning, listening, onExpandedChange]);
 
+  const say = useCallback((text: string) => {
+    const session = liveSessionRef.current;
+    if (!session || !liveAutoSpeakRef.current) return;
+    session.setAssistantSpeaking(true);
+    void speakText(text).catch(() => "disabled").then((status) => {
+      if (["disabled", "muted_on_call", "empty", "preview"].includes(status)) session.setAssistantSpeaking(false);
+    });
+  }, []);
+  const [watchResult, setWatchResult] = useState<string | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const { confirmation, proposal, watch, watchPhrase, taskControls } = useAssistantSession(settings, (message) => {
+    setMessages((prev) => [...prev, { id: "watch-" + Date.now(), role: "rom", text: message, localOnly: true }]);
+    if (liveSessionRef.current) setWatchResult(message);
+  });
   useEffect(() => {
+    if (!watchResult || busy || playing || proposal || liveVoiceStatus !== "listening") return;
+    setWatchResult(null);
+    say(watchResult);
+  }, [watchResult, busy, playing, proposal, liveVoiceStatus, say]);
+
+  const endLiveVoice = useCallback((reason: "stop" | "disconnected" | "unmount") => {
+    const session = liveSessionRef.current;
+    liveSessionRef.current = null;
+    streamGenRef.current += 1;
+    cancelAgentRef.current = true;
+    confirmation.cancel();
+    watch.stop();
+    const speech = activeSpeechBufRef.current;
+    activeSpeechBufRef.current = null;
+    liveAutoSpeakRef.current = false;
+    if (reason !== "disconnected") session?.stop();
+    if (!speech?.cancel() && session) void stopSpeaking().catch(() => {});
+    if (reason !== "unmount") {
+      setWatchResult(null);
+      setPlaying(false);
+      busyRef.current = false;
+      setBusy(false);
+      setStreamingMsgId(null);
+      setLiveVoiceStatus("off");
+      void setMascotState("idle");
+    }
+  }, [confirmation, watch]);
+
+  useEffect(() => {
+    let disposed = false;
     const unlisten = onRomEvent<string>("rom://mascot-state", (st) => {
-      liveSessionRef.current?.setAssistantSpeaking(st === "speaking");
+      if (!disposed && (st === "idle" || st === "speaking")) {
+        setPlaying(st === "speaking");
+        liveSessionRef.current?.setAssistantSpeaking(st === "speaking");
+      }
+    });
+    const release = onRomEvent<void>("rom://release-microphone", () => {
+      if (!disposed && liveSessionRef.current) endLiveVoice("stop");
     });
     return () => {
+      disposed = true;
       void unlisten.then((u) => u());
-      liveSessionRef.current?.stop();
-      liveSessionRef.current = null;
+      void release.then((u) => u());
+      endLiveVoice("unmount");
     };
-  }, []);
+  }, [endLiveVoice]);
 
   const toggleLiveVoice = async () => {
     if (liveSessionRef.current) {
-      cancelAgentRef.current = true;
-      liveSessionRef.current.stop();
-      liveSessionRef.current = null;
-      liveAutoSpeakRef.current = false;
-      setLiveVoiceStatus("off");
-      void setMascotState("idle");
+      endLiveVoice("stop");
       return;
     }
+    if (listening || busyRef.current) return;
     const session = new LocalLiveVoiceSession({
       onStatusChange: (st) => {
+        if (liveSessionRef.current !== session) return;
+        if (st === "off") {
+          endLiveVoice("disconnected");
+          return;
+        }
         setLiveVoiceStatus(st);
         if (st === "transcribing") void setMascotState("thinking");
-        else if (st === "listening") void setMascotState("idle");
-      },
-      onBargeIn: () => {
-        cancelAgentRef.current = true;
-        activeSpeechBufRef.current?.cancel();
+        else if (st === "listening" && liveAutoSpeakRef.current && !busyRef.current) {
+          void setMascotState("idle");
+        }
       },
       onUtterance: (transcript) => {
-        liveAutoSpeakRef.current = true;
+        if (liveSessionRef.current !== session) return;
+        if (isStopVoiceRequest(transcript)) {
+          endLiveVoice("stop");
+          return;
+        }
+        setLiveVoiceStatus("listening");
         void sendMessageRef.current?.(transcript);
       },
       onError: (msg) => {
+        if (liveSessionRef.current !== session) return;
         setMessages((prev) => [
           ...prev,
           { id: `lv-err-${Date.now()}`, role: "rom", text: `Live Voice: ${msg}` },
         ]);
       },
     });
+    // Register before the permission prompt so stop, tab changes and unmount
+    // can revoke the pending session and ignore late callbacks.
+    liveSessionRef.current = session;
+    setLiveVoiceStatus("starting");
     try {
+      await claimMicrophone("hud");
+      if (liveSessionRef.current !== session) return;
       await session.start();
-      liveSessionRef.current = session;
+      if (liveSessionRef.current !== session) return;
       liveAutoSpeakRef.current = true;
     } catch (err) {
+      if (liveSessionRef.current !== session) return;
+      liveSessionRef.current = null;
       setLiveVoiceStatus("off");
       setMessages((prev) => [
         ...prev,
@@ -398,6 +470,14 @@ export const ChatTab: React.FC<Props> = ({
 
   useEffect(() => {
     if (clearSignal > 0) {
+      followBottomRef.current = true;
+      setWatchResult(null);
+      confirmation.cancel();
+      watch.stop();
+      activeSessionRef.current = null;
+      busyRef.current = false;
+      setBusy(false);
+      liveSessionRef.current?.setAssistantBusy(false);
       streamGenRef.current += 1;
       cancelAgentRef.current = true;
       activeSpeechBufRef.current?.cancel();
@@ -412,19 +492,13 @@ export const ChatTab: React.FC<Props> = ({
       setInput("");
       setForceWeb(false);
     }
-  }, [clearSignal]);
+  }, [clearSignal, confirmation, watch]);
 
   useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) {
-      bottomRef.current?.scrollIntoView({ behavior: "auto" });
-      return;
+    if (followBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
     }
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distFromBottom < 120) {
-      bottomRef.current?.scrollIntoView({ behavior: "auto" });
-    }
-  }, [messages, busy]);
+  }, [messages, busy, watchPhrase, proposal]);
 
   const sendMessage = useCallback(
     async (
@@ -438,29 +512,53 @@ export const ChatTab: React.FC<Props> = ({
         followUp?: { kind: "failed" | "explain" };
       }
     ) => {
+      if (!opts && isStopVoiceRequest(rawText) && liveSessionRef.current) {
+        endLiveVoice("stop");
+        setInput("");
+        return;
+      }
+      if (!opts && rawText.trim() && confirmation.answer(rawText)) {
+        setInput("");
+        return;
+      }
       if (busyRef.current) return;
       const img = opts?.imageB64 !== undefined ? opts.imageB64 : attachedImage;
       const imgLbl = opts?.imageLbl !== undefined ? opts.imageLbl : attachedLabel;
-      const text = rawText.trim();
+      const safeInput = scanAndRedactSecrets(rawText.trim());
+      if (safeInput.detected) onSecretDetected(safeInput.kind);
+      let text = safeInput.redactedText;
       if (!text && !img && !opts?.followUp) return;
 
       const gen = streamGenRef.current;
-      const useMode = opts?.forceMode ?? inferNaturalMode(text);
+      let useMode = opts?.forceMode ?? inferNaturalMode(text);
       const low = text.toLowerCase();
-      const useForceWeb = Boolean(opts?.forceWebSearch) || forceWeb;
+      let useForceWeb = Boolean(opts?.forceWebSearch) || forceWeb;
       busyRef.current = true;
+      followBottomRef.current = true;
+      cancelAgentRef.current = false;
+      liveSessionRef.current?.setAssistantBusy(true);
+      const controls = taskControls(
+        () => cancelAgentRef.current || streamGenRef.current !== gen,
+        (summary) => {
+          say(summary + "? Say yes or cancel.");
+          liveSessionRef.current?.setAssistantBusy(false);
+        },
+        () => liveSessionRef.current?.setAssistantBusy(true),
+      );
       setBusy(true);
       setInput("");
       setForceWeb(false);
       setAttachedImage(null);
       setAttachedLabel(null);
 
+      const watchIntent = !opts?.forceMode && !opts?.followUp && !img && !useForceWeb ? parseWatch(text) : null;
       const userId = `u-${Date.now()}`;
       if (!opts?.followUp) {
         setMessages((prev) => [
           ...prev,
           {
             id: userId,
+            localOnly: Boolean(watchIntent),
             role: "user",
             text: text || (imgLbl ? `Look at ${imgLbl}` : "Look at this screen"),
             imageBase64: img ?? undefined,
@@ -471,14 +569,22 @@ export const ChatTab: React.FC<Props> = ({
 
       const pushRom = (msg: Omit<ChatMessage, "id" | "role">) => {
         const id = `r-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        setMessages((prev) => [...prev, { id, role: "rom", ...msg }]);
+        if (streamGenRef.current === gen) {
+          setMessages((prev) => [...prev, { id, role: "rom", ...msg }]);
+          if (msg.text.trim()) say(msg.text.slice(0, 420));
+        }
         return id;
+      };
+
+      const reply = (answer: string) => {
+        if (controls.isCancelled()) return;
+        pushRom({ text: answer });
       };
 
       // Build compact multi-turn conversation history so short follow-ups ("which one is cheapest?", "check Best Buy instead", "add 8% tax") work!
       const recentHistoryObjs = messagesRef.current
+        .filter((m) => !m.localOnly && m.text.trim().length > 0)
         .slice(-8)
-        .filter((m) => m.text.trim().length > 0)
         .map((m) => ({
           role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant",
           content: m.text.slice(0, 320),
@@ -488,11 +594,53 @@ export const ChatTab: React.FC<Props> = ({
         .join("\n");
 
       try {
+        if (!opts?.forceMode && !opts?.followUp && !useForceWeb && !img) {
+          if (watchIntent) {
+            pushRom({ text: watch.handle(watchIntent), localOnly: true });
+            return;
+          }
+          const preference = parseStylePreference(text);
+          if (preference) {
+            reply(await learnReplyStyle(preference, settings));
+            return;
+          }
+          const installed = await appQuestion(text, controls);
+          if (controls.isCancelled()) return;
+          if (installed) {
+            if (installed.session) activeSessionRef.current = installed.session;
+            reply(installed.text);
+            return;
+          }
+          const hint = monitorHint(text) || detectScreenFollowUpHint(text, activeSessionRef.current);
+          if (hint && monitorHint(hint) && !detectDesktopCommand(text) && !detectMultiStepTask(text) &&
+            !/^(?:move|go|hop|switch)\s+(?:to\s+)?(?:monitor|screen|display)\s*\d+$/i.test(text)) {
+            const status = hint === "all screens" ? "Reading visible text across displays" : "Reading " + hint;
+            const id = pushRom({ text: "", statusNote: status });
+            try {
+              const answer = await readDisplays(text, hint, liveAutoSpeakRef.current, controls.isCancelled, activeSessionRef.current);
+              if (controls.isCancelled()) return;
+              activeSessionRef.current = { kind: "screen_inspect", targetApp: hint, lastSummary: answer, updatedAt: Date.now() };
+              setMessages((prev) => prev.map((m) => m.id === id ? {
+                ...m, text: answer, statusNote: hint === "all screens" ? "Screen overview" : hint,
+                suggestedActions: [{ kind: "prompt", label: "Check again", payload: "What changed on " + hint + "?" }],
+              } : m));
+              say(answer);
+            } catch (error) {
+              if (controls.isCancelled()) return;
+              const message = String(error);
+              setMessages((prev) => prev.map((m) => m.id === id ? { ...m, text: message, statusNote: undefined } : m));
+              say(message);
+            }
+            return;
+          }
+        }
+
         // === INSTANT API/URL-FIRST DIRECT WEBSITE SEARCH ("search for mac mini on amazon") ===
-        const directSearch = !opts?.followUp && !useForceWeb && !img ? parseDirectSiteSearch(text) : null;
+        const directSearch = !opts?.followUp && !opts?.forceMode && !useForceWeb && !img ? parseDirectSiteSearch(text) : null;
         if (directSearch && !directSearch.hasFollowUp) {
           try {
             const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
+            if (controls.isCancelled()) return;
             await openExternalUrl(target.url);
             const reply = `Searching **${target.siteName}** for **${target.query}**.`;
             activeSessionRef.current = {
@@ -508,9 +656,6 @@ export const ChatTab: React.FC<Props> = ({
               text: reply,
               statusNote: `Opened ${target.siteName} search`,
             });
-            if (liveAutoSpeakRef.current) {
-              void speakText(`Searching ${target.siteName} for ${target.query}.`);
-            }
             return;
           } catch {
             // Fall through cleanly to desktop agent if not a built-in direct site
@@ -518,7 +663,7 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         // === MULTI-STEP AUTONOMOUS VISUAL DESKTOP AGENT (SCROLL & READ TICKETS/PAGES, CLICK & TYPE REPLIES) ===
-        if (!opts?.followUp && !useForceWeb && !img && detectMultiStepTask(text)) {
+        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && !img && detectMultiStepTask(text)) {
           cancelAgentRef.current = false;
           const romId = pushRom({
             text: "",
@@ -536,9 +681,10 @@ export const ChatTab: React.FC<Props> = ({
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
                 );
               },
-              isCancelled: () => cancelAgentRef.current,
+              controls,
             });
-            if (!result.cancelled && result.answer.trim()) {
+            if (controls.isCancelled()) return;
+            if (result.ok && !result.cancelled && result.answer.trim()) {
               activeSessionRef.current = {
                 kind: "desktop_task",
                 site: activeSessionRef.current?.site,
@@ -555,7 +701,7 @@ export const ChatTab: React.FC<Props> = ({
                   ? {
                       ...m,
                       statusNote:
-                        result.stepsTaken > 0
+                        result.ok && result.stepsTaken > 0
                           ? `Completed ${result.stepsTaken} desktop step${result.stepsTaken === 1 ? "" : "s"}`
                           : undefined,
                       text: result.answer,
@@ -564,7 +710,7 @@ export const ChatTab: React.FC<Props> = ({
               )
             );
             if (liveAutoSpeakRef.current && !result.cancelled && result.answer.trim()) {
-              void speakText(result.answer.trim());
+              say(result.answer.trim());
             }
           } catch (err) {
             setMessages((prev) =>
@@ -579,7 +725,7 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         // === 0. PROACTIVE REAL-WORLD TASK EXECUTION (BRIEFING, CALENDAR, EMAILS, HALO, RECALL, CALC, FILES, REMINDERS) ===
-        if (!opts?.followUp && !useForceWeb && useMode === "ask") {
+        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && useMode === "ask") {
           // 0A. MORNING BRIEFING / DAILY OVERVIEW
           if (/\b(morning briefing|daily briefing|brief me|what'?s my day|my day today|daily overview|catch me up)\b/.test(low)) {
             const romId = pushRom({
@@ -1202,37 +1348,38 @@ export const ChatTab: React.FC<Props> = ({
                   : openEmailNum[2]
                     ? Math.max(0, Number(openEmailNum[2]) - 1)
                     : 0;
-            const target = lastEmails[idx] ?? lastEmails[0];
+            const target = lastEmails[idx];
+            if (!target) {
+              reply("That message isn’t in the current list.");
+              return;
+            }
             const msg = await openClassicOutlookById(target.entryId, target.storeId, target.subject);
             pushRom({ text: msg });
             return;
           }
 
-          // D. Short natural follow-up ("yes draft it" / "draft a reply for #2" / "look it up online")
-          if (
-            lastEmails.length > 0 &&
-            /^(?:yes,?\s*)?(?:draft|write)\s+(?:a\s+)?(?:reply|email|response)(?:\s+(?:for|to)\s+(?:email\s*)?#?(\d+)|(?:\s+for\s+it)?)?$/.test(low)
-          ) {
-            const numMatch = low.match(/#?(\d+)/);
-            const idx = numMatch ? Math.max(0, Number(numMatch[1]) - 1) : 0;
-            const target = lastEmails[idx] ?? lastEmails[0];
-            await sendMessage(
-              `Draft a helpful, natural reply to this email from ${target.senderName} (Subject: ${target.subject}):\n${target.preview}`,
-              { forceMode: "reply", draftEmail: target }
-            );
-            return;
-          }
-          if (
-            lastReviewTopic &&
-            /^(?:yes,?\s*)?(?:look\s+(?:it\s+)?up|search(?:\s+online|\s+the\s+web)?|find\s+(?:a\s+)?solutions?)(?:\s+for\s+(?:it|this|that))?$/.test(low)
-          ) {
-            await sendMessage(`Find solutions for: ${lastReviewTopic}`, { forceWebSearch: true });
-            return;
+          // Resolve follow-ups within this turn. A nested send is rejected by the busy guard.
+          if (lastEmails.length > 0 &&
+            /^(?:yes,?\s*)?(?:draft|write)\s+(?:it|(?:a\s+)?(?:reply|email|response)(?:\s+(?:for|to)\s+(?:email\s*)?#?\d+|\s+for\s+it)?)[.!?]*$/.test(low)) {
+            const index = Number(low.match(/#?(\d+)/)?.[1] || 1) - 1;
+            const target = lastEmails[index];
+            if (!target) {
+              reply("That message isn't in the current list.");
+              return;
+            }
+            opts = { ...opts, draftEmail: target };
+            useMode = "reply";
+            text = "Draft a helpful reply to this email from " + target.senderName +
+              " (Subject: " + target.subject + ")\n" + target.preview;
+          } else if (lastReviewTopic &&
+            /^(?:yes,?\s*)?(?:look\s+(?:it\s+)?up|search(?:\s+online|\s+the\s+web)?|find\s+(?:a\s+)?solutions?)(?:\s+for\s+(?:it|this|that))?[.!?]*$/.test(low)) {
+            text = "Find solutions for: " + lastReviewTopic;
+            useForceWeb = true;
           }
         }
 
         // === 1. INSTANT ACTION COMMANDS (zero latency, no LLM wait!) ===
-        if (!opts?.followUp && useMode === "ask" && !useForceWeb) {
+        if (!opts?.followUp && !opts?.forceMode && useMode === "ask" && !useForceWeb) {
           if (/^(?:show\s+)?(?:my\s+)?notifications?$|^inbox$|^alerts?$/i.test(low)) {
             onOpenNotifications();
             return;
@@ -1306,7 +1453,7 @@ export const ChatTab: React.FC<Props> = ({
           }
           if (/^save\s+(?:this|last|that|answer)?\s*(?:to\s+)?(?:my\s+)?(?:second\s+)?brain(?:\s+as\s+(.+))?$/i.test(low)) {
             const titleMatch = text.match(/\bas\s+(.+)$/i);
-            const lastRomMsg = [...messages].reverse().find((m) => m.role === "rom" && m.text.trim().length > 10);
+            const lastRomMsg = [...messagesRef.current].reverse().find((m) => m.role === "rom" && m.text.trim().length > 10);
             if (!lastRomMsg) {
               pushRom({ text: "There's no recent Rom answer to save yet — ask me something first!" });
               return;
@@ -1318,6 +1465,11 @@ export const ChatTab: React.FC<Props> = ({
             } catch (err) {
               pushRom({ text: `Couldn't save to Second Brain: ${String(err)}` });
             }
+            return;
+          }
+
+          if ((isApproval(text) || /^(?:no|cancel|nope|never mind)[.!]*$/i.test(text)) && !img) {
+            reply("There’s no action waiting for approval.");
             return;
           }
 
@@ -1336,21 +1488,10 @@ export const ChatTab: React.FC<Props> = ({
                     : "click";
               const x = clickM[3] ? Number(clickM[2]) / 100 : Number(clickM[2]);
               const y = clickM[5] ? Number(clickM[4]) / 100 : Number(clickM[4]);
-              return { kind, x, y, label: `Rom ${kind.replace("_", " ")}` };
+              return { kind, x, y };
             }
-            const typeM = text.match(/^type\s+["']?(.+?)["']?$/i);
-            if (typeM && typeM[1].trim().length > 0) {
-              return { kind: "type_text", text: typeM[1].trim(), label: "Type text" };
-            }
-            const keyM = text.match(/^press\s+([a-z0-9+ -]{1,24})$/i);
-            if (keyM) {
-              return { kind: "press_key", keyCombo: keyM[1].trim(), label: `Press ${keyM[1].trim()}` };
-            }
-            if (/^scroll\s+(down|up)$/i.test(low)) {
-              const up = low.endsWith("up");
-              return { kind: "scroll", scrollDelta: up ? 480 : -480, label: up ? "Scroll up" : "Scroll down" };
-            }
-            return null;
+            const direct = detectDesktopCommand(text);
+            return direct?.kind === "direct_action" ? direct.req : null;
           };
 
           const desktopAct = parseSafeDesktopAction();
@@ -1376,27 +1517,11 @@ export const ChatTab: React.FC<Props> = ({
                 ],
               });
             }
-            if (settings.askBeforeAction) {
-              const summary =
-                desktopAct.kind === "type_text"
-                  ? `Type \`${desktopAct.text}\` into the active window`
-                  : desktopAct.kind === "press_key"
-                    ? `Press \`${desktopAct.keyCombo}\``
-                    : desktopAct.kind === "scroll"
-                      ? desktopAct.label || "Scroll"
-                      : `${desktopAct.kind.replace("_", " ")} at (${desktopAct.x}, ${desktopAct.y})`;
-              pushRom({
-                text: `Confirm desktop action: **${summary}**`,
-                pendingAction: desktopAct,
-                actionStatus: "pending",
-              });
-              return;
-            }
             try {
-              const res = await executeDesktopAction(desktopAct);
-              pushRom({ text: res.message });
+              const res = await performAction(desktopAct, controls);
+              reply(res.message);
             } catch (err) {
-              pushRom({ text: `Blocked: ${String(err)}` });
+              reply(err instanceof Error ? err.message : String(err));
             }
             return;
           }
@@ -1410,6 +1535,7 @@ export const ChatTab: React.FC<Props> = ({
             });
             try {
               const aw = await inspectDesktopAwareness(null, true);
+              if (aw.privacyBlocked || controls.isCancelled()) throw new Error("Screen reading paused.");
               const loc = await locateVisualTargetWithAI(visualCmd.targetDesc, aw);
               if (!loc?.found) {
                 setMessages((prev) =>
@@ -1477,32 +1603,9 @@ export const ChatTab: React.FC<Props> = ({
                 return;
               }
 
-              if (settings.askBeforeAction) {
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.id === romId
-                      ? {
-                          ...m,
-                          statusNote: `Ready on ${loc.label}`,
-                          text: `Confirm desktop action: **${visualCmd.actionType.replace("_", " ")} ${loc.label}**${visualCmd.thenType ? ` then type "${visualCmd.thenType}"` : ""}`,
-                          pendingAction: actReq,
-                          pendingThenType: visualCmd.thenType,
-                          actionStatus: "pending",
-                        }
-                      : m
-                  )
-                );
-                return;
-              }
-
-              const res = await executeDesktopAction(actReq);
-              if (visualCmd.thenType && res.ok) {
-                await executeDesktopAction({
-                  kind: "type_text",
-                  text: visualCmd.thenType,
-                  label: "Type text",
-                });
-              }
+              const res = await performAction(combineTyping(actReq, visualCmd.thenType), controls);
+              if (controls.isCancelled()) return;
+              say(res.message);
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === romId
@@ -1704,6 +1807,10 @@ export const ChatTab: React.FC<Props> = ({
 
           const rememberMatch = text.match(/^(?:remember(?:\s+that)?|don'?t forget(?:\s+that)?|save to memory:?|memorize:?)\s+(.+)$/i);
           if (rememberMatch) {
+            if (!settings.memoryEnabled) {
+              reply("Memory is off. You can turn it on in Brain and Safety.");
+              return;
+            }
             const rawFact = rememberMatch[1].trim();
             const safeScan = scanAndRedactSecrets(rawFact);
             if (safeScan.detected) onSecretDetected(safeScan.kind);
@@ -1742,6 +1849,8 @@ export const ChatTab: React.FC<Props> = ({
         if (
           settings.memoryEnabled &&
           settings.memoryAutoLearn &&
+          !safeInput.detected &&
+          !opts?.forceMode &&
           !opts?.followUp &&
           !explicitSearchMatch &&
           scan.redactedText.length >= 16 &&
@@ -1767,7 +1876,7 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         const wantLiveWeb =
-          !opts?.followUp &&
+          !opts?.followUp && !opts?.forceMode &&
           !img &&
           (Boolean(explicitSearchMatch) ||
             useForceWeb ||
@@ -1872,6 +1981,10 @@ export const ChatTab: React.FC<Props> = ({
           ? await inspectDesktopAwareness(visionHint, true).catch(() => null)
           : null;
 
+        if (desktopAwareness?.privacyBlocked) {
+          reply("Screen reading paused for privacy.");
+          return;
+        }
         const awarenessImages =
           !img && desktopAwareness && wantsVision
             ? selectAwarenessImages(desktopAwareness, queryAnalysis.pointerFocused)
@@ -1923,7 +2036,8 @@ export const ChatTab: React.FC<Props> = ({
           systemPrompt = buildHaloReplySystemPrompt("quick_casual", settings.userStyleSamples);
         }
 
-        systemPrompt += memorySystemBlock;
+        systemPrompt += memorySystemBlock + await replyStylePrompt(settings.memoryEnabled);
+        if (controls.isCancelled()) return;
 
         const reqId = `chat-${Date.now()}`;
         const romId = pushRom({
@@ -2016,7 +2130,7 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
           const delegatedGoal = extractRunTaskDirective(full);
-          if (delegatedGoal && settings.allowActions) {
+          if (delegatedGoal && settings.allowActions && useMode === "ask" && !opts?.forceMode && !img && !useForceWeb) {
             speechBuf?.cancel();
             cancelAgentRef.current = false;
             setMessages((prev) =>
@@ -2035,15 +2149,16 @@ export const ChatTab: React.FC<Props> = ({
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
                 );
               },
-              isCancelled: () => cancelAgentRef.current,
+              controls: { ...controls, askBeforeAction: true },
             });
+            if (controls.isCancelled()) return;
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === romId
                   ? {
                       ...m,
                       statusNote:
-                        result.stepsTaken > 0
+                        result.ok && result.stepsTaken > 0
                           ? `Completed ${result.stepsTaken} desktop step${result.stepsTaken === 1 ? "" : "s"}`
                           : undefined,
                       text: result.answer,
@@ -2052,11 +2167,17 @@ export const ChatTab: React.FC<Props> = ({
               )
             );
             if (liveAutoSpeakRef.current && !result.cancelled && result.answer.trim()) {
-              void speakText(result.answer.trim());
+              say(result.answer.trim());
             }
             return;
           }
           const finalText = useMode === "reply" ? sanitizeCliches(full) : full;
+          if (desktopAwareness && finalText.trim()) {
+            activeSessionRef.current = {
+              kind: "screen_inspect", targetApp: visionHint || desktopAwareness.activeWindow?.appName || undefined,
+              lastSummary: finalText.slice(0, 400), updatedAt: Date.now(),
+            };
+          }
           const mismatch =
             useMode === "reply"
               ? detectWrongClientMismatch(
@@ -2129,12 +2250,16 @@ export const ChatTab: React.FC<Props> = ({
           pushRom({ text: `Couldn't complete that: ${String(err)}` });
         }
       } finally {
-        busyRef.current = false;
-        setBusy(false);
-        setStreamingMsgId(null);
+        if (streamGenRef.current === gen) {
+          busyRef.current = false;
+          liveSessionRef.current?.setAssistantBusy(false);
+          setBusy(false);
+          setStreamingMsgId(null);
+        }
       }
     },
     [
+      confirmation, watch, taskControls, endLiveVoice, say,
       lastEmails,
       lastReviewTopic,
       attachedImage,
@@ -2212,6 +2337,7 @@ export const ChatTab: React.FC<Props> = ({
   const handleVoice = useCallback(async () => {
     setListening(true);
     try {
+      await claimMicrophone("hud");
       const spoken = await captureVoiceBrainDump();
       await sendMessage(spoken);
     } catch (e) {
@@ -2298,6 +2424,10 @@ export const ChatTab: React.FC<Props> = ({
       {showConversationArea && (
         <div
           ref={scrollContainerRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            followBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+          }}
           role="log"
           aria-live="polite"
           className="flex-1 min-h-0 overflow-y-auto rom-scroll space-y-2 pr-0.5"
@@ -2336,7 +2466,7 @@ export const ChatTab: React.FC<Props> = ({
                   : "Ready whenever you are."}
               </div>
               <p className="text-[11px] leading-relaxed" style={{ color: "var(--rom-text-muted)" }}>
-                Point at anything and ask &ldquo;what is this?&rdquo;, say &ldquo;check Chrome&rdquo;, or ask anything.
+                Ask “What needs attention across my screens?” or “Watch my screens for build complete.”
               </p>
             </div>
           )}
@@ -2610,65 +2740,6 @@ export const ChatTab: React.FC<Props> = ({
                   </div>
                 )}
 
-                {/* Safe Desktop Action Ask-First Confirmation Card */}
-                {m.role === "rom" && m.pendingAction && m.actionStatus === "pending" && (
-                  <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--rom-border)]">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const act = m.pendingAction!;
-                        try {
-                          const res = await executeDesktopAction(act);
-                          if (m.pendingThenType && res.ok) {
-                            await executeDesktopAction({
-                              kind: "type_text",
-                              text: m.pendingThenType,
-                              label: "Type text",
-                            });
-                          }
-                          setMessages((prev) =>
-                            prev.map((x) =>
-                              x.id === m.id
-                                ? { ...x, actionStatus: "done", text: `${x.text}\n\n✅ ${res.message}` }
-                                : x
-                            )
-                          );
-                        } catch (err) {
-                          setMessages((prev) =>
-                            prev.map((x) =>
-                              x.id === m.id
-                                ? { ...x, actionStatus: "cancelled", text: `${x.text}\n\n⚠️ ${String(err)}` }
-                                : x
-                            )
-                          );
-                        }
-                      }}
-                      style={{
-                        backgroundColor: "var(--rom-accent-soft)",
-                        borderColor: "var(--rom-accent)",
-                        color: "var(--rom-accent)",
-                      }}
-                      className="rounded-[5px] border px-2.5 py-1 text-[10px] font-semibold cursor-pointer hover:brightness-110"
-                    >
-                      Confirm &amp; Run
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void clearScreenOverlay();
-                        setMessages((prev) =>
-                          prev.map((x) =>
-                            x.id === m.id ? { ...x, actionStatus: "cancelled", text: `${x.text} *(Cancelled)*` } : x
-                          )
-                        );
-                      }}
-                      className="rom-btn px-2 py-1 text-[10px] cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
-
                 {/* Proactive 1-Click Next-Step Suggestion Chips */}
                 {m.role === "rom" && m.suggestedActions && m.suggestedActions.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-1 border-t border-[var(--rom-border)]">
@@ -2721,7 +2792,7 @@ export const ChatTab: React.FC<Props> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={m.savedToMemory}
+                      disabled={m.savedToMemory || !settings.memoryEnabled}
                       onClick={async () => {
                         const safe = scanAndRedactSecrets(m.text);
                         await saveMemory({
@@ -2798,6 +2869,31 @@ export const ChatTab: React.FC<Props> = ({
         </div>
       )}
 
+      {watchPhrase && (
+        <div role="status" className="flex items-center gap-2 px-2 py-1 text-[11px] text-[var(--rom-accent)]">
+          <Monitor className="w-3.5 h-3.5 shrink-0" />
+          <span className="min-w-0 truncate" title={watchPhrase}>Watching locally for “{watchPhrase}”</span>
+          <button type="button" className="rom-btn ml-auto px-2 py-1" onClick={() => watch.stop()}>Stop watching</button>
+        </div>
+      )}
+      {proposal && (
+        <div className="rom-panel border-[var(--rom-accent)] p-3 space-y-2 shrink-0" role="group" aria-label="Confirm desktop action">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--rom-accent)]">
+            <HelpCircle className="w-3.5 h-3.5" />
+            {liveVoiceStatus === "off" ? "Run this action?" : "Say yes or cancel"}
+          </div>
+          <p role="status" className="text-xs text-[var(--rom-text)] max-h-24 overflow-y-auto break-words whitespace-pre-wrap">{proposal.summary}</p>
+          <div className="flex items-center gap-2 text-[11px]">
+            <button type="button"
+              className="cursor-pointer rounded-md px-3 py-1.5 font-semibold bg-[var(--rom-accent)] text-[var(--rom-accent-fg)]"
+              onClick={() => confirmation.answer(true, proposal.id)}>Confirm &amp; Run</button>
+            <button type="button" className="rom-btn px-2 py-1.5"
+              onClick={() => { confirmation.answer(false, proposal.id); void clearScreenOverlay(); }}>Cancel</button>
+            <span className="ml-auto text-[10px] text-[var(--rom-text-muted)]">45s limit</span>
+          </div>
+        </div>
+      )}
+
       {/* === SINGLE ULTRA-CLEAN INPUT BAR (WEB · SCREEN · MIC · SEND) === */}
       <form
         onSubmit={(e) => {
@@ -2817,7 +2913,7 @@ export const ChatTab: React.FC<Props> = ({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder={
-            forceWeb
+            proposal ? "Yes or cancel…" : forceWeb
               ? "Search the live web & summarize..."
               : attachedImage
                 ? "Ask about this screen..."
@@ -2852,6 +2948,18 @@ export const ChatTab: React.FC<Props> = ({
         >
           <Globe className="w-3.5 h-3.5" strokeWidth={1.75} />
         </button>
+        {monitors.length > 1 && (
+          <button
+            type="button"
+            aria-label="Check all screens"
+            title="Summarize visible text across all screens"
+            disabled={busy || Boolean(attachedImage) || forceWeb}
+            onClick={() => void sendMessage("What needs attention across all my screens?")}
+            className="rounded p-1.5 text-[var(--rom-text-sec)] hover:bg-[var(--rom-bg-hover)] hover:text-[var(--rom-accent)] cursor-pointer disabled:opacity-40"
+          >
+            <PanelsTopLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+          </button>
+        )}
         <button
           type="button"
           aria-label="Look at my screen"
@@ -2871,10 +2979,11 @@ export const ChatTab: React.FC<Props> = ({
           type="button"
           aria-label={liveVoiceStatus === "off" ? "Start live voice" : "Stop live voice"}
           aria-pressed={liveVoiceStatus !== "off"}
+          disabled={liveVoiceStatus === "off" && (listening || busy)}
           onClick={() => void toggleLiveVoice()}
           title={
             liveVoiceStatus === "off"
-              ? "Start Interruptible Live Voice (speaks aloud, animates Kibo, interrupt anytime by talking!)"
+              ? "Speak hands-free between replies. Say “stop listening” or click again to stop."
               : `Live Voice: ${liveVoiceStatus} — click to stop`
           }
           style={{
@@ -2903,7 +3012,7 @@ export const ChatTab: React.FC<Props> = ({
         <button
           type="submit"
           aria-label="Send message"
-          disabled={busy || (!input.trim() && !attachedImage)}
+          disabled={(busy && !proposal) || (!input.trim() && !attachedImage)}
           title="Send (Enter)"
           style={{
             backgroundColor: input.trim() || attachedImage ? "var(--rom-accent)" : "transparent",

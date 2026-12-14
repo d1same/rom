@@ -68,6 +68,7 @@ import {
   installNeuralVoice,
   installUpdate,
   installWhisperStt,
+  isTauriRuntime,
   listGeminiModels,
   listLanServerModels,
   listReminders,
@@ -91,7 +92,7 @@ import { listWindowsVoices, type WindowsVoiceOption } from "../lib/windowsVoice"
 import { ORB_COLOR_PRESETS } from "../skins/registry";
 import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 import { ShortcutRecorder } from "./ui/ShortcutRecorder";
-import { MemoryPanel } from "./tabs/MemoryPanel";
+import { MemoryControls, MemoryPanel } from "./tabs/MemoryPanel";
 import { RadarTab } from "./tabs/RadarTab";
 import { VaultTab } from "./tabs/VaultTab";
 
@@ -153,6 +154,7 @@ export const SettingsHubApp: React.FC = () => {
   const [memorySub, setMemorySub] = useState<"memory" | "vault">("memory");
   const [vaultInitialSubTab, setVaultInitialSubTab] = useState<VaultSubTab>("fixes");
   const [showMemoryVault, setShowMemoryVault] = useState(false);
+  const memorySectionRef = useRef<HTMLDivElement>(null);
   const [showAdvancedToday, setShowAdvancedToday] = useState(false);
   const [recallStats, setRecallStats] = useState<ScreenRecallStats | null>(null);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
@@ -324,6 +326,11 @@ export const SettingsHubApp: React.FC = () => {
       onRomEvent<SettingsSection | string>("rom://settings-section", (sec) => {
         if (sec === "memory" || sec === "ai_voice") {
           setTab("brain");
+          if (sec === "memory") {
+            setMemorySub("memory");
+            setShowMemoryVault(true);
+            window.requestAnimationFrame(() => memorySectionRef.current?.scrollIntoView({ block: "start" }));
+          }
         } else if (sec === "today") {
           setTab("system");
           setShowAdvancedToday(true);
@@ -373,7 +380,7 @@ export const SettingsHubApp: React.FC = () => {
   }, [refreshDiagnostics, runUpdateCheck]);
 
   const patch = async (partial: Partial<RomSettings>) => {
-    const latest = await getSettings();
+    const latest = isTauriRuntime() ? await getSettings() : settings;
     const saved = await updateSettings({ ...latest, ...partial });
     setSettings(saved);
   };
@@ -1482,7 +1489,12 @@ export const SettingsHubApp: React.FC = () => {
                   </label>
 
                   <label className="flex items-center justify-between gap-3 cursor-pointer">
-                    <span className="text-[11px]">Ask before every action</span>
+                    <div>
+                      <div className="font-medium text-[11px]">Ask before every desktop input</div>
+                      <div className="text-[10px] text-[var(--rom-text-muted)]">
+                        Confirm by voice or in chat. Typing and email drafts always need approval.
+                      </div>
+                    </div>
                     <input
                       type="checkbox"
                       checked={settings.askBeforeAction}
@@ -1493,6 +1505,10 @@ export const SettingsHubApp: React.FC = () => {
                   </label>
                 </div>
 
+                <div ref={memorySectionRef} className="scroll-mt-5">
+                  <MemoryControls settings={settings} onSave={patch} />
+                </div>
+
                 {/* Saved Memories & Fix Vault (Clean Collapsible Drawer) */}
                 <details
                   open={showMemoryVault}
@@ -1501,7 +1517,7 @@ export const SettingsHubApp: React.FC = () => {
                 >
                   <summary className="flex items-center justify-between cursor-pointer text-[11px] font-semibold list-none">
                     <span>Saved Memories &amp; Fix Vault</span>
-                    <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+                    <ChevronDown className={`w-3.5 h-3.5 opacity-60 transition-transform ${showMemoryVault ? "rotate-180" : ""}`} />
                   </summary>
                   {showMemoryVault && (
                     <div className="pt-3 mt-3 border-t border-[var(--rom-border)] space-y-3">
@@ -1535,7 +1551,10 @@ export const SettingsHubApp: React.FC = () => {
                         </button>
                       </div>
                       {memorySub === "memory" ? (
-                        <MemoryPanel activeClient={activeContext?.detectedClient} />
+                        <MemoryPanel
+                          activeClient={activeContext?.detectedClient}
+                          memoryEnabled={settings.memoryEnabled}
+                        />
                       ) : (
                         <VaultTab initialSubTab={vaultInitialSubTab} />
                       )}

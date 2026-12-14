@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { mock } from "node:test";
+
+export async function checkAssistant(loadTsModule) {
+  const guard = loadTsModule("src/lib/secretGuard.ts");
+  const screens = loadTsModule("src/lib/assistant/screens.ts", { "../secretGuard": guard });
+  const inputs = [];
+  const prompts = [];
+  const memories = new Map();
+  const opened = [];
+  const snapshot = {
+    inspectedLabel: "Editor", inspectedRect: [-1920, 0, 1920, 1080],
+    screenImageBase64: "fixture", monitors: [], openWindows: [],
+    pointerOcrText: "", windowOcrText: "M1: build passed\nM2: [protected]",
+    uiElements: [{ id: 1, role: "Edit", absX: -960, absY: 420, name: "Reply" }],
+  };
+  let decision = "";
+  let interrupted = false;
+  let toolOk = true;
+  let display;
+  const api = {
+    previewDesktopAction: async () => ({ appName: "Notes.exe", token: "Notes-1" }),
+    executeDesktopAction: async (action, token) => {
+      inputs.push({ action, token });
+      return { ok: toolOk, message: toolOk ? "Worked" : "Window changed" };
+    },
+    listInstalledApps: async () => ["Music Player", "Notes Beta", "Notes"],
+    launchAppOrTool: async (target) => {
+      opened.push(target);
+      return { launched: true, target, message: "Opened " + target };
+    },
+    inspectDesktopAwareness: async () => snapshot,
+    askOllamaStream: async (request) => {
+      prompts.push(request);
+      return decision;
+    },
+    listMemories: async () => [...memories.values()],
+    upsertSemanticMemory: async (category, title, content) => memories.set(title, { category, title, content }),
+  };
+  const dependencies = { "../tauriApi": api, "../secretGuard": guard };
+  const actions = loadTsModule("src/lib/assistant/confirmation.ts", dependencies);
+  const preferences = loadTsModule("src/lib/assistant/preferences.ts", dependencies);
+  const brain = loadTsModule("src/lib/jarvisBrain.ts", {
+    "./tauriApi": api, "./secretGuard": guard,
+    "./assistant/confirmation": actions, "./assistant/screens": screens,
+    "./skillPlaybooks": { resolveActiveSkills: async () => "" },
+  });
+  const { directVoiceReply } = loadTsModule("src/lib/assistant/voiceRoutes.ts", {
+    ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
+    "./preferences": preferences, "./screens": screens,
+  });
+
+  const gate = new actions.ConfirmationGate((message) => { display = message; });
+  for (const text of ["Yes, but wait", "yes?", "no", "go ahead and delete it", "do it tomorrow", "not yet"]) {
+    const waiting = gate.request("Type");
+    gate.answer(text);
+    assert.equal(await waiting, false, text);
+  }
+  const old = gate.request("Type");
+  const oldId = display.id;
+  const current = gate.request("Open");
+  assert.equal(await old, false);
+  assert.equal(gate.answer(true, oldId), false);
+  assert.equal(gate.answer("Yes, please."), true);
+  assert.equal(await current, true);
+  assert.equal(gate.answer("yes"), false);
+  mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  try {
+    const timeout = gate.request("Press Enter");
+    mock.timers.tick(45_001);
+    assert.equal(await timeout, false);
+    assert.equal(display, null);
+    assert.equal(gate.answer("yes"), false);
+  } finally {
+    mock.timers.reset();
+  }
+
+  let approve = false;
+  const summaries = [];
+  const controls = {
+    askBeforeAction: true, isCancelled: () => interrupted,
+    confirm: async (summary) => { summaries.push(summary); return approve; },
+    canLearn: () => false, canRecall: () => false,
+  };
+  const context = { controls, settings: { allowActions: true }, progress: () => {}, recentHistory: [] };
+  const ask = () => directVoiceReply("Do I have Notes installed?", context);
+  assert.equal((await ask()).text, "Cancelled.");
+  assert.equal(opened.length, 0);
+  approve = true;
+  assert.equal((await ask()).session.targetApp, "Notes");
+  assert.deepEqual(opened, ["Notes"]);
+  assert.match(summaries.at(-1), /Open it/);
+
+  assert.equal(brain.detectMultiStepTask("How do I reply to this message?"), false);
+  assert.equal(brain.detectMultiStepTask("Could you open Notes and type hello?"), true);
+  assert.equal(brain.detectMultiStepTask("Can you click Reply and type hi?"), false);
+  assert.equal(brain.detectDesktopCommand("Can you scroll up?").req.scrollDelta, 480);
+  const click = brain.detectDesktopCommand("Can you click Reply and type hello?");
+  assert.equal(click.targetDesc, "Reply");
+  assert.equal(click.thenType, "hello");
+  assert.equal(actions.requiresApproval({ kind: "type_text" }, false), true);
+  assert.equal(actions.requiresApproval({ kind: "scroll" }, false), false);
+  assert.equal(actions.requiresApproval({ kind: "press_key", keyCombo: "enter" }, false), true);
+  assert.equal(actions.requiresApproval({ kind: "click", label: "Send message" }, false), true);
+
+  const run = () => brain.runDesktopAgentTask({ goal: "Reply to this message", controls, allowActions: true });
+  decision = JSON.stringify({ action: "click_and_type", elementId: 1, text: "Hello", send: true, pressEnter: true, answer: "Sent." });
+  approve = false;
+  assert.equal((await run()).ok, false);
+  assert.equal(inputs.length, 0);
+  assert.match(summaries.at(-1), /Hello.*Notes/);
+  approve = true;
+  const reply = await run();
+  assert.equal(reply.stepsTaken, 1);
+  assert.match(reply.answer, /review/);
+  assert.equal(inputs[0].action.pressEnter, false);
+  assert.equal(inputs[0].action.x, -960);
+  assert.equal(inputs[0].token, "Notes-1");
+  decision = '{"action":"click","elementId":512}';
+  assert.equal((await run()).ok, false);
+  decision = '{"action":"click","x":"0.2","y":0.2}';
+  assert.equal((await run()).ok, false);
+  snapshot.privacyBlocked = true;
+  assert.equal((await run()).ok, false);
+  assert.equal(inputs.length, 1);
+  assert.equal(brain.selectAwarenessImages(snapshot, true).length, 0);
+  assert.doesNotMatch(brain.formatDesktopAwarenessContext(snapshot, true), /build passed|Editor/);
+  const count = prompts.length;
+  assert.match((await directVoiceReply("Check all my screens", context)).text, /privacy/i);
+  assert.equal(prompts.length, count);
+  snapshot.privacyBlocked = false;
+  decision = "Build passed on the first monitor.";
+  const overview = await directVoiceReply("What's on both screens?", context);
+  assert.equal(overview.session.targetApp, "all screens");
+  assert.equal(prompts.at(-1).imagesBase64, undefined);
+  assert.match(prompts.at(-1).userPrompt, /M1: build passed/);
+  assert.equal(overview.transient, true);
+  await directVoiceReply("What changed?", { ...context, session: overview.session });
+  assert.match(prompts.at(-1).userPrompt, /Last result: Build passed/);
+  assert.equal(prompts.at(-1).imagesBase64, undefined);
+  toolOk = false;
+  await assert.rejects(directVoiceReply("Type hello", context), /Window changed/);
+  const stoppedControls = { ...controls, confirm: async () => { interrupted = true; return true; } };
+  await assert.rejects(actions.performAction({ kind: "type_text", text: "oops" }, stoppedControls), /Stopped/);
+  assert.equal(inputs.length, 2);
+
+  const settings = { memoryEnabled: true, memoryAutoLearn: false };
+  const short = preferences.parseStylePreference("I prefer short answers.");
+  assert.ok(short);
+  assert.equal(preferences.parseStylePreference("Does he prefer short answers?"), null);
+  await preferences.learnReplyStyle(short, settings);
+  assert.equal(memories.size, 0);
+  await preferences.learnReplyStyle(preferences.parseStylePreference("Remember that I prefer short answers."), settings);
+  assert.match(await preferences.replyStylePrompt(true), /brief/);
+  settings.memoryAutoLearn = true;
+  await preferences.learnReplyStyle(preferences.parseStylePreference("Actually, I prefer detailed answers instead."), settings);
+  assert.equal(memories.size, 1);
+  assert.match(await preferences.replyStylePrompt(true), /reasoning/);
+  assert.equal(await preferences.replyStylePrompt(false), "");
+  settings.memoryEnabled = false;
+  await preferences.learnReplyStyle(short, settings);
+  assert.match(await preferences.replyStylePrompt(true), /reasoning/);
+}

@@ -1,3 +1,7 @@
+mod displays;
+#[cfg(target_os = "windows")]
+pub(crate) mod window_probe;
+
 use serde::Serialize;
 use tauri::AppHandle;
 
@@ -35,6 +39,8 @@ pub struct DesktopAwareness {
     pub privacy_blocked: bool,
     pub pointer_ocr_text: String,
     pub window_ocr_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_texts: Option<Vec<displays::ScreenText>>,
     pub pointer_crop_base64: Option<String>,
     pub screen_image_base64: Option<String>,
     pub ui_elements: Vec<UiElementMark>,
@@ -49,61 +55,18 @@ fn find_monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> usize {
     monitors.first().map(|m| m.index).unwrap_or(1)
 }
 
-/// Parses natural monitor references ("monitor 2", "second screen", "left screen", "right screen", "main").
-pub fn parse_monitor_hint(hint: &str, monitors: &[MonitorInfo]) -> Option<usize> {
-    if monitors.is_empty() {
-        return None;
-    }
-    let low = hint.trim().to_lowercase();
-    if low.is_empty() {
-        return None;
-    }
-
-    if low.contains("left screen") || low.contains("left monitor") {
-        return monitors.first().map(|m| m.index);
-    }
-    if low.contains("right screen") || low.contains("right monitor") {
-        return monitors.last().map(|m| m.index);
-    }
-    if low.contains("main screen") || low.contains("main monitor") || low.contains("primary") {
-        return monitors
-            .iter()
-            .find(|m| m.is_primary)
-            .or_else(|| monitors.first())
-            .map(|m| m.index);
-    }
-
-    let ordinal_map = [
-        ("first", 1usize),
-        ("second", 2),
-        ("third", 3),
-        ("fourth", 4),
-        ("fifth", 5),
-        ("1st", 1),
-        ("2nd", 2),
-        ("3rd", 3),
-        ("4th", 4),
-    ];
-    for (word, idx) in ordinal_map {
-        if low.contains(&format!("{} screen", word)) || low.contains(&format!("{} monitor", word)) {
-            if monitors.iter().any(|m| m.index == idx) {
-                return Some(idx);
-            }
-        }
-    }
-
-    for n in 1..=6usize {
-        if low.contains(&format!("monitor {}", n))
-            || low.contains(&format!("screen {}", n))
-            || low.contains(&format!("display {}", n))
-            || low == format!("m{}", n)
-        {
-            if monitors.iter().any(|m| m.index == n) {
-                return Some(n);
-            }
-        }
-    }
-    None
+/// Associate straddling windows with the display containing the largest visible area.
+/// A center point can land in the empty gap between offset displays.
+fn monitor_for_rect(monitors: &[MonitorInfo], x: i32, y: i32, w: i32, h: i32) -> Option<usize> {
+    monitors
+        .iter()
+        .filter_map(|m| {
+            let width = (x + w).min(m.x + m.width as i32) - x.max(m.x);
+            let height = (y + h).min(m.y + m.height as i32) - y.max(m.y);
+            (width > 0 && height > 0).then_some((i64::from(width) * i64::from(height), m.index))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, index)| index)
 }
 
 /// Matches a natural user target hint (e.g. "chrome", "discord", "youtube", "halo") to an open visible window.
@@ -161,8 +124,8 @@ pub fn compute_pointer_crop_rect(
     crop_w: i32,
     crop_h: i32,
 ) -> (i32, i32, i32, i32, i32, i32) {
-    let cw = crop_w.min(vw.max(64));
-    let ch = crop_h.min(vh.max(64));
+    let cw = crop_w.clamp(1, vw.max(1));
+    let ch = crop_h.clamp(1, vh.max(1));
     let min_x = vx;
     let max_x = (vx + vw - cw).max(min_x);
     let min_y = vy;
@@ -213,83 +176,21 @@ fn annotate_pointer_rgba(img: &mut image::RgbaImage, px: i32, py: i32) {
     }
 }
 
-fn encode_rgba_for_ocr_png(img: &image::RgbaImage) -> Option<Vec<u8>> {
-    let mut png_bytes = Vec::new();
-    let enc = image::codecs::png::PngEncoder::new_with_quality(
-        &mut png_bytes,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::NoFilter,
-    );
-    image::ImageEncoder::write_image(
-        enc,
-        img.as_raw(),
-        img.width(),
-        img.height(),
-        image::ExtendedColorType::Rgba8,
-    )
-    .ok()?;
-    Some(png_bytes)
+fn update_monitor_titles(monitors: &mut [MonitorInfo], windows: &[OpenWindowSummary]) {
+    for m in monitors {
+        let top = windows
+            .iter()
+            .find(|w| w.monitor_index == m.index && w.width > 180 && w.height > 120);
+        m.top_window = top
+            .filter(|w| !policy::is_private_window(&w.app_name, &w.title))
+            .map(|w| policy::redact_notification_text(&w.title));
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn read_hwnd_info(hwnd: windows::Win32::Foundation::HWND) -> Option<(String, String, i32, i32, i32, i32)> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, RECT};
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    };
-
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return None;
-        }
-        let mut title_buf = vec![0u16; (len + 1) as usize];
-        let copied = GetWindowTextW(hwnd, &mut title_buf);
-        let title = String::from_utf16_lossy(&title_buf[..copied as usize]).trim().to_string();
-        if title.is_empty() {
-            return None;
-        }
-
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let mut app_name = String::new();
-        if pid != 0 {
-            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut path_buf = vec![0u16; 512];
-                let mut sz = path_buf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    proc_h,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(path_buf.as_mut_ptr()),
-                    &mut sz,
-                )
-                .is_ok()
-                {
-                    let full = String::from_utf16_lossy(&path_buf[..sz as usize]);
-                    app_name = std::path::Path::new(&full)
-                        .file_name()
-                        .map(|f| f.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                }
-                let _ = CloseHandle(proc_h);
-            }
-        }
-
-        let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() {
-            return None;
-        }
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        if w < 120 || h < 80 {
-            return None;
-        }
-        Some((app_name, title, r.left, r.top, w, h))
-    }
+pub(crate) fn populate_monitor_titles(monitors: &mut [MonitorInfo]) {
+    let (windows, _, _, _) = enumerate_desktop_windows(monitors, 0, 0);
+    update_monitor_titles(monitors, &windows);
 }
 
 #[cfg(target_os = "windows")]
@@ -297,7 +198,12 @@ fn enumerate_desktop_windows(
     monitors: &[MonitorInfo],
     cursor_x: i32,
     cursor_y: i32,
-) -> (Vec<OpenWindowSummary>, Option<OpenWindowSummary>, Option<OpenWindowSummary>, bool) {
+) -> (
+    Vec<OpenWindowSummary>,
+    Option<OpenWindowSummary>,
+    Option<OpenWindowSummary>,
+    bool,
+) {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetForegroundWindow, IsIconic, IsWindowVisible, WindowFromPoint,
@@ -306,25 +212,29 @@ fn enumerate_desktop_windows(
 
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let cursor_root_hwnd = unsafe {
-        let raw = WindowFromPoint(POINT { x: cursor_x, y: cursor_y });
+        let raw = WindowFromPoint(POINT {
+            x: cursor_x,
+            y: cursor_y,
+        });
         if raw.0.is_null() {
             HWND::default()
         } else {
             let root = GetAncestor(raw, GA_ROOT);
-            if root.0.is_null() { raw } else { root }
+            if root.0.is_null() {
+                raw
+            } else {
+                root
+            }
         }
     };
 
-    let mut cursor_on_rom = false;
-    if !cursor_root_hwnd.0.is_null() {
-        if let Some((app, title, _, _, _, _)) = read_hwnd_info(cursor_root_hwnd) {
-            let al = app.to_lowercase();
-            let tl = title.to_lowercase();
-            if al == "rom.exe" || tl.starts_with("rom —") || tl == "rom" {
-                cursor_on_rom = true;
-            }
-        }
-    }
+    let cursor_on_rom = if cursor_root_hwnd.0.is_null() {
+        false
+    } else {
+        let (app, title) = window_probe::identity(cursor_root_hwnd);
+        let low = title.to_ascii_lowercase();
+        app.eq_ignore_ascii_case("rom.exe") || low.starts_with("rom —") || low == "rom"
+    };
 
     struct CollectState<'a> {
         monitors: &'a [MonitorInfo],
@@ -337,9 +247,17 @@ fn enumerate_desktop_windows(
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return BOOL(1);
         }
-        let Some((app_name, title, x, y, width, height)) = read_hwnd_info(hwnd) else {
+        let Some(r) = window_probe::bounds(hwnd) else {
             return BOOL(1);
         };
+        let (x, y, width, height) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+        if width < 120 || height < 80 {
+            return BOOL(1);
+        }
+        let (app_name, title) = window_probe::identity(hwnd);
+        if app_name.is_empty() || title.is_empty() {
+            return BOOL(1);
+        }
         let app_low = app_name.to_lowercase();
         let title_low = title.to_lowercase();
         if app_low == "rom.exe"
@@ -355,12 +273,18 @@ fn enumerate_desktop_windows(
         let state = &mut *(lparam.0 as *mut CollectState);
         let raw_id = hwnd.0 as isize;
         let is_important = raw_id == state.fg_raw || raw_id == state.cursor_raw;
-        if state.items.len() >= 64 && !is_important {
+        if state.items.len() >= 64
+            && !is_important
+            && state
+                .monitors
+                .iter()
+                .all(|m| state.items.iter().any(|w| w.monitor_index == m.index))
+        {
             return BOOL(1);
         }
-        let cx = x + width / 2;
-        let cy = y + height / 2;
-        let mon_idx = find_monitor_for_point(state.monitors, cx, cy);
+        let Some(mon_idx) = monitor_for_rect(state.monitors, x, y, width, height) else {
+            return BOOL(1);
+        };
         state.items.push(OpenWindowSummary {
             app_name,
             title,
@@ -400,8 +324,10 @@ pub fn inspect_desktop_awareness(
     include_vision: bool,
 ) -> Result<DesktopAwareness, String> {
     let started = std::time::Instant::now();
-    let monitors = win32::list_monitors_with_context(app);
-    let (vx, vy, vw, vh) = win32::get_virtual_screen_bounds();
+    let mut monitors = win32::monitor_layout(app);
+    if monitors.is_empty() {
+        return Err("No connected display found.".into());
+    }
 
     #[cfg(target_os = "windows")]
     let (cursor_x, cursor_y) = {
@@ -428,49 +354,70 @@ pub fn inspect_desktop_awareness(
         (false, raw_hint)
     };
 
-    // Smart window & browser-tab auto-switch: if the user asked to check a specific app or web portal
-    // (e.g. "halo", "it glue", "n-able", "outlook", "gmail") and it's buried behind other windows
-    // or sitting in a background browser tab, bring that exact window/tab to front BEFORE capturing!
-    if include_vision
-        && !hint_str.trim().is_empty()
-        && parse_monitor_hint(&hint_str, &monitors).is_none()
-    {
+    let all_screens = hint_str.trim().eq_ignore_ascii_case("all screens");
+    if all_screens && agent_fast_mode {
+        return Err("Choose one window before acting on the desktop.".into());
+    }
+    if all_screens {
+        // Keep cross-display questions and watches text-only. No background titles, UI
+        // elements or unrelated pointer images are needed for this read-only path.
+        let overview = displays::inspect_all(&monitors)?;
+        return Ok(DesktopAwareness {
+            cursor_x,
+            cursor_y,
+            cursor_monitor_index,
+            cursor_on_rom: false,
+            window_under_cursor: None,
+            active_window: None,
+            open_windows: Vec::new(),
+            inspected_label: format!("All {} connected displays (local OCR)", monitors.len()),
+            monitors,
+            inspected_rect: None,
+            privacy_blocked: overview.privacy_blocked,
+            pointer_ocr_text: String::new(),
+            window_ocr_text: overview.summary,
+            screen_texts: Some(overview.screens),
+            pointer_crop_base64: None,
+            screen_image_base64: None,
+            ui_elements: Vec::new(),
+        });
+    }
+    let target_monitor = displays::parse_monitor_hint(&hint_str, &monitors)?;
+    // A monitor overview is always read-only. Named apps keep their existing tab focus behavior.
+    if include_vision && !hint_str.trim().is_empty() && target_monitor.is_none() {
         let _ = uia::focus_window_or_browser_tab(&hint_str);
     }
 
     #[cfg(target_os = "windows")]
-    let (open_windows, window_under_cursor, active_window, cursor_on_rom) =
+    let (mut open_windows, mut window_under_cursor, mut active_window, cursor_on_rom) =
         enumerate_desktop_windows(&monitors, cursor_x, cursor_y);
     #[cfg(not(target_os = "windows"))]
-    let (open_windows, window_under_cursor, active_window, cursor_on_rom) =
-        (Vec::new(), None, None, false);
+    let (mut open_windows, mut window_under_cursor, mut active_window, cursor_on_rom) = (
+        Vec::<OpenWindowSummary>::new(),
+        None::<OpenWindowSummary>,
+        None::<OpenWindowSummary>,
+        false,
+    );
 
+    update_monitor_titles(&mut monitors, &open_windows);
+    for win in open_windows
+        .iter_mut()
+        .chain(&mut window_under_cursor)
+        .chain(&mut active_window)
+    {
+        if !policy::is_private_window(&win.app_name, &win.title) {
+            win.title = policy::redact_notification_text(&win.title);
+        }
+    }
     let mut privacy_blocked = false;
     let mut inspected_label = String::new();
     let mut target_rect: Option<(i32, i32, i32, i32)> = None;
     let mut target_app_name: Option<String> = None;
 
     // 1. Check explicit monitor target ("monitor 2", "left screen", etc.)
-    if let Some(mon_idx) = parse_monitor_hint(&hint_str, &monitors) {
-        if let Some(m) = monitors.iter().find(|m| m.index == mon_idx) {
-            if let Some(ref top_title) = m.top_window {
-                if policy::is_private_window("", top_title) {
-                    privacy_blocked = true;
-                    inspected_label = format!("Private window paused on {}", m.label);
-                }
-            }
-            if !privacy_blocked {
-                inspected_label = format!(
-                    "{}{}",
-                    m.label,
-                    m.top_window
-                        .as_deref()
-                        .map(|t| format!(" ({})", t))
-                        .unwrap_or_default()
-                );
-                target_rect = Some((m.x, m.y, m.width as i32, m.height as i32));
-            }
-        }
+    if let Some(m) = monitors.iter().find(|m| Some(m.index) == target_monitor) {
+        inspected_label = m.label.clone();
+        target_rect = Some((m.x, m.y, m.width as i32, m.height as i32));
     }
 
     // 2. Check explicit named app / window ("check chrome", "check discord", "amazon", "halo", etc.)
@@ -562,7 +509,7 @@ pub fn inspect_desktop_awareness(
         if let Some(win) = chosen_win {
             if policy::is_private_window(&win.app_name, &win.title) {
                 privacy_blocked = true;
-                inspected_label = format!("Private window paused ({})", win.app_name);
+                inspected_label = "Protected window".to_string();
             } else {
                 inspected_label =
                     format!("{} — {} (M{})", win.app_name, win.title, win.monitor_index);
@@ -575,73 +522,72 @@ pub fn inspect_desktop_awareness(
         }
     }
 
-    // 4. Capture Pointer Spotlight Crop (560x360 centered on mouse tip) — skipped during fast desktop agent steps!
     let mut pointer_ocr_text = String::new();
-    let mut pointer_crop_base64: Option<String> = None;
+    let mut pointer_crop_base64 = None;
+    let mut window_ocr_text = String::new();
+    let mut screen_image_base64 = None;
+    let mut final_inspected_rect = None;
+    let mut ui_elements = Vec::new();
 
-    let pointer_private = window_under_cursor
-        .as_ref()
-        .map(|w| policy::is_private_window(&w.app_name, &w.title))
-        .unwrap_or(false);
-
-    if !agent_fast_mode && !cursor_on_rom && !pointer_private && vw > 0 && vh > 0 {
-        let (cx0, cy0, cw, ch, rel_x, rel_y) =
-            compute_pointer_crop_rect(cursor_x, cursor_y, vx, vy, vw, vh, 560, 360);
-        if let Ok((mut rgba, black_frame)) = win32::capture_region_rgba(cx0, cy0, cw, ch) {
-            if !black_frame {
+    if let Some((rx, ry, rw, rh)) = target_rect {
+        match win32::capture_region_rgba(rx, ry, rw, rh) {
+            Err(win32::CaptureError::Privacy) | Ok((_, true)) => {
+                privacy_blocked = true;
+                inspected_label = "Protected area".to_string();
+            }
+            Err(win32::CaptureError::Unavailable(reason)) => return Err(reason),
+            Ok((mut rgba, false)) => {
+                final_inspected_rect = Some([rx, ry, rw, rh]);
                 if include_vision {
-                    // Direct in-memory ring annotation + ~4ms JPEG encode (skip slow redundant OCR when Vision sees pixels!)
-                    annotate_pointer_rgba(&mut rgba, rel_x, rel_y);
-                    pointer_crop_base64 = win32::encode_rgba_fast_vision_base64(&rgba, 560).ok();
-                } else if let Some(png_bytes) = encode_rgba_for_ocr_png(&rgba) {
-                    if let Ok(txt) = ocr::recognize_png_bytes(&png_bytes) {
-                        pointer_ocr_text = policy::redact_sensitive_text(txt.trim())
-                            .chars()
-                            .take(1200)
-                            .collect();
+                    if agent_fast_mode {
+                        ui_elements = uia::collect_window_ui_elements(
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            target_app_name.as_deref(),
+                        );
+                        if !ui_elements.is_empty() {
+                            uia::annotate_set_of_mark_rgba(&mut rgba, &ui_elements, rx, ry);
+                        }
                     }
+                    let max_w = if agent_fast_mode { 960 } else { 1024 };
+                    screen_image_base64 =
+                        Some(win32::encode_rgba_fast_vision_base64(&rgba, max_w)?);
+                } else {
+                    let raw = ocr::recognize_screen(&rgba)?;
+                    window_ocr_text = policy::redact_notification_text(raw.trim())
+                        .chars()
+                        .take(2400)
+                        .collect();
                 }
             }
         }
     }
 
-    // 5. Capture Targeted Window / Monitor (fast direct JPEG for Vision + Windows UIA Set-of-Mark in agent mode!)
-    let mut window_ocr_text = String::new();
-    let mut screen_image_base64: Option<String> = None;
-    let mut final_inspected_rect = target_rect.map(|(x, y, w, h)| [x, y, w, h]);
-    let mut ui_elements: Vec<UiElementMark> = Vec::new();
-
-    if !privacy_blocked {
-        if let Some((rx, ry, rw, rh)) = target_rect {
-            let clamped_w = rw.clamp(160, 3840);
-            let clamped_h = rh.clamp(120, 2160);
-            final_inspected_rect = Some([rx, ry, clamped_w, clamped_h]);
-            if let Ok((mut rgba, black_frame)) = win32::capture_region_rgba(rx, ry, clamped_w, clamped_h) {
-                if !black_frame {
-                    if include_vision {
-                        if agent_fast_mode {
-                            ui_elements = uia::collect_window_ui_elements(
-                                rx,
-                                ry,
-                                clamped_w,
-                                clamped_h,
-                                target_app_name.as_deref(),
-                            );
-                            if !ui_elements.is_empty() {
-                                uia::annotate_set_of_mark_rgba(&mut rgba, &ui_elements, rx, ry);
-                            }
-                        }
-                        // Direct ~10ms WIC JPEG (~40KB in agent mode vs ~1.5MB PNG) — minimal vision tokens!
-                        let max_w = if agent_fast_mode { 960 } else { 1024 };
-                        screen_image_base64 = win32::encode_rgba_fast_vision_base64(&rgba, max_w).ok();
-                    } else if let Some(png_bytes) = encode_rgba_for_ocr_png(&rgba) {
-                        if let Ok(txt) = ocr::recognize_png_bytes(&png_bytes) {
-                            window_ocr_text = policy::redact_sensitive_text(txt.trim())
-                                .chars()
-                                .take(2400)
-                                .collect();
-                        }
-                    }
+    // Scope the pointer spotlight to the pointer's own display. A request for another
+    // monitor or a named app never attaches pixels from an unrelated window.
+    if !privacy_blocked && !agent_fast_mode && !cursor_on_rom && hint_str.trim().is_empty() {
+        if let Some(m) = monitors.iter().find(|m| m.index == cursor_monitor_index) {
+            let (x, y, w, h, rel_x, rel_y) = compute_pointer_crop_rect(
+                cursor_x,
+                cursor_y,
+                m.x,
+                m.y,
+                m.width as i32,
+                m.height as i32,
+                560,
+                360,
+            );
+            if let Ok((mut rgba, false)) = win32::capture_region_rgba(x, y, w, h) {
+                if include_vision {
+                    annotate_pointer_rgba(&mut rgba, rel_x, rel_y);
+                    pointer_crop_base64 = win32::encode_rgba_fast_vision_base64(&rgba, 560).ok();
+                } else if let Ok(raw) = ocr::recognize_screen(&rgba) {
+                    pointer_ocr_text = policy::redact_notification_text(raw.trim())
+                        .chars()
+                        .take(1200)
+                        .collect();
                 }
             }
         }
@@ -657,13 +603,15 @@ pub fn inspect_desktop_awareness(
     diag::log_line(
         "VISION",
         &format!(
-            "inspect done in {}ms agent={} vision={} privacy_blocked={} img={}KB target='{}'",
+            "inspect done in {}ms agent={} vision={} privacy_blocked={} img={}KB",
             started.elapsed().as_millis(),
             agent_fast_mode,
             include_vision,
             privacy_blocked,
-            screen_image_base64.as_ref().map(|s| s.len() / 1024).unwrap_or(0),
-            inspected_label.chars().take(60).collect::<String>()
+            screen_image_base64
+                .as_ref()
+                .map(|s| s.len() / 1024)
+                .unwrap_or(0),
         ),
     );
 
@@ -674,8 +622,7 @@ pub fn inspect_desktop_awareness(
         cursor_on_rom,
         window_under_cursor: window_under_cursor
             .filter(|w| !policy::is_private_window(&w.app_name, &w.title)),
-        active_window: active_window
-            .filter(|w| !policy::is_private_window(&w.app_name, &w.title)),
+        active_window: active_window.filter(|w| !policy::is_private_window(&w.app_name, &w.title)),
         open_windows: safe_open_windows,
         monitors,
         inspected_label,
@@ -683,6 +630,7 @@ pub fn inspect_desktop_awareness(
         privacy_blocked,
         pointer_ocr_text,
         window_ocr_text,
+        screen_texts: None,
         pointer_crop_base64,
         screen_image_base64,
         ui_elements,
@@ -723,13 +671,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_monitor_hints() {
-        let mons = sample_monitors();
-        assert_eq!(parse_monitor_hint("check monitor 2", &mons), Some(2));
-        assert_eq!(parse_monitor_hint("look at my left screen", &mons), Some(1));
-        assert_eq!(parse_monitor_hint("check the second screen", &mons), Some(2));
-        assert_eq!(parse_monitor_hint("check main screen", &mons), Some(2));
-        assert_eq!(parse_monitor_hint("check chrome", &mons), None);
+    fn window_in_gap_belongs_to_display_with_most_visible_area() {
+        let mut mons = sample_monitors();
+        mons[1].y = 900;
+        assert_eq!(monitor_for_rect(&mons, -10, 600, 500, 500), Some(2));
+        assert_eq!(monitor_for_rect(&mons, 0, -100, 30, 30), None);
     }
 
     #[test]
@@ -758,6 +704,13 @@ mod tests {
                 height: 800,
             },
         ];
+        let mut mons = sample_monitors();
+        update_monitor_titles(&mut mons, &wins);
+        assert!(mons[0].top_window.is_none());
+        assert_eq!(
+            mons[1].top_window.as_deref(),
+            Some("YouTube — Guitar Tutorial")
+        );
         assert!(match_window_by_hint("bitwarden", &wins).is_none());
         let matched = match_window_by_hint("youtube", &wins).unwrap();
         assert_eq!(matched.app_name, "chrome.exe");

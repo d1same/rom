@@ -6,6 +6,9 @@
  * (alongside Rust `cargo test --lib`) so solved issues can never silently regress.
  */
 
+import { checkScreens } from "./screen-regression.mjs";
+import { checkLiveVoice } from "./voice-regression.mjs";
+import { checkAssistant } from "./assistant-regression.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -46,6 +49,8 @@ function loadTsModule(relPath, stubs = {}) {
 const secretGuard = loadTsModule("src/lib/secretGuard.ts", {});
 const brain = loadTsModule("src/lib/jarvisBrain.ts", {
   "./tauriApi": {},
+  "./assistant/confirmation": loadTsModule("src/lib/assistant/confirmation.ts", { "../tauriApi": {}, "../secretGuard": secretGuard }),
+  "./assistant/screens": loadTsModule("src/lib/assistant/screens.ts", { "../secretGuard": secretGuard }),
   "./skillPlaybooks": { resolveActiveSkills: async () => "" },
   "./secretGuard": secretGuard,
 });
@@ -294,6 +299,21 @@ check("Privacy & security gate: zero personal LAN IPs, forbidden copy, or unsafe
     assert.ok(!unsafeDom.test(txt), `Unsafe DOM/eval sink detected in ${path.relative(ROOT, f)}`);
   }
 });
+
+for (const [name, test] of [
+  ["Voice capture and playback lifecycle", checkLiveVoice],
+  ["Monitor routing, privacy and timed screen watches", checkScreens],
+  ["Confirmations, desktop tasks, voice follow-ups and reply preferences", checkAssistant],
+]) {
+  try {
+    await test(loadTsModule);
+    console.log("  PASS  " + name);
+    passed += 1;
+  } catch (err) {
+    console.error("  FAIL  " + name, err);
+    failed += 1;
+  }
+}
 
 console.log(`\nResult: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

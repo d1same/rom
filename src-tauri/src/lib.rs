@@ -1594,32 +1594,9 @@ fn emit_audio_level(app: AppHandle, level: f32) -> Result<(), String> {
 #[tauri::command]
 async fn transcribe_wav_base64(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
     wav_base64: String,
 ) -> Result<String, String> {
-    // When Google Gemini is active, use ultra-fast (~350ms) studio-accurate native audio transcription!
-    let gemini_cfg = state
-        .settings
-        .lock()
-        .ok()
-        .and_then(|s| {
-            if s.cloud_provider == "gemini" && !s.gemini_api_key.trim().is_empty() {
-                Some((s.gemini_api_key.clone(), s.gemini_model.clone()))
-            } else {
-                None
-            }
-        });
-
-    if let Some((api_key, model)) = gemini_cfg {
-        match cloud_ai::transcribe_audio_with_gemini(&api_key, &model, &wav_base64).await {
-            Ok(text) => return Ok(text),
-            Err(e) => {
-                diag::log_line("STT", &format!("gemini STT failed, falling back to local: {}", e));
-            }
-        }
-    }
-
-    // Ultra-fast (~550ms) persistent local warm whisper-server.exe in RAM (6x faster than cold CLI!)
+    // The answer provider is independent of the local speech recognition backend.
     if let Ok(Some(text)) = audio::transcribe_wav_via_warm_server(&app, &wav_base64).await {
         return Ok(text);
     }
@@ -1709,11 +1686,22 @@ fn log_frontend_diag(category: String, message: String) {
 }
 
 #[tauri::command]
-async fn execute_desktop_action(
+async fn preview_desktop_action(
     app: AppHandle,
     req: automation::DesktopActionRequest,
+) -> Result<automation::TargetPreview, String> {
+    tokio::task::spawn_blocking(move || automation::preview_desktop_action(&app, &req))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn execute_desktop_action(
+    app: AppHandle,
+    expected_target: String,
+    req: automation::DesktopActionRequest,
 ) -> Result<automation::DesktopActionResult, String> {
-    tokio::task::spawn_blocking(move || automation::execute_desktop_action(&app, req))
+    tokio::task::spawn_blocking(move || automation::execute_desktop_action(&app, req, &expected_target))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2217,6 +2205,7 @@ pub fn run() {
             clear_screen_overlay,
             emit_audio_level,
             transcribe_wav_base64,
+            preview_desktop_action,
             execute_desktop_action,
             inspect_desktop_awareness,
             get_second_brain_status,

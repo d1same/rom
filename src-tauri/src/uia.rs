@@ -157,7 +157,7 @@ fn role_label(ctrl_id: i32) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "windows")]
-fn process_name_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> String {
+pub(crate) fn process_name_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> String {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -250,10 +250,15 @@ pub fn collect_window_ui_elements(
                 return Vec::new();
             }
 
-            let proc_name = app_hint
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| process_name_for_hwnd(root_hwnd));
+            let (proc_name, title) = crate::awareness::window_probe::identity(root_hwnd);
+            if proc_name.is_empty()
+                || crate::policy::is_private_window(&proc_name, &title)
+                || app_hint
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some_and(|expected| !expected.eq_ignore_ascii_case(&proc_name))
+            {
+                return Vec::new();
+            }
             let is_browser = is_browser_process(&proc_name);
 
             let Ok(uia): Result<IUIAutomation, _> =
@@ -345,6 +350,11 @@ pub fn collect_window_ui_elements(
                 let Some(role) = role_label(ctrl.0) else {
                     return;
                 };
+                if matches!(role, "Edit" | "ComboBox")
+                    && node.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true)
+                {
+                    return;
+                }
                 let Ok(rect) = node.CurrentBoundingRectangle() else {
                     return;
                 };
@@ -395,7 +405,8 @@ pub fn collect_window_ui_elements(
                 let prio = score_element_priority(role, &name, w, rel_y);
                 let norm_x = ((cx - rx) as f64 / rw as f64).clamp(0.01, 0.99);
                 let norm_y = ((cy - ry) as f64 / rh as f64).clamp(0.01, 0.99);
-                let short_name: String = name.chars().take(48).collect();
+                let short_name: String = crate::policy::redact_notification_text(&name)
+                    .chars().take(48).collect();
                 hits.push((
                     prio,
                     cy,
@@ -500,24 +511,16 @@ pub fn collect_window_ui_elements(
                 })
                 .collect();
 
-            let preview: String = marks
-                .iter()
-                .take(5)
-                .map(|m| format!("[{}:{} '{}']", m.id, m.role, m.name.chars().take(18).collect::<String>()))
-                .collect::<Vec<_>>()
-                .join(" ");
-
             crate::diag::log_line(
                 "UIA",
                 &format!(
-                    "app='{}' browser={} doc={} scanned={} marks={} in {}ms top={}",
+                    "app='{}' browser={} doc={} scanned={} marks={} in {}ms",
                     proc_name,
                     is_browser,
                     inside_document,
                     visited,
                     marks.len(),
-                    started.elapsed().as_millis(),
-                    preview
+                    started.elapsed().as_millis()
                 ),
             );
             marks

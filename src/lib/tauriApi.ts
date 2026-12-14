@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveWindowCapture,
   ActiveWindowContext,
@@ -822,6 +822,12 @@ export async function speakTextQueued(text: string): Promise<string> {
   return invoke<string>("speak_text_queued", { text });
 }
 
+// Both webviews can start live voice. Stop the previous listener before opening a new mic.
+export async function claimMicrophone(owner: "hud" | "mascot"): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await emitTo(owner === "hud" ? "mascot" : "hud", "rom://release-microphone");
+}
+
 export async function toggleDirectVoice(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("toggle_direct_voice");
@@ -1037,10 +1043,15 @@ export async function transcribeWavBase64(wavBase64: string): Promise<string> {
   return invoke<string>("transcribe_wav_base64", { wavBase64 });
 }
 
+export async function previewDesktopAction(req: DesktopActionRequest): Promise<{ appName: string; token: string }> {
+  return invoke("preview_desktop_action", { req });
+}
+
 export async function executeDesktopAction(
-  req: DesktopActionRequest
+  req: DesktopActionRequest,
+  expectedTarget: string
 ): Promise<DesktopActionResult> {
-  return invoke<DesktopActionResult>("execute_desktop_action", { req });
+  return invoke<DesktopActionResult>("execute_desktop_action", { req, expectedTarget });
 }
 
 export async function inspectDesktopAwareness(

@@ -5,15 +5,15 @@ Living map of every user-facing feature in Rom, its key source files, adjacent a
 ---
 
 ## 1. Floating Companion & Quick Controls (Kibo / Orb)
-- **What users do:** Click Kibo to talk/interrupt, see live acoustic ripples & state animations, right-click or open Quick Menu, see clickable amber notification badge count, drag/perch across monitors.
-- **Key files:** `src/components/MascotApp.tsx`, `src/skins/MascotRenderer.tsx`, `src/components/QuickMenuApp.tsx`, `src-tauri/src/win32.rs`
+- **What users do:** Click Kibo to talk/interrupt, recognize the mint listening face, amber approval bubble and speaking ripples, right-click or open Quick Menu, see clickable amber notification badge count, drag/perch across monitors.
+- **Key files:** `src/components/MascotApp.tsx`, `src/skins/MascotRenderer.tsx`, `src/skins/kibo.css`, `src/skins/Mascot3DCanvas.tsx`, `src/skins/KiboPebbleSvg.tsx`, `src/components/QuickMenuApp.tsx`, `src-tauri/src/win32.rs`
 - **Adjacent regression checks:** Mic mute/echo lock during TTS, Quick Menu item click routing (`rom://switch-tab`), notification badge count sync.
-- **How to prove:** Build frontend, launch or render mascot/menu views, verify badge updates and state transitions.
+- **How to prove:** Build frontend, launch or render mascot/menu views, verify badge updates, compact size, WebGL fallback, reduced motion and state transitions.
 
 ## 2. Live Local Voice Pipeline (STT + VAD + Neural Piper TTS)
-- **What users do:** Speak full natural sentences (up to 15s) without mid-sentence cutoffs, hear calm consistent Piper speech without self-cutoff or sudden speed spikes, interrupt Rom by clicking Kibo.
-- **Key files:** `src/lib/liveVoice.ts`, `src/lib/speechStream.ts`, `src-tauri/src/audio.rs`, `src-tauri/src/voice.rs`
-- **Adjacent regression checks:** Post-speech echo cooldown (`650ms`), Piper `--noise_w <= 0.45` cadence stability, no double-period punctuation glitches, warm Whisper `-ac 768` + domain prompt.
+- **What users do:** Speak full natural sentences (up to 15s) without mid-sentence cutoffs, hear calm consistent Piper speech without self-cutoff or sudden speed spikes, interrupt Rom by clicking Kibo, or say *“stop listening”* between replies. Starting live voice in the HUD or Kibo asks the other window to release its microphone. Transcription follows local Whisper or Windows Speech settings, including when the selected answer provider is Gemini.
+- **Key files:** `src/lib/liveVoice.ts`, `src/lib/windowsVoice.ts`, `src/components/MascotApp.tsx`, `src/components/tabs/ChatTab.tsx`, `src/lib/speechStream.ts`, `src-tauri/src/audio.rs`, `src-tauri/src/voice.rs`
+- **Adjacent regression checks:** Pending microphone permission cancellation, disconnected devices, one active listener, short reply recovery, post-speech echo cooldown (`650ms`), Piper `--noise_w <= 0.45` cadence stability, no double-period punctuation glitches, warm Whisper `-ac 768` + domain prompt.
 - **How to prove:** Run `npm run test:regression` + `cargo test --offline --lib`, inspect `[STT]` & `[TTS]` timings (`speed=`, `dur=`) in `rom-diagnostics.log`.
 
 ## 3. Smart Window & Background Browser Tab Switching
@@ -31,7 +31,7 @@ Living map of every user-facing feature in Rom, its key source files, adjacent a
 ## 5. Multi-Client Email & Calendar + Confirm-Before-Writing
 - **What users do:** Check unread emails, search emails, check today's calendar (Classic Outlook COM, New Outlook `olk.exe` fallback, Gmail/Google Calendar in browser), and draft emails/replies with mandatory confirmation before opening/typing.
 - **Key files:** `src-tauri/src/actions.rs`, `src-tauri/src/uia.rs`, `src/components/MascotApp.tsx`, `src/lib/jarvisBrain.ts`
-- **Adjacent regression checks:** Confirm-before-write gate (`pendingVoiceDraftRef`) never auto-sends, `<current_time>` injected on every voice/vision/calendar/chat turn, Classic Outlook `.Display($false)` & New Outlook `Alt+Q` search.
+- **Adjacent regression checks:** One-shot approval (`src/lib/assistant/confirmation.ts`) for draft previews, draft-only typing without auto-send, numbered email follow-ups, `<current_time>` injected on every voice/vision/calendar/chat turn, Classic Outlook `.Display($false)` & New Outlook `Alt+Q` search.
 - **How to prove:** Run `npm run test:regression`, live LLM tool-call E2E check (`check_outlook(mode="create_draft")`, `search_website`, `switch_to_app_or_tab`).
 
 ## 6. Autonomous Visual Desktop Agent & Multi-Turn Follow-Ups
@@ -41,8 +41,8 @@ Living map of every user-facing feature in Rom, its key source files, adjacent a
 - **How to prove:** Run `npm run test:regression` + `cargo test --offline --lib` (`automation::tests`, `uia::tests`).
 
 ## 7. Defender-Safe Installed Apps Awareness & Launcher
-- **What users do:** Ask *"what apps do I have?"*, *"do I have Slack installed?"*, *"open Spotify"*, or *"open Notepad and ..."*.
-- **Key files:** `src-tauri/src/actions.rs` (`list_installed_apps`, `launch_app_or_tool`), `src/lib/tauriApi.ts`, `src/components/MascotApp.tsx`, `src/lib/jarvisBrain.ts`
+- **What users do:** Ask *"what apps do I have?"*, *"do I have Slack installed?"*, *"open Spotify"*, or *"open Notepad and ..."*. In voice or chat, confirm the offered app by name with *“yes”* to launch it.
+- **Key files:** `src-tauri/src/actions.rs` (`list_installed_apps`, `launch_app_or_tool`), `src/lib/assistant/voiceRoutes.ts`, `src/lib/tauriApi.ts`, `src/components/MascotApp.tsx`, `src/lib/jarvisBrain.ts`
 - **Adjacent regression checks:** Pure-Rust read-only Start Menu & Desktop `.lnk` scan (10-min cache), native `explorer.exe` launch (zero Registry scraping, zero WMI), filters out `"uninstall"` / `"readme"`.
 - **How to prove:** Run `cargo test --offline --lib` (`lists_installed_apps_safely_without_installers`).
 
@@ -51,3 +51,15 @@ Living map of every user-facing feature in Rom, its key source files, adjacent a
 - **Key files:** `src/components/HudApp.tsx`, `src/components/tabs/ChatTab.tsx`, `src/components/SettingsHubApp.tsx`, `src/lib/themes.ts`, `src/lib/secretGuard.ts`, `src/lib/skillPlaybooks.ts`, `src-tauri/src/skills.rs`, `src-tauri/src/db.rs`, `src-tauri/src/security.rs`, `src-tauri/src/policy.rs`, `src-tauri/src/updater.rs`, `src-tauri/src/ollama.rs`, `src-tauri/capabilities/passive.json`
 - **Adjacent regression checks:** Ollama/Gemini/LAN streaming without premature total-request timeout, DPAPI fail-closed encryption, SSRF/DNS URL validation, Second Brain path containment, SkillHawk obfuscation & symlink checks, SQLite WAL + `busy_timeout` + FTS5 query quoting, local `YYYY-MM-DD HH:MM` reminders, fail-closed SHA-256 update verification, Windows Job Object child-process cleanup, WCAG AA semantic theme tokens across dark & Paper Light themes, and lazy-loaded Three.js 3D pebble chunk.
 - **How to prove:** Run `scripts/verify.ps1` (`tsc --noEmit` + `scripts/regression-check.mjs` + `cargo test --offline --lib`) and `vite build`.
+
+## 9. Screen overview and local phrase watch
+- **What users do:** In the HUD, click **Check all screens** when multiple monitors are connected. In voice or chat, ask *“What needs attention across my screens?”*, *“What changed?”*, or *“Read monitor two.”* Ask *“Watch my screens for build complete”* to check visible text locally for up to ten minutes. Say *“stop watching”*, use the HUD stop button, or start a new chat to end that watch. Each window manages its own watch.
+- **How it works:** Overview questions send labeled, limited Windows OCR excerpts to the configured answer model. Single-display questions use a screenshot. A watch matches local text every 15 seconds after the previous check and stops on a match. It skips protected displays and does not send matches to the model, record the frames or trigger actions. Existing Screen Recall is independent.
+- **Key files:** `src/lib/assistant/screens.ts`, `src/lib/assistant/useAssistantSession.ts`, `src/lib/jarvisBrain.ts`, `src-tauri/src/awareness/`, `src-tauri/src/ocr.rs`, `src-tauri/src/observer.rs`, `src-tauri/src/win32.rs`.
+- **Adjacent checks:** Verify physical position versus number, unavailable monitors, portrait and negative coordinates, pointer isolation, private windows including those overlapping another display, masked HUD text, watch replacement, timeout, no stale results and local pinned OCR. Run `scripts/verify.ps1` including `scripts/screen-regression.mjs`.
+
+## 10. Task approval, hands-free follow-ups and learning
+- **What users do:** Enable **Allow Click, Type & Scroll** in **Brain & Safety**. Review proposed input, say or type *“yes”* or *“cancel”*, or use the confirmation buttons. The default asks before every desktop input. Typing requires approval even with that option off. Each prompt expires after 45 seconds. Kibo also listens for *“stop listening”* while waiting for a decision.
+- **Learning:** In **Brain & Safety → Memory & learning**, choose whether Rom recalls saved preferences and learns automatically. *“I prefer short answers”* and *“Actually, I prefer detailed answers”* update one saved preference. With automatic learning off, use *“Remember that I prefer short answers.”* Review or remove it in Saved Memories. Turning memory off preserves previous entries.
+- **Key files:** `src/lib/assistant/confirmation.ts`, `src/lib/assistant/preferences.ts`, `src/lib/assistant/voiceRoutes.ts`, `src/components/tabs/MemoryPanel.tsx`, `src-tauri/src/automation/target.rs`, `src-tauri/src/automation.rs`.
+- **Adjacent checks:** Verify that interruptions, expiry, changed target windows, duplicate approvals, ambiguous speech and disabled actions prevent execution. Check direct commands and each step of model-planned tasks, chat clear, memory opt-out, skill recall and clipboard preservation. Run `scripts/verify.ps1` including `scripts/assistant-regression.mjs` and `scripts/voice-regression.mjs`.

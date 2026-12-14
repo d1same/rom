@@ -1,32 +1,20 @@
 import * as THREE from "three";
-import type { MascotState } from "../../types/rom";
+import type { OrbColorPreset } from "../../types/rom";
+import { kiboFinish, type KiboState } from "../registry";
 import type { MascotTrick } from "../Mascot3DCanvas";
-
-export type OrbColorPreset = "cyan" | "mint" | "gold" | "violet";
-
-// 4 Rich Luxury Matte Stoneware Ceramic Palettes [crown, mid, base, halo]
-const KIBO_PALETTES: Record<OrbColorPreset, [number, number, number, number]> = {
-  // Default: Concept B Signature — Warm Espresso-Taupe Ceramic + Luminous Sage-Cream Halo
-  cyan: [0x78736b, 0x4c4842, 0x2b2825, 0xc9d6be],
-  // Eucalyptus Sage Ceramic + Mint Mist Halo
-  mint: [0x5d726a, 0x3b4d47, 0x222e2a, 0xbcded1],
-  // Warm Terracotta Clay Ceramic + Champagne Sand Halo
-  gold: [0x826a59, 0x574539, 0x342821, 0xe8d4b2],
-  // Dusk Slate Ceramic + Soft Lavender Mist Halo
-  violet: [0x686178, 0x454054, 0x292634, 0xd0caea],
-};
 
 export interface KiboPebbleHandle {
   group: THREE.Group;
   update: (
     dt: number,
     timeSec: number,
-    state: MascotState,
+    state: KiboState,
     audioLevel: number,
     palette: OrbColorPreset,
     lookX: number,
     lookY: number,
-    activeTrick: { trick: MascotTrick; progress: number } | null
+    activeTrick: { trick: MascotTrick; progress: number } | null,
+    reducedMotion: boolean,
   ) => void;
   dispose: () => void;
 }
@@ -54,6 +42,7 @@ const PEBBLE_FRAGMENT_SHADER = /* glsl */ `
   uniform vec2 uEyeOffset;
   uniform float uHaloEnergy;
   uniform float uEyeGlowStrength;
+  uniform float uBlush;
   varying vec3 vNormal;
   varying vec3 vViewPos;
   varying vec3 vLocalPos;
@@ -125,6 +114,12 @@ const PEBBLE_FRAGMENT_SHADER = /* glsl */ `
       float dRight = length((faceXY - vec2(0.205, 0.01)) * vec2(1.15, 0.85));
       float eyeBounce = (exp(-dLeft * 7.2) + exp(-dRight * 7.2)) * 0.16 * uEyeGlowStrength;
       col += uEyeGlowColor * eyeBounce;
+
+      // Soft rose inlays follow the face on the curved surface, even in profile.
+      vec2 cheek = (vec2(abs(faceXY.x), faceXY.y) - vec2(0.357, -0.124)) / vec2(0.092, 0.05);
+      float rosy = 0.32 * exp(-0.55 * dot(cheek, cheek))
+        + 0.68 * (1.0 - smoothstep(0.65, 1.15, length(cheek)));
+      col += vec3(0.62, 0.185, 0.125) * rosy * uBlush;
     }
 
     // Ultra-fine matte ceramic stoneware texture
@@ -328,6 +323,7 @@ export function createKiboPebble(): KiboPebbleHandle {
     uEyeOffset: { value: new THREE.Vector2(0, 0) },
     uHaloEnergy: { value: 0 },
     uEyeGlowStrength: { value: 1.0 },
+    uBlush: { value: 0.6 },
   };
   const pebbleMat = new THREE.ShaderMaterial({
     vertexShader: PEBBLE_VERTEX_SHADER,
@@ -385,6 +381,21 @@ export function createKiboPebble(): KiboPebbleHandle {
   rightEye.rotation.y = 0.14;
   rightEye.scale.set(1, 1, 0.44);
 
+  // Curve the pill into a happy crescent for a dance or a completed task.
+  const crescent = eyeGeo.clone().rotateZ(Math.PI / 2).scale(0.8, 0.46, 0.4);
+  const points = crescent.getAttribute("position");
+  for (let i = 0; i < points.count; i++) {
+    points.setY(i, points.getY(i) + 0.04 - 7 * points.getX(i) ** 2);
+  }
+  crescent.computeVertexNormals();
+  const happyEyes = new THREE.Group();
+  for (const eye of [leftEye, rightEye]) {
+    const arc = new THREE.Mesh(crescent, eyeMat);
+    arc.position.copy(eye.position);
+    happyEyes.add(arc);
+  }
+  faceGroup.add(happyEyes);
+
   // 6. Warm-Cream Expressive Mouth Pill (STRICTLY ONLY visible when ROM speaks — never when user talks!)
   const mouthUniforms = {
     uCoreColor: { value: new THREE.Color(0xfff2d2) },
@@ -423,17 +434,23 @@ export function createKiboPebble(): KiboPebbleHandle {
   let smoothUserListen = 0;
   let smoothLookX = 0;
   let smoothLookY = 0;
+  let attentive = 0;
+  let curious = 0;
   let nextBlinkAt = 2.6;
   let blinkPhase = 0;
   let ringClock = 0;
 
   return {
     group,
-    update(dt, t, state, audioLevel, palette, lookX, lookY, activeTrick) {
+    update(dt, t, state, audioLevel, palette, lookX, lookY, activeTrick, reducedMotion) {
       const clampedInputAudio = Math.max(0, Math.min(1, audioLevel));
       const isRomSpeaking = state === "speaking" || state === "on_call";
       const isThinking = state === "thinking" || state === "scanning";
       const isSleeping = state === "sleeping";
+      const isListening = state === "listening" || state === "confirming";
+      const ease = Math.min(1, dt * 9);
+      attentive += ((isListening ? 1 : 0) - attentive) * ease;
+      curious += ((state === "confirming" ? 1 : 0) - curious) * ease;
 
       // STRICT SEPARATION:
       // - `romSpeechTarget` drives Kibo's MOUTH and speaking bounce ONLY when Rom is talking!
@@ -453,7 +470,9 @@ export function createKiboPebble(): KiboPebbleHandle {
             : syllableWave;
       } else if (!isSleeping) {
         userListenTarget = clampedInputAudio;
-        if (state === "alert") {
+        if (isListening) {
+          userListenTarget = Math.max(userListenTarget, 0.28 + 0.10 * Math.sin(t * 2.8));
+        } else if (state === "alert") {
           userListenTarget = Math.max(userListenTarget, 0.42 + 0.24 * Math.abs(Math.sin(t * 6.0)));
         } else if (state === "celebrate") {
           userListenTarget = Math.max(userListenTarget, 0.48 + 0.22 * Math.sin(t * 9.0));
@@ -469,29 +488,11 @@ export function createKiboPebble(): KiboPebbleHandle {
       smoothLookX += (lookX - smoothLookX) * Math.min(1, dt * 7);
       smoothLookY += (lookY - smoothLookY) * Math.min(1, dt * 7);
 
-      const [pCrown, pMid, pBase, pHalo] = KIBO_PALETTES[palette] ?? KIBO_PALETTES.cyan;
-
-      if (state === "alert" || state === "on_hold") {
-        targetCrown.setHex(0x8a6d4f);
-        targetMid.setHex(0x5e4934);
-        targetBase.setHex(0x382a1e);
-        targetHalo.setHex(0xf2d39b);
-      } else if (isThinking) {
-        targetCrown.setHex(0x637382);
-        targetMid.setHex(0x3f4c59);
-        targetBase.setHex(0x242d36);
-        targetHalo.setHex(0xc2d8ec);
-      } else if (isSleeping) {
-        targetCrown.setHex(0x5b5853);
-        targetMid.setHex(0x3a3834);
-        targetBase.setHex(0x211f1d);
-        targetHalo.setHex(0x9da896);
-      } else {
-        targetCrown.setHex(pCrown);
-        targetMid.setHex(pMid);
-        targetBase.setHex(pBase);
-        targetHalo.setHex(pHalo);
-      }
+      const finish = kiboFinish(state, palette);
+      targetCrown.set(finish.crown);
+      targetMid.set(finish.mid);
+      targetBase.set(finish.base);
+      targetHalo.set(finish.halo);
 
       const cLerp = Math.min(1, dt * 5.0);
       pebbleUniforms.uColorCrown.value.lerp(targetCrown, cLerp);
@@ -500,6 +501,7 @@ export function createKiboPebble(): KiboPebbleHandle {
       pebbleUniforms.uColorHalo.value.lerp(targetHalo, cLerp);
       pebbleUniforms.uHaloEnergy.value = totalEnergy;
       pebbleUniforms.uEyeGlowStrength.value = isSleeping ? 0.35 : 0.95 + totalEnergy * 0.25;
+      pebbleUniforms.uBlush.value = isSleeping ? 0.22 : 0.58 + 0.25 * totalEnergy;
 
       // Calm breathing bob & subtle conversational bounce ONLY when Rom talks
       const breathFreq = isSleeping ? 1.15 : 2.0;
@@ -515,7 +517,8 @@ export function createKiboPebble(): KiboPebbleHandle {
             ? Math.sin(activeTrick.progress * Math.PI) * 0.07
             : 0;
 
-      bodyPivot.position.y = breathY + talkBounce + trickHop;
+      const peek = activeTrick?.trick === "peek" ? Math.sin(activeTrick.progress * Math.PI) : 0;
+      bodyPivot.position.set(0.13 * peek, breathY + talkBounce + trickHop + 0.04 * attentive, 0);
 
       // Subtle squash & stretch
       let sx = 1.0;
@@ -546,7 +549,7 @@ export function createKiboPebble(): KiboPebbleHandle {
 
       bodyPivot.rotation.y = smoothLookX * 0.30 + spinY;
       bodyPivot.rotation.x = smoothLookY * 0.20 + talkNodX;
-      bodyPivot.rotation.z = baseTiltZ;
+      bodyPivot.rotation.z = baseTiltZ - 0.23 * curious - 0.21 * peek;
 
       // Shadow follows bob height
       const shadowScale = 1.78 - bodyPivot.position.y * 0.55;
@@ -574,16 +577,14 @@ export function createKiboPebble(): KiboPebbleHandle {
       faceGroup.position.set(eyeOffsetX, 0.015 + eyeOffsetY, 0.615);
       pebbleUniforms.uEyeOffset.value.set(eyeOffsetX, eyeOffsetY);
 
-      const eyePerk = smoothUserListen * 0.12 + smoothRomSpeech * 0.08;
-      const eyeScaleY = isSleeping
-        ? 0.14
-        : state === "celebrate"
-          ? 0.56
-          : (1.0 + eyePerk) * blinkSquash;
+      const eyePerk = smoothUserListen * 0.12 + smoothRomSpeech * 0.08 + attentive * 0.1;
+      happyEyes.visible = state === "celebrate" || (!isSleeping && activeTrick?.trick === "dance");
+      leftEye.visible = rightEye.visible = !happyEyes.visible;
+      const eyeScaleY = isSleeping ? 0.14 : (1.0 + eyePerk) * blinkSquash;
       const eyeScaleX = isSleeping ? 1.24 : 1.0 + (1.0 - blinkSquash) * 0.15;
 
       leftEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY), 0.44);
-      rightEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY), 0.44);
+      rightEye.scale.set(eyeScaleX, Math.max(0.1, eyeScaleY * (1 - 0.21 * curious)), 0.44);
       leftEyeShadow.scale.set(0.24 * eyeScaleX, 0.36 * Math.max(0.2, eyeScaleY), 1);
       rightEyeShadow.scale.set(0.24 * eyeScaleX, 0.36 * Math.max(0.2, eyeScaleY), 1);
       eyeUniforms.uOpacity.value = isSleeping ? 0.62 : 0.99;
@@ -617,7 +618,7 @@ export function createKiboPebble(): KiboPebbleHandle {
         : smoothUserListen > 0.06
           ? 0.38 + smoothUserListen * 0.36
           : 0.12;
-      ringClock += dt * ringSpeed;
+      ringClock = reducedMotion ? 0.17 : ringClock + dt * ringSpeed;
 
       for (let i = 0; i < waveRings.length; i++) {
         const ring = waveRings[i];

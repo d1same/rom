@@ -98,7 +98,7 @@ export const HudApp: React.FC = () => {
       listRadarItems(false),
     ]);
     setOllama(ol);
-    if (ctx) setActiveContext(ctx);
+    setActiveContext(ctx);
     setMonitors(mons);
     setRecentActivity(recent);
     setNotifications(items);
@@ -166,7 +166,7 @@ export const HudApp: React.FC = () => {
     };
 
     sub<RomSettings>("rom://settings-updated", setSettings);
-    sub<ActiveWindowContext>("rom://active-context", setActiveContext);
+    sub<ActiveWindowContext | null>("rom://active-context", setActiveContext);
     sub<RecentActivityItem[]>("rom://recent-activity", setRecentActivity);
     sub<number>("rom://radar-updated", () => {
       void refreshNotifications();

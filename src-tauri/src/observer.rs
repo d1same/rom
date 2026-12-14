@@ -146,60 +146,56 @@ fn is_deep_work_app(app_name: &str, title: &str) -> bool {
 pub fn get_foreground_window_info() -> Option<(String, String)> {
     #[cfg(target_os = "windows")]
     {
-        use windows::core::PWSTR;
-        use windows::Win32::Foundation::{CloseHandle, HWND};
-        use windows::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        };
-
-        unsafe {
-            let hwnd: HWND = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return None;
-            }
-            let len = GetWindowTextLengthW(hwnd);
-            let title = if len > 0 {
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let copied = GetWindowTextW(hwnd, &mut buf);
-                String::from_utf16_lossy(&buf[..copied as usize])
-            } else {
-                String::new()
-            };
-
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let mut app_name = "unknown".to_string();
-            if pid != 0 {
-                if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                    let mut pbuf = vec![0u16; 512];
-                    let mut size = pbuf.len() as u32;
-                    if QueryFullProcessImageNameW(
-                        handle,
-                        PROCESS_NAME_WIN32,
-                        PWSTR(pbuf.as_mut_ptr()),
-                        &mut size,
-                    )
-                    .is_ok()
-                    {
-                        let full_path = String::from_utf16_lossy(&pbuf[..size as usize]);
-                        if let Some(name) = full_path.rsplit(['\\', '/']).next() {
-                            app_name = name.to_string();
-                        }
-                    }
-                    let _ = CloseHandle(handle);
-                }
-            }
-
-            Some((app_name, title))
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
         }
+        Some(crate::awareness::window_probe::identity(hwnd))
     }
     #[cfg(not(target_os = "windows"))]
     {
         None
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Focus {
+    Rom,
+    Blocked,
+    Work(String, String),
+}
+
+fn classify_focus(active: Option<(String, String)>) -> Focus {
+    match active {
+        Some((app, _)) if app.eq_ignore_ascii_case("rom.exe") => Focus::Rom,
+        Some((app, title))
+            if !app.is_empty()
+                && !title.is_empty()
+                && !policy::is_private_window(&app, &title) =>
+        {
+            Focus::Work(app, policy::redact_notification_text(&title))
+        }
+        _ => Focus::Blocked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_distinguishes_hud_from_blackout_and_scrubs_work_titles() {
+        let focus = |app: &str, title: &str| classify_focus(Some((app.into(), title.into())));
+        assert_eq!(focus("ROM.exe", "Rom"), Focus::Rom);
+        assert_eq!(focus("chrome.exe", "Incognito"), Focus::Blocked);
+        assert_eq!(focus("KeePass.exe", "Vault"), Focus::Blocked);
+        assert_eq!(focus("", "Unknown"), Focus::Blocked);
+        assert_eq!(classify_focus(None), Focus::Blocked);
+        assert_eq!(
+            focus("editor.exe", "Ticket #10824 password=abcd1234"),
+            Focus::Work("editor.exe".into(), "Ticket #10824 password=[REDACTED]".into()),
+        );
     }
 }
 
@@ -492,8 +488,9 @@ pub fn inspect_window_after_delay(
     known_clients: &[String],
 ) -> Result<WindowInspection, String> {
     thread::sleep(Duration::from_millis(delay_ms.clamp(0, 6000)));
-    let (app_name, window_title) =
-        get_foreground_window_info().ok_or_else(|| "No active window detected".to_string())?;
+    let Focus::Work(app_name, window_title) = classify_focus(get_foreground_window_info()) else {
+        return Err("No public work window is in focus.".to_string());
+    };
     let detected_client = extract_client_name(&window_title, known_clients);
     let detected_ticket = extract_ticket_id(&window_title);
     let raw_tokens: Vec<String> = window_title
@@ -569,24 +566,47 @@ pub fn spawn_background_observer(app: AppHandle) {
                         s.screen_recall_enabled,
                         s.screen_recall_days.clamp(1, 30),
                     ),
-                    Err(_) => (vec![], 25, true, true, true, 7),
+                    Err(_) => (vec![], 25, false, false, false, 7),
                 };
                 cfg
             };
 
             // 1. Active Window Focus, Dwell, Context-Switch Anchor & Auto-Timeline
-            if let Some((app_name, title)) = get_foreground_window_info() {
-                if !app_name.eq_ignore_ascii_case("rom.exe")
-                    && !title.is_empty()
-                    && !policy::is_private_window(&app_name, &title)
-                {
+            match classify_focus(get_foreground_window_info()) {
+                Focus::Rom => {} // Preserve the work context while the user asks Rom about it.
+                Focus::Blocked => {
+                    if !current_key.is_empty() {
+                        let seconds = unflushed_start.elapsed().as_secs();
+                        if seconds >= 15 {
+                            let _ = db::record_timeline_chunk(
+                                &current_app, &current_title, current_client.as_deref(),
+                                current_ticket.as_deref(), seconds,
+                            );
+                        }
+                        // End the dwell session so private time cannot be charged to the last ticket.
+                        current_key.clear();
+                        current_title.clear();
+                        current_app.clear();
+                        current_client = None;
+                        current_ticket = None;
+                        last_emitted_ctx_key.clear();
+                        if let Ok(mut context) = app.state::<AppState>().active_context.lock() {
+                            *context = None;
+                        }
+                        let _ = app.emit("rom://active-context", None::<ActiveWindowContext>);
+                    }
+                }
+                Focus::Work(app_name, title) => {
                     let client = extract_client_name(&title, &known_clients);
                     let ticket = extract_ticket_id(&title);
                     let key = format!("{}::{}", app_name, ticket.as_deref().unwrap_or(&title));
                     let is_teams = app_name.to_lowercase().contains("teams");
                     let is_reading = is_reading_heavy_window(&title);
 
+                    let title_changed = title != current_title;
                     if key != current_key {
+                        rabbit_nudged_key.clear();
+                        reading_nudged_key.clear();
                         // Only flush the UNFLUSHED remainder so >60s sessions are NEVER double-counted!
                         let unflushed_sec = unflushed_start.elapsed().as_secs();
                         let total_dwell = dwell_start.elapsed().as_secs();
@@ -650,6 +670,10 @@ pub fn spawn_background_observer(app: AppHandle) {
                         unflushed_start = Instant::now();
                     }
 
+                    if title_changed {
+                        current_title = title.clone();
+                        current_client = client.clone();
+                    }
                     let dwell_sec = dwell_start.elapsed().as_secs();
                     let ctx = ActiveWindowContext {
                         app_name: app_name.clone(),
@@ -664,7 +688,7 @@ pub fn spawn_background_observer(app: AppHandle) {
                         *g = Some(ctx.clone());
                     }
                     let dwell_min = dwell_sec / 60;
-                    if last_emitted_ctx_key != current_key || last_emitted_ctx_min != dwell_min {
+                    if title_changed || last_emitted_ctx_key != current_key || last_emitted_ctx_min != dwell_min {
                         last_emitted_ctx_key = current_key.clone();
                         last_emitted_ctx_min = dwell_min;
                         let _ = app.emit("rom://active-context", ctx);
@@ -854,22 +878,30 @@ pub fn spawn_background_observer(app: AppHandle) {
                 && !policy::is_private_window(&current_app, &current_title)
             {
                 last_recall_poll = Instant::now();
-                // Re-verify live foreground window right before capture to prevent Alt-Tab TOCTOU!
                 if let Some((live_app, live_title)) = get_foreground_window_info() {
-                    if !policy::is_private_window(&live_app, &live_title) {
-                        if let Some(png_bytes) = win32::capture_foreground_window_png() {
-                            let live_client = extract_client_name(&live_title, &known_clients);
-                            // Offload WinRT OCR so a slow OCR call never stalls the observer loop
+                    if live_app == current_app
+                        && !policy::is_private_window(&live_app, &live_title)
+                        && policy::redact_notification_text(&live_title) == current_title
+                    {
+                        if let Some(frame) = win32::capture_foreground_window(&live_app, &live_title) {
+                            let safe_title = current_title.clone();
+                            let live_client = current_client.clone();
+                            let handle = app.clone();
                             thread::spawn(move || {
-                                if let Ok(raw_text) = ocr::recognize_png_bytes(&png_bytes) {
-                                    let safe_text = policy::redact_sensitive_text(&raw_text);
-                                    let _ = db::record_screen_recall(
-                                        &live_app,
-                                        &live_title,
-                                        live_client.as_deref(),
-                                        &safe_text,
-                                        recall_days,
-                                    );
+                                if let Ok(raw_text) = ocr::recognize_screen(&frame) {
+                                    let safe_text = policy::redact_notification_text(&raw_text);
+                                    let enabled = handle.state::<AppState>().settings.lock()
+                                        .map(|s| s.screen_recall_enabled)
+                                        .unwrap_or(false);
+                                    if enabled {
+                                        let _ = db::record_screen_recall(
+                                            &live_app,
+                                            &safe_title,
+                                            live_client.as_deref(),
+                                            &safe_text,
+                                            recall_days,
+                                        );
+                                    }
                                 }
                             });
                         }

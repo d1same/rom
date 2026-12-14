@@ -1,0 +1,37 @@
+@media (prefers-reduced-motion: no-preference) {
+  .kibo-blink,
+  .kibo-talk,
+  .kibo-pulse {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+
+  .kibo-blink {
+    animation: kibo-blink 4.3s linear infinite;
+  }
+
+  .kibo-pulse {
+    animation: kibo-pulse 2s ease-out infinite;
+  }
+
+  .kibo-talk {
+    animation: kibo-talk 420ms ease-in-out infinite alternate;
+  }
+}
+
+@keyframes kibo-blink {
+  0%, 75%, 79%, 100% { transform: scaleY(1); }
+  77% { transform: scaleY(.12); }
+}
+
+@keyframes kibo-pulse {
+  from { transform: scale(.94); }
+  to { transform: scale(1.05); opacity: .2; }
+}
+
+@keyframes kibo-talk {
+  0% { transform: scale(1, .5); }
+  35% { transform: scale(.8, 1.1); }
+  68% { transform: scale(1, .68); }
+  100% { transform: scale(.9, 1.3); }
+}

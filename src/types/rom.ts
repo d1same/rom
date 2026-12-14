@@ -630,6 +630,7 @@ export interface DesktopAwareness {
   privacyBlocked: boolean;
   pointerOcrText: string;
   windowOcrText: string;
+  screenTexts?: { monitorIndex: number; text: string }[];
   pointerCropBase64: string | null;
   screenImageBase64: string | null;
   uiElements?: UiElementMark[];

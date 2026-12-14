@@ -14,6 +14,8 @@ use crate::state::{app_data_dir, AppState};
 use crate::{db, diag, security, win32};
 
 const WHISPER_SERVER_PORT: u16 = 11438;
+// 15.36 s covers the full 15 s voice turn and its pre-roll on both Whisper paths.
+const WHISPER_AUDIO_CONTEXT: &str = "768";
 
 const WHISPER_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
 const WHISPER_FALLBACK_URL: &str =
@@ -114,6 +116,8 @@ fn shared_whisper_http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(Duration::from_secs(8))
                 .tcp_nodelay(true)
@@ -171,7 +175,7 @@ fn ensure_warm_whisper_running(model_key: &str, language_mode: &str) -> Result<b
         "-t".into(),
         threads.to_string(),
         "-ac".into(),
-        "768".into(), // 15.36s audio ctx -> covers full natural sentences without truncation while staying fast on CPU
+        WHISPER_AUDIO_CONTEXT.into(),
         "-bs".into(),
         "1".into(),
         "-bo".into(),
@@ -241,12 +245,16 @@ pub fn shutdown_warm_whisper() {}
 pub fn prewarm_whisper_server(app: &AppHandle) {
     #[cfg(target_os = "windows")]
     {
-        let (model_key, lang) = app
+        let Some((model_key, lang)) = app
             .state::<AppState>()
             .settings
             .lock()
+            .ok()
+            .filter(|s| s.stt_backend == "whisper_builtin")
             .map(|s| (s.stt_whisper_model.clone(), s.stt_language.clone()))
-            .unwrap_or_else(|_| ("small-q5_1".to_string(), "auto".to_string()));
+        else {
+            return;
+        };
         let _ = ensure_warm_whisper_running(&model_key, &lang);
     }
     #[cfg(not(target_os = "windows"))]
@@ -268,6 +276,16 @@ fn clean_whisper_transcript(raw: &str) -> String {
         .to_string()
 }
 
+fn parse_warm_transcript(body: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Transcript {
+        text: String,
+    }
+    let response: Transcript = serde_json::from_str(body)
+        .map_err(|_| "Whisper did not return a transcript.".to_string())?;
+    Ok(clean_whisper_transcript(&response.text))
+}
+
 /// Ultra-fast (~550ms) 100% local in-RAM STT via our persistent `whisper-server.exe` on 127.0.0.1:11438.
 /// Zero temp WAV files written to disk; returns `Ok(None)` if `whisper-server.exe` is unavailable so CLI fallback runs.
 pub async fn transcribe_wav_via_warm_server(
@@ -284,18 +302,16 @@ pub async fn transcribe_wav_via_warm_server(
     {
         use base64::Engine;
 
-        let (model_key, language_mode, known_clients) = app
+        let Some((model_key, language_mode)) = app
             .state::<AppState>()
             .settings
             .lock()
-            .map(|s| {
-                (
-                    s.stt_whisper_model.clone(),
-                    s.stt_language.clone(),
-                    s.known_clients.clone(),
-                )
-            })
-            .unwrap_or_else(|_| ("small-q5_1".to_string(), "auto".to_string(), vec![]));
+            .ok()
+            .filter(|s| s.stt_backend == "whisper_builtin")
+            .map(|s| (s.stt_whisper_model.clone(), s.stt_language.clone()))
+        else {
+            return Ok(None);
+        };
 
         let mk_clone = model_key.clone();
         let lm_clone = language_mode.clone();
@@ -323,7 +339,7 @@ pub async fn transcribe_wav_via_warm_server(
             .as_bytes(),
         );
         body.extend_from_slice(&raw);
-        let vocab_prompt = build_whisper_vocab_prompt(&known_clients);
+        let vocab_prompt = build_whisper_vocab_prompt(app);
         body.extend_from_slice(
             format!(
                 "\r\n--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{b}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n--{b}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{p}\r\n--{b}--\r\n",
@@ -349,12 +365,8 @@ pub async fn transcribe_wav_via_warm_server(
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    let txt = resp.text().await.unwrap_or_default();
-                    let raw_text = serde_json::from_str::<serde_json::Value>(&txt)
-                        .ok()
-                        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
-                        .unwrap_or(txt);
-                    let cleaned = clean_whisper_transcript(&raw_text);
+                    let txt = resp.text().await.map_err(|e| e.to_string())?;
+                    let cleaned = parse_warm_transcript(&txt)?;
                     diag::log_line(
                         "STT",
                         &format!(
@@ -376,7 +388,9 @@ pub async fn transcribe_wav_via_warm_server(
                 }
                 Err(e) => {
                     last_err = e.to_string();
-                    if attempt < 7 {
+                    // Only retry a starting server. Replaying an inference timeout
+                    // eight times can leave the mic unavailable for over a minute.
+                    if e.is_connect() && !e.is_timeout() && attempt < 7 {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         continue;
                     }
@@ -733,8 +747,14 @@ pub fn set_ram_call_monitor(app: AppHandle, enable: bool) -> AudioStreamTelemetr
     }
 }
 
-/// Builds a compact MSP + personal memory vocabulary prompt so Whisper nails accents & technical jargon!
-fn build_whisper_vocab_prompt(known_clients: &[String]) -> String {
+/// Only load learned vocabulary while memory is enabled, on every STT path.
+fn build_whisper_vocab_prompt(app: &AppHandle) -> String {
+    let (known_clients, memory_enabled) = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| (s.known_clients.clone(), s.memory_enabled))
+        .unwrap_or_default();
     let mut terms: Vec<String> = vec![
         "HaloPSA".into(),
         "Cordon".into(),
@@ -759,9 +779,11 @@ fn build_whisper_vocab_prompt(known_clients: &[String]) -> String {
             terms.push(c.trim().to_string());
         }
     }
-    for m in db::get_speech_vocab_hints().into_iter().take(15) {
-        if !terms.iter().any(|t| t.eq_ignore_ascii_case(&m)) {
-            terms.push(m);
+    if memory_enabled {
+        for m in db::get_speech_vocab_hints().into_iter().take(15) {
+            if !terms.iter().any(|t| t.eq_ignore_ascii_case(&m)) {
+                terms.push(m);
+            }
         }
     }
     let joined = terms.join(", ");
@@ -774,7 +796,7 @@ fn build_whisper_vocab_prompt(known_clients: &[String]) -> String {
 /// - Ephemeral 16 kHz mono WAV is wiped immediately after transcription (zero retention).
 /// - Falls back cleanly to locale-aware Windows `System.Speech` if Whisper isn't installed yet.
 pub fn capture_voice_brain_dump_once(app: &AppHandle) -> Result<String, String> {
-    let (stt_backend, whisper_model, stt_lang, win_locale, known_clients) = app
+    let (stt_backend, whisper_model, stt_lang, win_locale) = app
         .state::<AppState>()
         .settings
         .lock()
@@ -784,7 +806,6 @@ pub fn capture_voice_brain_dump_once(app: &AppHandle) -> Result<String, String> 
                 s.stt_whisper_model.clone(),
                 s.stt_language.clone(),
                 s.stt_windows_locale.clone(),
-                s.known_clients.clone(),
             )
         })
         .unwrap_or_else(|_| {
@@ -793,7 +814,6 @@ pub fn capture_voice_brain_dump_once(app: &AppHandle) -> Result<String, String> 
                 "small-q5_1".to_string(),
                 "auto".to_string(),
                 "auto".to_string(),
-                vec![],
             )
         });
 
@@ -801,7 +821,7 @@ pub fn capture_voice_brain_dump_once(app: &AppHandle) -> Result<String, String> 
         if let Some(cli) = find_whisper_cli() {
             let model_path = whisper_model_path(&whisper_model);
             if model_path.exists() {
-                let vocab = build_whisper_vocab_prompt(&known_clients);
+                let vocab = build_whisper_vocab_prompt(app);
                 return capture_with_whisper(&cli, &model_path, &stt_lang, &vocab);
             }
         }
@@ -910,19 +930,10 @@ $outFile = $env:ROM_MIC_WAV
 
     let out = out.map_err(|e| format!("Whisper transcription failed: {}", e))?;
     let raw = String::from_utf8_lossy(&out.stdout);
-    let cleaned = raw
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| {
-            !l.is_empty()
-                && !l.eq_ignore_ascii_case("[BLANK_AUDIO]")
-                && !l.starts_with('[')
-                && !l.starts_with('(')
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string();
+    if !out.status.success() {
+        return Err("Whisper could not transcribe the recording.".to_string());
+    }
+    let cleaned = clean_whisper_transcript(&raw);
 
     if cleaned.is_empty() {
         return Err("Didn't catch clear speech — try speaking a bit closer to your mic.".to_string());
@@ -1022,35 +1033,41 @@ pub fn transcribe_wav_base64(app: &AppHandle, wav_b64: &str) -> Result<String, S
         return Err("Audio clip too short or exceeds 8 MB safety limit.".to_string());
     }
 
-    let (model_key, language_mode, clients) = app
+    let (use_whisper, model_key, language_mode, locale) = app
         .state::<AppState>()
         .settings
         .lock()
         .map(|s| {
             (
+                s.stt_backend == "whisper_builtin",
                 s.stt_whisper_model.clone(),
                 s.stt_language.clone(),
-                s.known_clients.clone(),
+                s.stt_windows_locale.clone(),
             )
         })
-        .unwrap_or_else(|_| ("small-q5_1".to_string(), "auto".to_string(), Vec::new()));
+        .map_err(|e| e.to_string())?;
 
+    static CLIP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let wav_path = security::private_cache_dir().join(format!(
-        "rom_live_vad_{}_{}.wav",
+        "rom_live_vad_{}_{}_{}.wav",
         std::process::id(),
-        chrono::Utc::now().timestamp_millis()
+        chrono::Utc::now().timestamp_millis(),
+        CLIP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&wav_path, &raw).map_err(|e| format!("Failed writing ephemeral WAV: {}", e))?;
+    if let Err(err) = fs::write(&wav_path, &raw) {
+        let _ = fs::remove_file(&wav_path);
+        return Err(format!("Failed writing ephemeral WAV: {}", err));
+    }
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        if let Some(cli) = find_whisper_cli() {
+        if let Some(cli) = find_whisper_cli().filter(|_| use_whisper) {
             let model_path = whisper_model_path(&model_key);
             if model_path.exists() {
-                let vocab_prompt = build_whisper_vocab_prompt(&clients);
+                let vocab_prompt = build_whisper_vocab_prompt(app);
                 let threads = std::thread::available_parallelism()
                     .map(|n| (n.get() / 2).clamp(2, 6))
                     .unwrap_or(4);
@@ -1062,7 +1079,7 @@ pub fn transcribe_wav_base64(app: &AppHandle, wav_b64: &str) -> Result<String, S
                     "-t".into(),
                     threads.to_string(),
                     "-ac".into(),
-                    "512".into(),
+                    WHISPER_AUDIO_CONTEXT.into(),
                     "-bs".into(),
                     "1".into(),
                     "-bo".into(),
@@ -1094,27 +1111,25 @@ pub fn transcribe_wav_base64(app: &AppHandle, wav_b64: &str) -> Result<String, S
                 let _ = fs::remove_file(&wav_path);
 
                 let out = out.map_err(|e| format!("Whisper failed: {}", e))?;
-                let text = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|l| l.trim())
-                    .filter(|l| {
-                        !l.is_empty()
-                            && !l.eq_ignore_ascii_case("[BLANK_AUDIO]")
-                            && !l.starts_with('[')
-                            && !l.starts_with('(')
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .trim()
-                    .to_string();
-                return Ok(text);
+                if !out.status.success() {
+                    return Err("Whisper could not transcribe the recording.".to_string());
+                }
+                return Ok(clean_whisper_transcript(&String::from_utf8_lossy(&out.stdout)));
             }
         }
 
-        // Zero-download Windows SAPI WAV fallback when Whisper isn't installed yet
+        // Windows SAPI when selected explicitly or when Whisper isn't installed yet.
         let ps = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Speech
-$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$loc = $env:ROM_STT_LOCALE
+if ($loc -and $loc -ne 'auto') {
+    try { $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine([System.Globalization.CultureInfo]::GetCultureInfo($loc)) }
+    catch { $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine }
+} else {
+    $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+}
 $r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
 $r.SetInputToWaveFile($env:ROM_LIVE_WAV)
 $parts = @()
@@ -1128,11 +1143,15 @@ Write-Output ($parts -join ' ')
 "#;
         let mut pcmd = Command::new("powershell.exe");
         pcmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .env("ROM_STT_LOCALE", windows_speech_locale(&locale))
             .env("ROM_LIVE_WAV", wav_path.to_string_lossy().to_string())
             .creation_flags(CREATE_NO_WINDOW);
         let out = run_command_with_timeout(pcmd, Duration::from_secs(10));
         let _ = fs::remove_file(&wav_path);
         let out = out.map_err(|e| format!("Windows Speech failed: {}", e))?;
+        if !out.status.success() {
+            return Err("Windows Speech unavailable. Check your speech language or install Whisper.".to_string());
+        }
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
     }
 
@@ -1153,16 +1172,20 @@ fn capture_with_whisper(
     Err("Local microphone capture is Windows-only.".to_string())
 }
 
+fn windows_speech_locale(locale: &str) -> &str {
+    match locale.trim() {
+        "en-US" | "en-GB" | "en-AU" | "en-IN" | "en-CA" => locale.trim(),
+        _ => "auto",
+    }
+}
+
 fn capture_with_windows_speech(locale: &str) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let safe_locale = match locale.trim() {
-            "en-US" | "en-GB" | "en-AU" | "en-IN" | "en-CA" => locale.trim(),
-            _ => "auto",
-        };
+        let safe_locale = windows_speech_locale(locale);
 
         let script = r#"
 Add-Type -AssemblyName System.Speech
@@ -1203,5 +1226,26 @@ $rec.Dispose()
     {
         let _ = locale;
         Err("Local Windows Speech Recognition is Windows-only.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_whisper_accepts_only_transcript_text() {
+        let reply = r#"{"text":"[BLANK_AUDIO]\nOpen my calendar.\n(music)\nFor tomorrow."}"#;
+        assert_eq!(parse_warm_transcript(reply).unwrap(), "Open my calendar. For tomorrow.");
+        assert_eq!(parse_warm_transcript(r#"{"text":"(noise)"}"#).unwrap(), "");
+        assert!(parse_warm_transcript(r#"{"error":"model loading"}"#).is_err());
+        assert!(parse_warm_transcript("yes").is_err());
+    }
+
+    #[test]
+    fn speech_locale_falls_back_for_unknown_selections() {
+        assert_eq!(windows_speech_locale(" en-GB "), "en-GB");
+        assert_eq!(windows_speech_locale(""), "auto");
+        assert_eq!(windows_speech_locale("unknown"), "auto");
     }
 }

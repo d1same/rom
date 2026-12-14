@@ -1,12 +1,14 @@
 import React, { useEffect, useRef } from "react";
 import * as THREE from "three";
-import type { MascotState, OrbColorPreset } from "../types/rom";
+import type { OrbColorPreset } from "../types/rom";
+import type { KiboState } from "./registry";
 import { createKiboPebble } from "./mascot3d/kiboPebble";
 
 export type MascotTrick = "spin360" | "flip360" | "stretch" | "peek" | "dance";
 
 interface Mascot3DCanvasProps {
-  state: MascotState;
+  state: KiboState;
+  reducedMotion: boolean;
   orbColor?: OrbColorPreset;
   size?: number;
   lookX: number;
@@ -20,6 +22,7 @@ interface Mascot3DCanvasProps {
 
 export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   state,
+  reducedMotion,
   orbColor = "cyan",
   size = 136,
   lookX,
@@ -33,8 +36,9 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const initialSizeRef = useRef(size);
-  const propsRef = useRef({ state, orbColor, lookX, lookY, audioLevel });
-  propsRef.current = { state, orbColor, lookX, lookY, audioLevel };
+  const propsRef = useRef({ state, orbColor, lookX, lookY, audioLevel, reducedMotion });
+  propsRef.current = { state, orbColor, lookX, lookY, audioLevel, reducedMotion };
+  const requestFrame = useRef<(() => void) | null>(null);
 
   const trickRef = useRef<{ trick: MascotTrick; start: number } | null>(null);
   const squishStartRef = useRef<number>(0);
@@ -61,16 +65,26 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
   }, [size]);
 
   useEffect(() => {
+    requestFrame.current?.();
+  }, [size, state, orbColor, reducedMotion]);
+
+  useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
 
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("webgl2", {
         alpha: true,
         antialias: true,
         powerPreference: "low-power",
       });
+      if (!context) {
+        onWebGlError?.();
+        return;
+      }
+      renderer = new THREE.WebGLRenderer({ canvas, context });
     } catch {
       onWebGlError?.();
       return;
@@ -107,26 +121,22 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
     let lastFrameMs = performance.now();
     let rafId = 0;
     const t0 = performance.now();
-    const reducedMotionQuery =
-      typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-reduced-motion: reduce)")
-        : null;
-    let prefersReduced = reducedMotionQuery?.matches ?? false;
     let paused = document.hidden;
 
     const renderFrame = (now: number) => {
-      const dt = Math.min((now - lastFrameMs) * 0.001, 0.08);
+      const { state: st, orbColor: colorPreset, lookX: lx, lookY: ly, audioLevel: liveAudio, reducedMotion: prefersReduced } =
+        propsRef.current;
+      // A static frame must reach the final expression without an interpolation loop.
+      const dt = prefersReduced ? 1 : Math.min((now - lastFrameMs) * 0.001, 0.08);
       lastFrameMs = now;
       const t = prefersReduced ? 0 : (now - t0) * 0.001;
-      const { state: st, orbColor: colorPreset, lookX: lx, lookY: ly, audioLevel: liveAudio } =
-        propsRef.current;
 
       const targetYaw = (st === "sleeping" ? 0 : lx * 0.18) + userOrbitYawRef.current;
       const targetPitch = st === "sleeping" ? 0.04 : ly * 0.10;
-      smoothYaw += (targetYaw - smoothYaw) * 0.12;
-      smoothPitch += (targetPitch - smoothPitch) * 0.12;
-      smoothEyeX += (lx - smoothEyeX) * 0.16;
-      smoothEyeY += (ly - smoothEyeY) * 0.16;
+      smoothYaw += (targetYaw - smoothYaw) * (prefersReduced ? 1 : 0.12);
+      smoothPitch += (targetPitch - smoothPitch) * (prefersReduced ? 1 : 0.12);
+      smoothEyeX += (lx - smoothEyeX) * (prefersReduced ? 1 : 0.16);
+      smoothEyeY += (ly - smoothEyeY) * (prefersReduced ? 1 : 0.16);
 
       let posY = 0;
       let extraPitch = 0;
@@ -172,17 +182,15 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       pivot.rotation.set(smoothPitch + extraPitch, smoothYaw, 0);
       pivot.scale.setScalar(scale);
 
-      pebble.update(dt, t, st, liveAudio, colorPreset, smoothEyeX, smoothEyeY, activeTrick);
+      pebble.update(dt, t, st, liveAudio, colorPreset, smoothEyeX, smoothEyeY, activeTrick, prefersReduced);
       renderer.render(scene, camera);
     };
 
     const animate = (now: number) => {
-      if (paused) {
-        rafId = 0;
-        return;
-      }
-      rafId = window.requestAnimationFrame(animate);
+      rafId = 0;
+      if (paused) return;
       renderFrame(now);
+      if (!propsRef.current.reducedMotion) rafId = window.requestAnimationFrame(animate);
     };
 
     const startLoop = () => {
@@ -202,18 +210,13 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
       }
     };
 
-    const onMotionChange = (ev: MediaQueryListEvent) => {
-      prefersReduced = ev.matches;
-    };
-
     document.addEventListener("visibilitychange", onVisibility);
-    reducedMotionQuery?.addEventListener("change", onMotionChange);
-    renderFrame(performance.now());
+    requestFrame.current = startLoop;
     startLoop();
 
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
-      reducedMotionQuery?.removeEventListener("change", onMotionChange);
+      requestFrame.current = null;
       renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
       rendererRef.current = null;
@@ -239,12 +242,16 @@ export const Mascot3DCanvas: React.FC<Mascot3DCanvasProps> = ({
         const dx = e.clientX - dragRef.current.lastX;
         dragRef.current.lastX = e.clientX;
         userOrbitYawRef.current += dx * 0.015;
+        requestFrame.current?.();
       }}
       onPointerUp={() => {
         dragRef.current.active = false;
       }}
       onDoubleClick={() => {
-        if (orbitDrag) userOrbitYawRef.current = 0;
+        if (orbitDrag) {
+          userOrbitYawRef.current = 0;
+          requestFrame.current?.();
+        }
       }}
       className={`flex items-center justify-center ${orbitDrag ? "cursor-grab active:cursor-grabbing" : ""}`}
     />

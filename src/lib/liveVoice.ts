@@ -1,21 +1,35 @@
 /**
- * 100% Local Interruptible Live Voice Controller (Zero Cloud, Built-in Whisper / SAPI).
+ * Live voice controller for the mascot and HUD.
  *
  * - Captures microphone audio with echo cancellation & noise suppression via WebAudio.
  * - Streams real-time normalized RMS amplitude (`0..1`) to Kibo's acoustic halo rings (`rom://audio-level`).
- * - Instant mid-sentence barge-in: the moment you start talking while Rom is speaking,
- *   calls `stopSpeaking()` immediately so you can interrupt Rom naturally!
+ * - Keeps the mic gated through playback and its echo tail. Kibo can interrupt playback.
  * - Silence-detected utterances are encoded to 16 kHz mono 16-bit PCM WAV in RAM and
  *   transcribed locally via `transcribe_wav_base64` (built-in `whisper.cpp` / Windows SAPI).
  */
 
-import { emitAudioLevel, logFrontendDiag, transcribeWavBase64 } from "./tauriApi";
+import { emitAudioLevel, getVoiceStatus, logFrontendDiag, transcribeWavBase64 } from "./tauriApi";
+
+const POST_SPEAK_COOLDOWN_MS = 650;
+const PLAYBACK_CHECK_MS = 2500;
+const SHORT_SILENCE_END_MS = 950;
+const LONG_SILENCE_END_MS = 1250;
+const MAX_UTTERANCE_MS = 15000;
+const MIN_VOICED_MS = 120;
+const PRE_ROLL_MS = 260;
 
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
   onStatusChange: (status: "off" | "listening" | "capturing" | "transcribing") => void;
-  onBargeIn?: () => void;
   onError: (message: string) => void;
+}
+
+/** Only a standalone spoken request should end the session, including during confirmation. */
+export function isStopVoiceRequest(text: string): boolean {
+  const command = text.trim().replace(/[.!?]+$/, "").replace(/\s+/g, " ")
+    .replace(/^(?:hey[, ]+)?rom[, ]+/i, "").replace(/^please[, ]+/i, "")
+    .replace(/[, ]+please$/i, "").trim();
+  return /^(?:stop listening|stop (?:live )?voice|turn (?:the )?mic(?:rophone)? off|turn off (?:the )?mic(?:rophone)?|go to sleep)$/i.test(command);
 }
 
 function resampleTo16k(samples: Float32Array, inputRate: number): Int16Array {
@@ -106,16 +120,19 @@ export class LocalLiveVoiceSession {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private processor: ScriptProcessorNode | null = null;
   private silentGain: GainNode | null = null;
+  private generation = 0;
   private running = false;
   private transcribing = false;
   private assistantSpeaking = false;
   private assistantBusy = false;
-  private speakingStartedAtMs = 0;
-  private speakingEndedAtMs = 0;
+  private playbackRevision = 0;
+  private nextPlaybackCheckMs = 0;
+  private speakingEndedAtMs = -Infinity;
   private noiseFloor = 0.008;
   private speechActive = false;
-  private speechStartMs = 0;
-  private lastVoiceMs = 0;
+  private elapsedMs = 0;
+  private voicedMs = 0;
+  private silentMs = 0;
   private chunks: Float32Array[] = [];
   private preRoll: Float32Array[] = [];
   private lastEmitMs = 0;
@@ -126,20 +143,41 @@ export class LocalLiveVoiceSession {
     this.cb = callbacks;
   }
 
+  private resetCapture(): void {
+    this.speechActive = false;
+    this.chunks = [];
+    this.preRoll = [];
+    this.elapsedMs = 0;
+    this.voicedMs = 0;
+    this.silentMs = 0;
+  }
+
   /** Prevents Rom's own external TTS speaker output from triggering false self-cutoff or echo transcription. */
   setAssistantSpeaking(speaking: boolean): void {
     const now = performance.now();
     if (this.assistantSpeaking && !speaking) {
       this.speakingEndedAtMs = now;
     }
-    if (speaking && !this.assistantSpeaking) {
-      this.speakingStartedAtMs = now;
-    }
+    this.playbackRevision++;
     this.assistantSpeaking = speaking;
     if (speaking) {
-      // Discard any partial echo fragments captured just as Rom began talking
-      this.speechActive = false;
-      this.chunks = [];
+      this.nextPlaybackCheckMs = now + PLAYBACK_CHECK_MS;
+      this.resetCapture();
+    }
+  }
+
+  // A missed idle event must not strand the mic. A long reply must not unlock
+  // it either. A newer speaking event always wins over an in-flight status read.
+  private async checkPlayback(): Promise<void> {
+    const revision = this.playbackRevision;
+    const status = await getVoiceStatus().catch(() => null);
+    if (!this.running || revision !== this.playbackRevision || !status) return;
+    const synth = window.speechSynthesis;
+    const playing = status.isSpeaking || !!synth?.speaking || !!synth?.pending;
+    if (playing === this.assistantSpeaking) return;
+    this.setAssistantSpeaking(playing);
+    if (!playing && !this.assistantBusy && !this.transcribing) {
+      this.cb.onStatusChange("listening");
     }
   }
 
@@ -147,10 +185,7 @@ export class LocalLiveVoiceSession {
    *  so mouse clicks, typing, or screen switches never abort an active turn. */
   setAssistantBusy(busy: boolean): void {
     this.assistantBusy = busy;
-    if (busy) {
-      this.speechActive = false;
-      this.chunks = [];
-    }
+    if (busy) this.resetCapture();
   }
 
   async start(): Promise<void> {
@@ -159,6 +194,7 @@ export class LocalLiveVoiceSession {
       throw new Error("Microphone access is not available in this WebView.");
     }
 
+    const generation = ++this.generation;
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
@@ -166,54 +202,73 @@ export class LocalLiveVoiceSession {
         autoGainControl: true,
       },
     });
+    if (generation !== this.generation) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    this.stream = stream;
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        if (generation !== this.generation) return;
+        this.cb.onError("Microphone disconnected. Reconnect and start voice again.");
+        this.stop();
+      };
+    }
 
     let ctx: AudioContext;
-    let src: MediaStreamAudioSourceNode;
     let proc: ScriptProcessorNode;
-    let silentGain: GainNode;
     try {
       ctx = new AudioContext();
+      this.ctx = ctx;
       if (ctx.state === "suspended") {
-        await ctx.resume().catch(() => {});
+        await ctx.resume();
+        if (generation !== this.generation) return;
       }
-      src = ctx.createMediaStreamSource(stream);
-      proc = ctx.createScriptProcessor(2048, 1, 1);
-      silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
+      if (ctx.state !== "running" || !stream.getAudioTracks().some((t) => t.readyState === "live")) {
+        throw new Error("Microphone unavailable. Check the input device and try again.");
+      }
+      this.sourceNode = ctx.createMediaStreamSource(stream);
+      // Keep frames close to 40 ms even on low-rate Bluetooth headsets.
+      const frameSize = Math.min(16384, Math.max(256, 2 ** Math.round(Math.log2(ctx.sampleRate * 0.04))));
+      proc = ctx.createScriptProcessor(frameSize, 1, 1);
+      this.processor = proc;
+      this.silentGain = ctx.createGain();
+      this.silentGain.gain.value = 0;
+      this.sourceNode.connect(proc);
+      proc.connect(this.silentGain);
+      this.silentGain.connect(ctx.destination);
     } catch (err) {
-      stream.getTracks().forEach((t) => t.stop());
+      if (generation !== this.generation) return;
+      this.releaseResources();
       throw err;
     }
 
-    this.stream = stream;
-    this.ctx = ctx;
-    this.sourceNode = src;
-    this.processor = proc;
-    this.silentGain = silentGain;
     this.running = true;
-    this.speechActive = false;
     this.noiseFloor = 0.008;
-    this.chunks = [];
-    this.preRoll = [];
+    this.resetCapture();
     this.cb.onStatusChange("listening");
-
-    // Adaptive dual-threshold hysteresis VAD + human-paced endpointing:
-    // - Never cuts off mid-sentence during natural breaths/clause pauses (950-1250ms silence tolerance)
-    // - Lower sustain threshold keeps soft sentence endings ("...on Halo") intact
-    // - Zero speaker-echo self-cutoff: mic stays muted while Piper Win32 PlaySoundW plays + 650ms echo tail
-    //   (clicking Kibo still stops Rom instantly in <1ms)
-    const POST_SPEAK_COOLDOWN_MS = 650;
-    const SHORT_SILENCE_END_MS = 950;
-    const LONG_SILENCE_END_MS = 1250;
-    const MAX_UTTERANCE_MS = 15000; // Matches whisper-server -ac 768 (15.36s) with zero truncation
-    const MIN_SPEECH_MS = 220;
-    const SPEAKING_STUCK_GUARD_MS = 22000;
+    void this.checkPlayback();
 
     proc.onaudioprocess = (ev) => {
-      if (!this.running) return;
+      if (!this.running || generation !== this.generation) return;
+      const now = performance.now();
+      if (this.assistantSpeaking && !this.assistantBusy && now >= this.nextPlaybackCheckMs) {
+        this.nextPlaybackCheckMs = now + PLAYBACK_CHECK_MS;
+        void this.checkPlayback();
+      }
+
+      // Native TTS plays outside WebView2, so browser echo cancellation alone is insufficient.
+      if (
+        this.transcribing ||
+        this.assistantSpeaking ||
+        this.assistantBusy ||
+        now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS
+      ) return;
+
       const input = ev.inputBuffer.getChannelData(0);
-      const copy = new Float32Array(input.length);
-      copy.set(input);
+      const copy = new Float32Array(input);
+      // Segment by actual sample duration. Delayed WebView callbacks are not silence.
+      const frameMs = 1000 * copy.length / ctx.sampleRate;
 
       // Compute RMS amplitude for Kibo ripples & VAD
       let sumSq = 0;
@@ -221,18 +276,8 @@ export class LocalLiveVoiceSession {
       const rms = Math.sqrt(sumSq / copy.length);
       const normLevel = rms < 0.008 ? 0 : Math.min(1, rms * 6.5);
 
-      const now = performance.now();
-
-      // Safety guard: if an audio backend ever dropped its idle event, recover speaking lock automatically
-      if (this.assistantSpeaking && now - this.speakingStartedAtMs > SPEAKING_STUCK_GUARD_MS) {
-        this.assistantSpeaking = false;
-        this.speakingEndedAtMs = now;
-      }
-
       // Only emit over Tauri IPC when amplitude meaningfully changes (stops silent IPC flood!)
       if (
-        !this.assistantSpeaking &&
-        !this.assistantBusy &&
         now - this.lastEmitMs > 75 &&
         (Math.abs(normLevel - this.lastEmittedLevel) > 0.04 ||
           (normLevel === 0 && this.lastEmittedLevel > 0))
@@ -240,20 +285,6 @@ export class LocalLiveVoiceSession {
         this.lastEmitMs = now;
         this.lastEmittedLevel = normLevel;
         void emitAudioLevel(normLevel);
-      }
-
-      if (this.transcribing) return;
-
-      // Keep mic strictly gated while Rom is speaking, busy, or within the speaker echo tail.
-      // Because Piper plays via native Win32 PlaySoundW outside WebView2, browser AEC has no reference
-      // signal for desk speakers — gating here guarantees 0% self-cutoff and 0% echo hallucinations!
-      if (
-        this.assistantSpeaking ||
-        this.assistantBusy ||
-        now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS
-      ) {
-        this.preRoll = [];
-        return;
       }
 
       // Smooth ambient noise floor while silent so VAD adapts cleanly to any mic/room
@@ -267,30 +298,32 @@ export class LocalLiveVoiceSession {
       if (!this.speechActive) {
         if (rms >= startThresh) {
           this.speechActive = true;
-          this.speechStartMs = now;
-          this.lastVoiceMs = now;
+          this.elapsedMs = frameMs;
+          this.voicedMs = frameMs;
           this.chunks = [...this.preRoll, copy];
           this.preRoll = [];
           this.cb.onStatusChange("capturing");
         } else {
-          // Keep ~260ms pre-roll ring buffer so the first syllable is never clipped!
+          // Keep the first syllable without exceeding Whisper's 15.36 s audio context.
           this.preRoll.push(copy);
-          if (this.preRoll.length > 6) this.preRoll.shift();
+          if (this.preRoll.length * frameMs > PRE_ROLL_MS) this.preRoll.shift();
         }
       } else {
         this.chunks.push(copy);
+        this.elapsedMs += frameMs;
         if (rms >= keepThresh) {
-          this.lastVoiceMs = now;
+          this.silentMs = 0;
+          this.voicedMs += frameMs;
+        } else {
+          this.silentMs += frameMs;
         }
-        const silenceDur = now - this.lastVoiceMs;
-        const totalDur = now - this.speechStartMs;
-        const neededSilence = totalDur >= 2600 ? LONG_SILENCE_END_MS : SHORT_SILENCE_END_MS;
-        if (silenceDur >= neededSilence || totalDur >= MAX_UTTERANCE_MS) {
+        const neededSilence = this.elapsedMs >= 2600 ? LONG_SILENCE_END_MS : SHORT_SILENCE_END_MS;
+        if (this.silentMs >= neededSilence || this.elapsedMs >= MAX_UTTERANCE_MS) {
           const captured = this.chunks;
-          this.chunks = [];
-          this.preRoll = [];
-          this.speechActive = false;
-          if (totalDur >= MIN_SPEECH_MS) {
+          // Count voiced audio only. A tap followed by a second of silence is not a command.
+          const hasSpeech = this.voicedMs >= MIN_VOICED_MS;
+          this.resetCapture();
+          if (hasSpeech) {
             void this.flushUtterance(captured, ctx.sampleRate);
           } else {
             this.cb.onStatusChange("listening");
@@ -298,14 +331,11 @@ export class LocalLiveVoiceSession {
         }
       }
     };
-
-    src.connect(proc);
-    proc.connect(silentGain);
-    silentGain.connect(ctx.destination);
   }
 
   private async flushUtterance(chunks: Float32Array[], sampleRate: number) {
     if (!this.running) return;
+    const generation = this.generation;
     this.transcribing = true;
     this.cb.onStatusChange("transcribing");
     void emitAudioLevel(0);
@@ -330,7 +360,8 @@ export class LocalLiveVoiceSession {
         "VOICE_UI",
         `transcribe returned in ${Math.round(performance.now() - sttStart)}ms chars=${text.length}`
       );
-      if (text.length >= 2 && this.running) {
+      if (generation !== this.generation) return;
+      if (text.length >= 2 && !this.assistantBusy && !this.assistantSpeaking) {
         this.cb.onUtterance(text);
       } else {
         logFrontendDiag("VOICE_UI", `skipped empty/short transcript (chars=${text.length})`);
@@ -338,28 +369,38 @@ export class LocalLiveVoiceSession {
     } catch (err) {
       const emsg = err instanceof Error ? err.message : String(err);
       logFrontendDiag("VOICE_UI", `transcribe ERROR: ${emsg}`);
-      if (this.running) {
+      if (generation === this.generation) {
         this.cb.onError(emsg);
       }
     } finally {
-      this.transcribing = false;
-      if (this.running) {
-        this.cb.onStatusChange("listening");
+      if (generation === this.generation) {
+        this.transcribing = false;
+        if (!this.assistantBusy && !this.assistantSpeaking) this.cb.onStatusChange("listening");
       }
     }
   }
 
   stop(): void {
+    this.releaseResources();
+    this.cb.onStatusChange("off");
+  }
+
+  private releaseResources(): void {
+    this.generation++;
+    this.playbackRevision++;
+    this.transcribing = false;
+    this.assistantBusy = false;
+    this.assistantSpeaking = false;
+    this.speakingEndedAtMs = -Infinity;
     this.running = false;
-    this.speechActive = false;
-    this.chunks = [];
-    this.preRoll = [];
+    this.resetCapture();
     try {
       this.sourceNode?.disconnect();
     } catch {
       // ignore
     }
     try {
+      if (this.processor) this.processor.onaudioprocess = null;
       this.processor?.disconnect();
     } catch {
       // ignore
@@ -370,12 +411,15 @@ export class LocalLiveVoiceSession {
       // ignore
     }
     try {
-      void this.ctx?.close();
+      void this.ctx?.close().catch(() => {});
     } catch {
       // ignore
     }
     try {
-      this.stream?.getTracks().forEach((t) => t.stop());
+      this.stream?.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
     } catch {
       // ignore
     }
@@ -386,6 +430,5 @@ export class LocalLiveVoiceSession {
     this.stream = null;
     this.lastEmittedLevel = 0;
     void emitAudioLevel(0);
-    this.cb.onStatusChange("off");
   }
 }
