@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { RomSettings } from "../../types/rom";
 import { inspectDesktopAwareness } from "../tauriApi";
 import { ConfirmationGate, type Proposal, type TaskControls } from "./confirmation";
+import { ControlGuide } from "./guidance";
 import { ScreenWatch } from "./screens";
 
 export function useAssistantSession(settings: RomSettings, notify: (message: string) => void) {
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [watchPhrase, setWatchPhrase] = useState<string | null>(null);
+  const [guide] = useState(() => new ControlGuide());
   const [confirmation] = useState(() => new ConfirmationGate(setProposal));
   const current = useRef({ settings, notify });
   current.current = { settings, notify };
@@ -23,7 +25,8 @@ export function useAssistantSession(settings: RomSettings, notify: (message: str
 
   useEffect(() => {
     confirmation.cancel();
-  }, [confirmation, settings.allowActions, settings.askBeforeAction]);
+    guide.reset();
+  }, [confirmation, guide, settings.allowActions, settings.askBeforeAction]);
 
   const taskControls = useCallback((
     isCancelled: () => boolean,
@@ -47,5 +50,5 @@ export function useAssistantSession(settings: RomSettings, notify: (message: str
     };
   }, [confirmation]);
 
-  return { confirmation, proposal, watch, watchPhrase, taskControls };
+  return { confirmation, proposal, watch, watchPhrase, taskControls, guide };
 }

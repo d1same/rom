@@ -789,21 +789,13 @@ async fn ensure_server_running(app: &AppHandle, model_id: &str, num_ctx: u32) ->
     Err("Built-in AI engine took too long to load the model into RAM. Try phi4-mini or close a few browser tabs.".to_string())
 }
 
-/// Streams a chat (text + optional JPEG/PNG screenshots) through the private built-in `llama-server.exe`!
-pub async fn stream_chat_builtin(
-    app: &AppHandle,
+fn builtin_chat_body(
     model_id: &str,
     system_prompt: &str,
     user_prompt: &str,
     images_base64: Option<Vec<String>>,
-    num_ctx: u32,
     request_id: &str,
-) -> Result<String, String> {
-    let _active_guard = ActiveRequestGuard::enter();
-    let started = Instant::now();
-    diag::log_line("LOCAL_AI", &format!("stream_chat_builtin start req={} model={}", request_id, model_id));
-    ensure_server_running(app, model_id, num_ctx).await?;
-
+) -> serde_json::Value {
     let user_content = if let Some(imgs) = images_base64.filter(|v| !v.is_empty()) {
         let mut parts = vec![serde_json::json!({ "type": "text", "text": user_prompt })];
         for raw_b64 in imgs {
@@ -823,7 +815,7 @@ pub async fn stream_chat_builtin(
         serde_json::Value::String(user_prompt.to_string())
     };
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model_id,
         "stream": true,
         "temperature": 0.35,
@@ -833,14 +825,103 @@ pub async fn stream_chat_builtin(
         ]
     });
 
+    // A planning step can include a complete draft. Leave long-form chat and
+    // other requests on the model's normal context budget.
+    if request_id.starts_with("locate-") {
+        body["max_tokens"] = 192.into();
+    } else if request_id.starts_with("orb-") || request_id.starts_with("agent-summary-") {
+        body["max_tokens"] = 420.into();
+    } else if request_id.starts_with("agent-") {
+        body["max_tokens"] = 1024.into();
+    }
+    body
+}
+
+async fn read_builtin_reply<S, B, E>(
+    mut stream: S,
+    mut deadline: tokio::time::Instant,
+    idle_limit: Duration,
+    mut emit: impl FnMut(&str),
+) -> Result<String, String>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut full_text = String::new();
+    let mut buffer = Vec::new();
+    // Allow long replies while tokens keep arriving. Blank keepalives must
+    // not hold a queued voice turn forever.
+    while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
+        .await
+        .map_err(|_| "Built-in AI timed out waiting for a response token.")?
+    {
+        let chunk = item.map_err(|e| e.to_string())?;
+        buffer.extend_from_slice(chunk.as_ref());
+        while let Some(nl) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:") else { continue };
+            let payload = data.trim();
+            if payload == "[DONE]" {
+                return Ok(full_text);
+            }
+            let event: serde_json::Value = serde_json::from_str(payload)
+                .map_err(|_| "Built-in AI returned an invalid streaming response.")?;
+            if let Some(err) = event["error"]["message"].as_str() {
+                return Err(err.to_string());
+            }
+            let choice = &event["choices"][0];
+            if let Some(delta) = choice["delta"]["content"].as_str().filter(|d| !d.is_empty()) {
+                full_text.push_str(delta);
+                emit(delta);
+                deadline = tokio::time::Instant::now() + idle_limit;
+            }
+            match choice["finish_reason"].as_str() {
+                Some("stop") => return Ok(full_text),
+                Some("length") => return Err("Built-in AI reached its output limit. Try a shorter request.".into()),
+                _ => {}
+            }
+        }
+    }
+    // A dropped stream can leave a valid-looking but incomplete desktop plan.
+    Err("Built-in AI disconnected before finishing the response.".into())
+}
+
+/// Streams a chat (text + optional JPEG/PNG screenshots) through the private built-in `llama-server.exe`!
+pub async fn stream_chat_builtin(
+    app: &AppHandle,
+    model_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    images_base64: Option<Vec<String>>,
+    num_ctx: u32,
+    request_id: &str,
+) -> Result<String, String> {
+    let started = Instant::now();
+    diag::log_line("LOCAL_AI", &format!("stream_chat_builtin start req={} model={}", request_id, model_id));
+    // Startup owns shared model downloads and the server readiness lock. If the
+    // caller cancels during setup, let setup finish without starting generation.
+    let startup_app = app.clone();
+    let startup_model = model_id.to_owned();
+    let _active_guard = tokio::spawn(async move {
+        let guard = ActiveRequestGuard::enter();
+        ensure_server_running(&startup_app, &startup_model, num_ctx).await?;
+        Ok::<_, String>(guard)
+    })
+    .await
+    .map_err(|e| format!("Built-in AI startup failed: {e}"))??;
+
+    let body = builtin_chat_body(model_id, system_prompt, user_prompt, images_base64, request_id);
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", LLAMA_PORT);
-    let resp = tokio::time::timeout(
-        Duration::from_secs(45),
+    let first_token = tokio::time::Instant::now() + Duration::from_secs(45);
+    let resp = tokio::time::timeout_at(
+        first_token,
         client.post(&url).json(&body).send(),
     )
     .await
@@ -849,82 +930,36 @@ pub async fn stream_chat_builtin(
 
     if !resp.status().is_success() {
         let st = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = tokio::time::timeout_at(first_token, resp.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         return Err(format!("Built-in AI error ({}): {}", st, txt));
     }
 
-    let mut full_text = String::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut emitted_done = false;
-    let mut stream = resp.bytes_stream();
-
-    'outer: while let Some(item) = stream.next().await {
-        let chunk = item.map_err(|e| e.to_string())?;
-        byte_buf.extend_from_slice(&chunk);
-
-        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            if line.is_empty() || !line.starts_with("data:") {
-                continue;
-            }
-            let payload = line.trim_start_matches("data:").trim();
-            if payload == "[DONE]" {
-                emitted_done = true;
-                let _ = app.emit(
-                    "rom://ai-chunk",
-                    AiChunkEvent {
-                        request_id: request_id.to_string(),
-                        delta: String::new(),
-                        done: true,
-                    },
-                );
-                break 'outer;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
-                if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
-                    let _ = app.emit(
-                        "rom://ai-error",
-                        AiErrorEvent {
-                            request_id: request_id.to_string(),
-                            message: err.to_string(),
-                        },
-                    );
-                    return Err(err.to_string());
-                }
-                if let Some(delta) = val
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|s| s.as_str())
-                {
-                    if !delta.is_empty() {
-                        full_text.push_str(delta);
-                        let _ = app.emit(
-                            "rom://ai-chunk",
-                            AiChunkEvent {
-                                request_id: request_id.to_string(),
-                                delta: delta.to_string(),
-                                done: false,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    if !emitted_done {
+    let emit = |delta: &str, done| {
         let _ = app.emit(
             "rom://ai-chunk",
             AiChunkEvent {
                 request_id: request_id.to_string(),
-                delta: String::new(),
-                done: true,
+                delta: delta.to_string(),
+                done,
             },
         );
-    }
+    };
+    let full_text = read_builtin_reply(
+        resp.bytes_stream(), first_token, Duration::from_secs(18), |text| emit(text, false),
+    )
+    .await
+    .map_err(|message| {
+        let _ = app.emit("rom://ai-error", AiErrorEvent {
+            request_id: request_id.to_string(),
+            message: message.clone(),
+        });
+        message
+    })?;
+    emit("", true);
 
     // Refresh idle timer
     if let Ok(mut guard) = server_slot().lock() {
@@ -935,6 +970,84 @@ pub async fn stream_chat_builtin(
 
     diag::log_line("LOCAL_AI", &format!("stream_chat_builtin done req={} total={}ms chars={}", request_id, started.elapsed().as_millis(), full_text.len()));
     Ok(full_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+    use tokio::time::Instant as Deadline;
+
+    #[test]
+    fn local_limits_preserve_drafts_and_long_chat() {
+        let body = |id| builtin_chat_body("local", "Reply", "Find it", None, id);
+        let voice = body("orb-voice-42");
+        let plan = body("agent-42-1");
+        let locate = builtin_chat_body(
+            "local", "Locate", "Button", Some(vec!["/9j/AA==".into()]), "locate-42",
+        );
+        let speech_limit = voice["max_tokens"].as_u64().unwrap();
+        assert!((1..=420).contains(&speech_limit));
+        assert!(locate["max_tokens"].as_u64().unwrap() < speech_limit);
+        assert!(plan["max_tokens"].as_u64().unwrap() > speech_limit);
+        assert_eq!(body("agent-summary-42")["max_tokens"], speech_limit);
+        assert_eq!(voice["messages"][1]["content"], "Find it");
+        assert_eq!(
+            locate["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,/9j/AA=="
+        );
+        assert!(body("chat-42").get("max_tokens").is_none());
+        assert!(body("mail-brief-42").get("max_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn streams_split_utf8_once_and_stops_at_completion() {
+        let data = concat!(
+            ": ping\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Café\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" ready.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let input = stream::iter(data.as_bytes().chunks(1).map(Ok::<_, &str>));
+        let mut spoken = Vec::new();
+        let answer = read_builtin_reply(
+            input,
+            Deadline::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+            |token| spoken.push(token.to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, "Café ready.");
+        assert_eq!(spoken, ["Café", " ready."]);
+    }
+
+    #[tokio::test]
+    async fn rejects_disconnected_or_truncated_plans() {
+        let plan = "data: {\"choices\":[{\"delta\":{\"content\":\"[RUN_TASK: example]\"}}]}\n";
+        for end in ["", "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\ndata: [DONE]\n"] {
+            let reply = read_builtin_reply(
+                stream::iter([Ok::<_, &str>(plan), Ok(end)]),
+                Deadline::now() + Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+            ).await;
+            assert!(reply.is_err(), "a partial plan must never be returned");
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_waiting_if_the_local_model_goes_silent() {
+        let tokens = "data: {\"choices\":[{\"delta\":{\"content\":\"Here\"}}]}\n";
+        let input = stream::iter([Ok::<_, &str>(tokens), Ok(": ping\n")]).chain(stream::pending());
+        let result = read_builtin_reply(
+            input,
+            Deadline::now() + Duration::from_secs(1),
+            Duration::from_millis(5),
+            |_| {},
+        ).await;
+        assert!(result.unwrap_err().contains("timed out"));
+    }
 }
 
 /// Automatically downloads the built-in `llama.cpp` runtime (~25 MB) + default Hugging Face GGUF model

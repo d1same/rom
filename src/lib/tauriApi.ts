@@ -491,6 +491,31 @@ export async function autoSetupLocalAi(model?: string): Promise<void> {
   await invoke("auto_setup_local_ai", { model: model ?? null });
 }
 
+// Each webview has its own set. A HUD stop must not interrupt Kibo or a Vault summary.
+const assistantRequests = new Set<string>();
+
+async function invokeAssistant<T>(
+  command: "ask_jarvis_turn" | "ask_ollama_stream",
+  args: Record<string, unknown> & { requestId: string },
+): Promise<T> {
+  const id = args.requestId;
+  if (id.startsWith("call-")) return invoke<T>(command, args);
+  assistantRequests.add(id);
+  try {
+    return await invoke<T>(command, args);
+  } finally {
+    assistantRequests.delete(id);
+  }
+}
+
+export function cancelAssistantRequests(only?: string): void {
+  for (const requestId of assistantRequests) {
+    if (only && requestId !== only) continue;
+    assistantRequests.delete(requestId);
+    void invoke("cancel_ai_request", { requestId }).catch(() => {});
+  }
+}
+
 export async function askJarvisTurn(params: {
   requestId: string;
   systemPrompt: string;
@@ -502,7 +527,7 @@ export async function askJarvisTurn(params: {
   if (!isTauriRuntime()) {
     return { text: "", toolCalls: [] };
   }
-  return invoke<JarvisTurnResponse>("ask_jarvis_turn", {
+  return invokeAssistant<JarvisTurnResponse>("ask_jarvis_turn", {
     requestId: params.requestId,
     systemPrompt: params.systemPrompt,
     history: params.history,
@@ -644,7 +669,7 @@ export async function askOllamaStream(params: {
   if (!isTauriRuntime()) {
     return "Preview mode: start Rom on Windows 11 with Ollama running locally.";
   }
-  return invoke<string>("ask_ollama_stream", {
+  return invokeAssistant<string>("ask_ollama_stream", {
     requestId: params.requestId,
     systemPrompt: params.systemPrompt,
     userPrompt: params.userPrompt,
@@ -1052,6 +1077,20 @@ export async function executeDesktopAction(
   expectedTarget: string
 ): Promise<DesktopActionResult> {
   return invoke<DesktopActionResult>("execute_desktop_action", { req, expectedTarget });
+}
+
+// The foreground sample is a transient equality token, never a source of coordinates.
+export async function desktopReadiness(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      invoke<string | null>("desktop_readiness").catch(() => null),
+      new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 120); }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export async function inspectDesktopAwareness(

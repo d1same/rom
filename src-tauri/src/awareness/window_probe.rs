@@ -110,11 +110,18 @@ pub(crate) fn capture_masks(
     Ok(probe.masks)
 }
 
-pub(crate) fn mask_window(image: &mut image::RgbaImage, x: i32, y: i32, window: RECT) {
-    let rel_x = |v: i32| v.saturating_sub(x).clamp(0, image.width() as i32) as u32;
-    let rel_y = |v: i32| v.saturating_sub(y).clamp(0, image.height() as i32) as u32;
-    let (left, right) = (rel_x(window.left), rel_x(window.right));
-    let (top, bottom) = (rel_y(window.top), rel_y(window.bottom));
+pub(crate) fn mask_window(image: &mut image::RgbaImage, area: [i32; 4], window: RECT) {
+    // Round outwards so even a one-pixel intersection is masked in a downscaled sample.
+    let span = |start: i32, end: i32, origin: i32, source: i32, dest: u32| {
+        let scaled = |v: i32| v.saturating_sub(origin).clamp(0, source) as u32 * dest;
+        (
+            scaled(start) / source as u32,
+            scaled(end).div_ceil(source as u32),
+        )
+    };
+    let [x, y, w, h] = area;
+    let (left, right) = span(window.left, window.right, x, w, image.width());
+    let (top, bottom) = span(window.top, window.bottom, y, h, image.height());
     for row in top..bottom {
         for col in left..right {
             image.put_pixel(col, row, image::Rgba([0, 0, 0, 255]));
@@ -169,10 +176,25 @@ mod tests {
             right: 20,
             bottom: 20,
         };
-        mask_window(&mut image, -10, -10, hud);
+        mask_window(&mut image, [-10, -10, 10, 10], hud);
         assert_eq!(image.get_pixel(6, 6).0, [0, 0, 0, 255]);
         assert_eq!(image.get_pixel(9, 9).0, [0, 0, 0, 255]);
         assert_eq!(image.get_pixel(5, 6).0, [255; 4]);
         assert_eq!(image.get_pixel(6, 5).0, [255; 4]);
+    }
+
+    #[test]
+    fn fractional_hud_edges_are_included_in_the_sample_mask() {
+        let mut image = image::RgbaImage::from_pixel(10, 10, image::Rgba([255; 4]));
+        let hud = RECT {
+            left: -41,
+            top: 59,
+            right: -39,
+            bottom: 61,
+        };
+        mask_window(&mut image, [-100, 0, 100, 100], hud);
+        assert_eq!(image.get_pixel(5, 5).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(6, 6).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(7, 5).0, [255; 4]);
     }
 }

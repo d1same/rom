@@ -49,6 +49,7 @@ function loadTsModule(relPath, stubs = {}) {
 const secretGuard = loadTsModule("src/lib/secretGuard.ts", {});
 const brain = loadTsModule("src/lib/jarvisBrain.ts", {
   "./tauriApi": {},
+  "./assistant/desktopTiming": loadTsModule("src/lib/assistant/desktopTiming.ts", { "../tauriApi": {} }),
   "./assistant/confirmation": loadTsModule("src/lib/assistant/confirmation.ts", { "../tauriApi": {}, "../secretGuard": secretGuard }),
   "./assistant/screens": loadTsModule("src/lib/assistant/screens.ts", { "../secretGuard": secretGuard }),
   "./skillPlaybooks": { resolveActiveSkills: async () => "" },

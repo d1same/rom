@@ -8,12 +8,14 @@
 
 import type { DesktopActionRequest, DesktopAwareness } from "../types/rom";
 import { performAction, type TaskControls } from "./assistant/confirmation";
+import { settleDesktop } from "./assistant/desktopTiming";
 import { monitorHint, overviewPrompt } from "./assistant/screens";
 import { scanAndRedactSecrets } from "./secretGuard";
 import { resolveActiveSkills } from "./skillPlaybooks";
 import {
   askOllamaStream,
   buildSiteSearchUrl,
+  desktopReadiness,
   inspectDesktopAwareness,
   launchAppOrTool,
   openExternalUrl,
@@ -103,7 +105,7 @@ export function detectDesktopCommand(rawText: string): DesktopCommandIntent | nu
   }
 
   // 5. Click / Double-click / Right-click (either at mouse pointer OR a named visual target!)
-  const clickMatch = text.match(
+  const clickMatch = text.replace(/^now\s+/i, "").match(
     /^(?:please\s+)?(double[\s-]?click|right[\s-]?click|click)(?:\s+on)?\s+(.+?)(?:\s+and\s+type\s+["']?(.+?)["']?)?[.?!]?$/i
   );
   if (clickMatch) {
@@ -326,7 +328,8 @@ export function detectMultiStepTask(rawText: string): boolean {
   const text = rawText.trim();
   if (text.length < 6 || /^(?:how (?:can|do|would|should) (?:i|we)|what happens (?:when|if)|why (?:can't|should|would) i|don['’]t|do not|never)\b/i.test(text)) return false;
   const direct = detectDesktopCommand(text);
-  if (direct?.kind === "direct_action" || (direct?.kind === "visual_action" && direct.thenType)) return false;
+  if (direct?.kind === "direct_action" || direct?.kind === "visual_highlight") return false;
+  if (direct?.kind === "visual_action" && (direct.thenType || !/\b(?:and|then)\b/i.test(direct.targetDesc))) return false;
   if (/^(?:(?:can|could|would) you )?(?:please )?(?:open|launch|start|switch to) .+? (?:and|then) (?:type|write|find|search|read|check|look|scroll|click|paste|summarize)\b/i.test(text)) return true;
   return MULTI_STEP_TASK_PATTERNS.some((re) => re.test(text));
 }
@@ -762,7 +765,7 @@ export async function runDesktopAgentTask(
           .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.content.slice(0, 180)}`)
           .join("\n")
       : "";
-  const learnedSkills = controls.canRecall() ? await recallProceduralSkills(domainKey, 2).catch(() => []) : [];
+  const skillRecall = controls.canRecall() ? recallProceduralSkills(domainKey, 2).catch(() => []) : Promise.resolve([]);
   if (isCancelled()) return stopped();
   const stepHistory: string[] = [];
   const extractedNotes: string[] = [];
@@ -786,6 +789,8 @@ export async function runDesktopAgentTask(
         return { ...stopped(), answer: "Cancelled." };
       }
       if (isCancelled()) return stopped();
+      const before = directSearch.hasFollowUp ? await desktopReadiness() : null;
+      if (isCancelled()) return stopped();
       await openExternalUrl(target.url);
       stepsTaken += 1;
       stepHistory.push(`Opened ${target.siteName} search results for "${target.query}" (${target.url})`);
@@ -798,8 +803,7 @@ export async function runDesktopAgentTask(
         };
       }
       agentHint = `__agent__:${target.siteName.toLowerCase()}`;
-      // Wait for the real search results page to load before inspecting results on screen
-      await new Promise((r) => setTimeout(r, 2400));
+      await settleDesktop(before, "website", isCancelled);
     } catch {
       // Fall back cleanly to visual/UIA agent if direct site URL isn't supported
     }
@@ -820,13 +824,15 @@ export async function runDesktopAgentTask(
             return { ...stopped(), answer: "Cancelled." };
           }
           if (isCancelled()) return stopped();
+          const before = await desktopReadiness();
+          if (isCancelled()) return stopped();
           const launched = await launchAppOrTool(appCandidate);
           if (!launched.launched) return { ok: false, stepsTaken, answer: launched.message };
           if (launched.launched) {
             agentHint = `__agent__:${appCandidate.toLowerCase()}`;
             stepsTaken += 1;
             stepHistory.push(`Opened/focused ${launched.target} (${launched.message})`);
-            await new Promise((r) => setTimeout(r, launched.message.startsWith("Switched") ? 350 : 1400));
+            await settleDesktop(before, launched.message.startsWith("Switched") ? "switch" : "application", isCancelled);
           }
         } catch {
           return { ok: false, stepsTaken, answer: "I couldn’t open " + appCandidate + ". No input was sent." };
@@ -946,6 +952,10 @@ RULES:
           )
         : "";
 
+    const [learnedSkills, playbookText] = step === 1
+      ? await Promise.all([skillRecall, resolveActiveSkills(goal, awareness.inspectedLabel, activeSession)])
+      : [[], ""];
+    if (isCancelled()) return { ...stopped(), stepsTaken };
     const skillsText =
       step === 1 && learnedSkills.length > 0
         ? "Learned shortcuts for this app:\n" +
@@ -964,9 +974,6 @@ RULES:
             extractedNotes.map((n, i) => `- ${i + 1}: ${n}`).join("\n")
           )
         : "";
-
-    const playbookText =
-      step === 1 ? await resolveActiveSkills(goal, awareness.inspectedLabel, activeSession) : "";
 
     const userPrompt = [
       `Goal: ${goal}`,
@@ -1109,7 +1116,9 @@ RULES:
 
         onProgress?.(`Typing in ${label}...`);
         // Keep focus, click and typing in the same native call after confirmation.
-        await executeDesktopAction({
+        const checkResults = isSearchOrNav && decision.continueAfter && step < MAX_STEPS;
+        let before: string | null = null;
+        await performAction({
           kind: "click_and_type",
           x: coords.absX,
           y: coords.absY,
@@ -1117,15 +1126,16 @@ RULES:
           clearFirst: shouldClear,
           pressEnter: shouldPressEnter,
           label,
-        });
+        }, controls, checkResults ? async () => { before = await desktopReadiness(); } : undefined);
+        if (isCancelled()) return { ...stopped(), stepsTaken };
         stepsTaken += 1;
 
         stepHistory.push(
           `${shouldPressEnter ? "Entered" : "Typed"} "${textToType.slice(0, 60)}" in ${label}`
         );
 
-        if (isSearchOrNav && decision.continueAfter && step < MAX_STEPS) {
-          await new Promise((r) => setTimeout(r, 550));
+        if (checkResults) {
+          await settleDesktop(before, "results", isCancelled);
           continue;
         }
 
@@ -1161,6 +1171,8 @@ RULES:
           // Open URL directly via validated shell launcher (never blindly clicks center pixels of a webpage!)
           if (!await controls.confirm("Open " + rawUrl)) return { ...stopped(), stepsTaken, answer: "Cancelled." };
           if (isCancelled()) return { ...stopped(), stepsTaken };
+          const before = decision.doneAfter ? null : await desktopReadiness();
+          if (isCancelled()) return { ...stopped(), stepsTaken };
           await openExternalUrl(rawUrl);
           stepsTaken += 1;
           stepHistory.push(`Navigated to ${rawUrl}`);
@@ -1173,8 +1185,7 @@ RULES:
                 `Opened ${rawUrl.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0]}.`,
             };
           }
-          // Give web pages (Amazon, YouTube, portals) realistic time to paint DOM before next UIA capture
-          await new Promise((r) => setTimeout(r, 2200));
+          await settleDesktop(before, "website", isCancelled);
           continue;
         }
       } else if (decision.action === "scroll") {
@@ -1339,7 +1350,8 @@ export interface LocatedTarget {
  */
 export async function locateVisualTargetWithAI(
   targetDesc: string,
-  awareness: DesktopAwareness
+  awareness: DesktopAwareness,
+  exactOnly = false,
 ): Promise<LocatedTarget | null> {
   if (awareness.privacyBlocked) return null;
   const low = targetDesc.toLowerCase();
@@ -1356,7 +1368,7 @@ export async function locateVisualTargetWithAI(
   const vw = Math.max(1, maxX - minX);
   const vh = Math.max(1, maxY - minY);
 
-  if (useCurrentPointer && !awareness.cursorOnRom) {
+  if (!exactOnly && useCurrentPointer && !awareness.cursorOnRom) {
     return {
       found: true,
       absX: awareness.cursorX,
@@ -1372,6 +1384,23 @@ export async function locateVisualTargetWithAI(
   }
 
   const [rx, ry, rw, rh] = awareness.inspectedRect;
+  // Prefer one exact Windows control over a model round trip. Refuse ambiguous duplicates.
+  const name = low.trim().replace(/^the\s+/, "").replace(/\s+/g, " ");
+  const matches = awareness.uiElements?.filter((el) => {
+    const label = el.name.trim().toLowerCase().replace(/\s+/g, " ");
+    return label && (label === name || label + " " + el.role.toLowerCase() === name)
+      && el.absX >= rx && el.absX < rx + rw && el.absY >= ry && el.absY < ry + rh;
+  }) ?? [];
+  if (matches.length > 1) return null;
+  if (matches.length === 1) {
+    const match = matches[0];
+    const coords = resolveTargetCoords(awareness, match.id, 0, 0);
+    return {
+      found: true, absX: coords.absX, absY: coords.absY,
+      normX: coords.overlayX, normY: coords.overlayY, label: match.name,
+    };
+  }
+  if (exactOnly) return null;
   const raw = await askOllamaStream({
     requestId: `locate-${Date.now()}`,
     systemPrompt:
@@ -1506,7 +1535,7 @@ export function parseDirectSwitchIntent(rawText: string): string | null {
     .replace(/^(?:hey\s+rom[,\s]+|rom[,\s]+|please\s+|can\s+you\s+|could\s+you\s+)/i, "")
     .replace(/[.?!]+$/, "")
     .trim();
-  if (cleaned.length < 5 || cleaned.length > 72) return null;
+  if (cleaned.length < 5 || cleaned.length > 72 || detectDesktopCommand(cleaned)) return null;
 
   // Never hijack search/check/read/summarize/write compound requests
   if (

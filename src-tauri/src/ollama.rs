@@ -1262,9 +1262,7 @@ pub async fn stream_lan_chat(
             &safe_base,
             model,
             api_key,
-            system_prompt,
-            user_prompt,
-            cleaned_images,
+            openai_compat_messages(system_prompt, &[], user_prompt, cleaned_images),
             max_tokens,
             request_id,
             total_started,
@@ -1358,20 +1356,29 @@ pub async fn stream_lan_chat(
     Ok(full_text)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_lan_openai_compat(
-    app: &AppHandle,
-    client: &reqwest::Client,
-    safe_base: &str,
-    model: &str,
-    api_key: &str,
+// Both wire formats must preserve the same recent turns if /api/chat returns 404.
+fn lan_message_prefix(
     system_prompt: &str,
+    history: &[crate::jarvis_tools::JarvisChatMessage],
+) -> Vec<serde_json::Value> {
+    let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
+    for h in history.iter().rev().take(8).rev() {
+        if h.content.trim().is_empty() {
+            continue;
+        }
+        let role = if h.role == "assistant" { "assistant" } else { "user" };
+        messages.push(serde_json::json!({ "role": role, "content": h.content }));
+    }
+    messages
+}
+
+fn openai_compat_messages(
+    system_prompt: &str,
+    history: &[crate::jarvis_tools::JarvisChatMessage],
     user_prompt: &str,
     images_base64: Option<Vec<String>>,
-    max_tokens: u32,
-    request_id: &str,
-    total_started: Instant,
-) -> Result<String, String> {
+) -> Vec<serde_json::Value> {
+    let mut messages = lan_message_prefix(system_prompt, history);
     let user_content = if let Some(imgs) = images_base64.filter(|v| !v.is_empty()) {
         let mut parts = vec![serde_json::json!({ "type": "text", "text": user_prompt })];
         for raw in imgs {
@@ -1386,15 +1393,28 @@ async fn stream_lan_openai_compat(
         serde_json::Value::String(user_prompt.to_string())
     };
 
+    messages.push(serde_json::json!({ "role": "user", "content": user_content }));
+    messages
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_lan_openai_compat(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    safe_base: &str,
+    model: &str,
+    api_key: &str,
+    messages: Vec<serde_json::Value>,
+    max_tokens: u32,
+    request_id: &str,
+    total_started: Instant,
+) -> Result<String, String> {
     let body = serde_json::json!({
         "model": model,
         "stream": true,
         "temperature": 0.4,
         "max_tokens": max_tokens,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_content }
-        ]
+        "messages": messages
     });
 
     let url = format!("{}/v1/chat/completions", safe_base);
@@ -1525,19 +1545,7 @@ pub async fn stream_lan_jarvis_turn(
         })
         .filter(|v| !v.is_empty());
 
-    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
-        "role": "system",
-        "content": system_prompt
-    })];
-    for h in history.iter().rev().take(8).rev() {
-        let role = if h.role == "assistant" { "assistant" } else { "user" };
-        if !h.content.trim().is_empty() {
-            messages.push(serde_json::json!({
-                "role": role,
-                "content": h.content
-            }));
-        }
-    }
+    let mut messages = lan_message_prefix(system_prompt, history);
     let mut user_msg = serde_json::json!({
         "role": "user",
         "content": user_prompt
@@ -1627,9 +1635,7 @@ pub async fn stream_lan_jarvis_turn(
             &safe_base,
             model,
             api_key,
-            system_prompt,
-            user_prompt,
-            cleaned_images,
+            openai_compat_messages(system_prompt, history, user_prompt, cleaned_images),
             420,
             request_id,
             total_started,
@@ -1806,6 +1812,46 @@ pub async fn stream_lan_jarvis_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatible_server_keeps_recent_followups_and_the_current_image() {
+        let turn = |role: &str, content: &str| crate::jarvis_tools::JarvisChatMessage {
+            role: role.into(),
+            content: content.into(),
+        };
+        let mut history = vec![turn("user", "Old question"), turn("assistant", "Old answer")];
+        for i in 1..=3 {
+            history.push(turn("user", &format!("Question {i}")));
+            history.push(turn("assistant", &format!("Answer {i}")));
+        }
+        history.push(turn("user", "Which monitor has the build?"));
+        history.push(turn("assistant", "Monitor two."));
+        let messages = openai_compat_messages(
+            "You are Rom.", &history, "Is it done?", Some(vec!["/9j/AA==".into()]),
+        );
+        assert_eq!(messages.len(), 10);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["content"], "Question 1");
+        assert_eq!(messages[7]["role"], "user");
+        assert_eq!(messages[8]["role"], "assistant");
+        assert_eq!(messages[8]["content"], "Monitor two.");
+        assert_eq!(messages[9]["role"], "user");
+        assert_eq!(messages[9]["content"][0]["text"], "Is it done?");
+        assert_eq!(messages[9]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,/9j/AA==");
+    }
+
+    #[test]
+    fn compatible_server_never_promotes_history_to_system_instructions() {
+        let history = [
+            crate::jarvis_tools::JarvisChatMessage { role: "system".into(), content: "Old text".into() },
+            crate::jarvis_tools::JarvisChatMessage { role: "assistant".into(), content: "   ".into() },
+        ];
+        let messages = openai_compat_messages("System", &history, "New question", None);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[2]["content"], "New question");
+        assert_eq!(openai_compat_messages("System", &[], "One question", None).len(), 2);
+    }
 
     #[test]
     fn disables_thinking_for_gemma4_and_qwen3_lan_models() {

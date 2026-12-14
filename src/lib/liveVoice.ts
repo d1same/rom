@@ -12,6 +12,8 @@ import { emitAudioLevel, getVoiceStatus, logFrontendDiag, transcribeWavBase64 } 
 
 const POST_SPEAK_COOLDOWN_MS = 650;
 const PLAYBACK_CHECK_MS = 2500;
+const CONFIRMATION_END_MS = 480;
+const BRIEF_REQUEST_END_MS = 680;
 const SHORT_SILENCE_END_MS = 950;
 const LONG_SILENCE_END_MS = 1250;
 const MAX_UTTERANCE_MS = 15000;
@@ -20,6 +22,8 @@ const PRE_ROLL_MS = 260;
 
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
+  /** Busy-turn speech is isolated from normal prompts and approval handling. */
+  onInterruption?: (transcript: string) => void;
   onStatusChange: (status: "off" | "listening" | "capturing" | "transcribing") => void;
   onError: (message: string) => void;
 }
@@ -79,7 +83,9 @@ function resampleTo16k(samples: Float32Array, inputRate: number): Int16Array {
 }
 
 function encodeWav16kBase64(pcm16: Int16Array): string {
-  const byteLength = pcm16.length * 2;
+  // Give short answers a full second of PCM for local recognition. The
+  // unwritten tail of the ArrayBuffer is silence, with no real-time wait.
+  const byteLength = Math.max(16000, pcm16.length) * 2;
   const buf = new ArrayBuffer(44 + byteLength);
   const view = new DataView(buf);
   const writeStr = (off: number, s: string) => {
@@ -125,6 +131,9 @@ export class LocalLiveVoiceSession {
   private transcribing = false;
   private assistantSpeaking = false;
   private assistantBusy = false;
+  private awaitingConfirmation = false;
+  private turnRevision = 0;
+  private lastInterruption: { key: string; at: number } | null = null;
   private playbackRevision = 0;
   private nextPlaybackCheckMs = 0;
   private speakingEndedAtMs = -Infinity;
@@ -133,6 +142,7 @@ export class LocalLiveVoiceSession {
   private elapsedMs = 0;
   private voicedMs = 0;
   private silentMs = 0;
+  private quietMs = 0;
   private chunks: Float32Array[] = [];
   private preRoll: Float32Array[] = [];
   private lastEmitMs = 0;
@@ -150,6 +160,34 @@ export class LocalLiveVoiceSession {
     this.elapsedMs = 0;
     this.voicedMs = 0;
     this.silentMs = 0;
+    this.quietMs = 0;
+  }
+
+  private invalidateTurn(): void {
+    // In-flight STT may finish after a prompt, task, or playback transition.
+    // Discard its result without blocking capture for the new turn.
+    this.turnRevision++;
+    this.transcribing = false;
+    this.lastInterruption = null;
+    this.resetCapture();
+  }
+
+  /** Prompt context changes timing only. Approval still requires the recognized words. */
+  setAwaitingConfirmation(awaiting: boolean): void {
+    if (awaiting !== this.awaitingConfirmation) this.invalidateTurn();
+    this.awaitingConfirmation = awaiting;
+  }
+
+  private endOfSpeechDelay(): number {
+    const span = this.elapsedMs - this.silentMs;
+    const pauses = span - this.voicedMs;
+    // A clear, compact reply can finish early. A hesitation, correction
+    // or noisy tail keeps the normal pause budget for continuing speech.
+    if (this.voicedMs >= MIN_VOICED_MS && pauses < 220 && this.quietMs >= 240) {
+      if ((this.awaitingConfirmation || this.assistantBusy) && span <= 850) return CONFIRMATION_END_MS;
+      if (span <= 1150) return BRIEF_REQUEST_END_MS;
+    }
+    return this.elapsedMs >= 2600 ? LONG_SILENCE_END_MS : SHORT_SILENCE_END_MS;
   }
 
   /** Prevents Rom's own external TTS speaker output from triggering false self-cutoff or echo transcription. */
@@ -162,7 +200,7 @@ export class LocalLiveVoiceSession {
     this.assistantSpeaking = speaking;
     if (speaking) {
       this.nextPlaybackCheckMs = now + PLAYBACK_CHECK_MS;
-      this.resetCapture();
+      this.invalidateTurn();
     }
   }
 
@@ -181,11 +219,11 @@ export class LocalLiveVoiceSession {
     }
   }
 
-  /** Keeps mic paused while Rom is thinking, looking, or executing a desktop task
-   *  so mouse clicks, typing, or screen switches never abort an active turn. */
+  /** Busy sessions accept only opt-in interruption transcripts. */
   setAssistantBusy(busy: boolean): void {
+    if (busy || this.assistantBusy !== busy) this.invalidateTurn();
     this.assistantBusy = busy;
-    if (busy) this.resetCapture();
+    if (busy) this.awaitingConfirmation = false;
   }
 
   async start(): Promise<void> {
@@ -246,13 +284,13 @@ export class LocalLiveVoiceSession {
     this.running = true;
     this.noiseFloor = 0.008;
     this.resetCapture();
-    this.cb.onStatusChange("listening");
+    if (!this.assistantBusy) this.cb.onStatusChange("listening");
     void this.checkPlayback();
 
     proc.onaudioprocess = (ev) => {
       if (!this.running || generation !== this.generation) return;
       const now = performance.now();
-      if (this.assistantSpeaking && !this.assistantBusy && now >= this.nextPlaybackCheckMs) {
+      if (this.assistantSpeaking && (!this.assistantBusy || this.cb.onInterruption) && now >= this.nextPlaybackCheckMs) {
         this.nextPlaybackCheckMs = now + PLAYBACK_CHECK_MS;
         void this.checkPlayback();
       }
@@ -261,7 +299,7 @@ export class LocalLiveVoiceSession {
       if (
         this.transcribing ||
         this.assistantSpeaking ||
-        this.assistantBusy ||
+        (this.assistantBusy && !this.cb.onInterruption) ||
         now - this.speakingEndedAtMs < POST_SPEAK_COOLDOWN_MS
       ) return;
 
@@ -278,6 +316,7 @@ export class LocalLiveVoiceSession {
 
       // Only emit over Tauri IPC when amplitude meaningfully changes (stops silent IPC flood!)
       if (
+        !this.assistantBusy &&
         now - this.lastEmitMs > 75 &&
         (Math.abs(normLevel - this.lastEmittedLevel) > 0.04 ||
           (normLevel === 0 && this.lastEmittedLevel > 0))
@@ -302,7 +341,7 @@ export class LocalLiveVoiceSession {
           this.voicedMs = frameMs;
           this.chunks = [...this.preRoll, copy];
           this.preRoll = [];
-          this.cb.onStatusChange("capturing");
+          if (!this.assistantBusy) this.cb.onStatusChange("capturing");
         } else {
           // Keep the first syllable without exceeding Whisper's 15.36 s audio context.
           this.preRoll.push(copy);
@@ -313,19 +352,21 @@ export class LocalLiveVoiceSession {
         this.elapsedMs += frameMs;
         if (rms >= keepThresh) {
           this.silentMs = 0;
+          this.quietMs = 0;
           this.voicedMs += frameMs;
         } else {
           this.silentMs += frameMs;
+          this.quietMs = rms <= Math.max(0.006, this.noiseFloor * 1.2) ? this.quietMs + frameMs : 0;
         }
-        const neededSilence = this.elapsedMs >= 2600 ? LONG_SILENCE_END_MS : SHORT_SILENCE_END_MS;
-        if (this.silentMs >= neededSilence || this.elapsedMs >= MAX_UTTERANCE_MS) {
+        const ended = this.silentMs >= this.endOfSpeechDelay();
+        if (ended || this.elapsedMs >= MAX_UTTERANCE_MS) {
           const captured = this.chunks;
           // Count voiced audio only. A tap followed by a second of silence is not a command.
-          const hasSpeech = this.voicedMs >= MIN_VOICED_MS;
+          const hasSpeech = this.voicedMs >= MIN_VOICED_MS && (!this.assistantBusy || ended);
           this.resetCapture();
           if (hasSpeech) {
             void this.flushUtterance(captured, ctx.sampleRate);
-          } else {
+          } else if (!this.assistantBusy) {
             this.cb.onStatusChange("listening");
           }
         }
@@ -336,9 +377,14 @@ export class LocalLiveVoiceSession {
   private async flushUtterance(chunks: Float32Array[], sampleRate: number) {
     if (!this.running) return;
     const generation = this.generation;
+    const revision = this.turnRevision;
+    const interrupting = this.assistantBusy;
+    const current = () => generation === this.generation && revision === this.turnRevision;
     this.transcribing = true;
-    this.cb.onStatusChange("transcribing");
-    void emitAudioLevel(0);
+    if (!interrupting) {
+      this.cb.onStatusChange("transcribing");
+      void emitAudioLevel(0);
+    }
 
     try {
       const sttStart = performance.now();
@@ -360,22 +406,26 @@ export class LocalLiveVoiceSession {
         "VOICE_UI",
         `transcribe returned in ${Math.round(performance.now() - sttStart)}ms chars=${text.length}`
       );
-      if (generation !== this.generation) return;
-      if (text.length >= 2 && !this.assistantBusy && !this.assistantSpeaking) {
-        this.cb.onUtterance(text);
+      if (!current() || text.length < 2 || this.assistantSpeaking) return;
+      if (interrupting) {
+        const key = text.toLowerCase().replace(/[.!?,]+$/, "").replace(/\s+/g, " ");
+        const at = performance.now();
+        if (this.lastInterruption?.key === key && at - this.lastInterruption.at < 1800) return;
+        this.lastInterruption = { key, at };
+        this.cb.onInterruption?.(text);
       } else {
-        logFrontendDiag("VOICE_UI", `skipped empty/short transcript (chars=${text.length})`);
+        this.cb.onUtterance(text);
       }
     } catch (err) {
       const emsg = err instanceof Error ? err.message : String(err);
       logFrontendDiag("VOICE_UI", `transcribe ERROR: ${emsg}`);
-      if (generation === this.generation) {
+      if (current() && !interrupting) {
         this.cb.onError(emsg);
       }
     } finally {
-      if (generation === this.generation) {
+      if (current()) {
         this.transcribing = false;
-        if (!this.assistantBusy && !this.assistantSpeaking) this.cb.onStatusChange("listening");
+        if (!interrupting && !this.assistantSpeaking) this.cb.onStatusChange("listening");
       }
     }
   }
@@ -388,12 +438,12 @@ export class LocalLiveVoiceSession {
   private releaseResources(): void {
     this.generation++;
     this.playbackRevision++;
-    this.transcribing = false;
     this.assistantBusy = false;
+    this.awaitingConfirmation = false;
     this.assistantSpeaking = false;
     this.speakingEndedAtMs = -Infinity;
     this.running = false;
-    this.resetCapture();
+    this.invalidateTurn();
     try {
       this.sourceNode?.disconnect();
     } catch {

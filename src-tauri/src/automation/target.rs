@@ -48,17 +48,22 @@ fn find_target(
     req: &DesktopActionRequest,
 ) -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GetWindow, IsIconic, IsWindowVisible, WindowFromPoint,
-        GA_ROOT, GW_HWNDNEXT,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
 
     if let (Some(x), Some(y)) = (req.x, req.y) {
         let (x, y) = super::resolve_screen_xy(app, x, y);
         let hwnd = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
         return (!hwnd.0.is_null()).then_some(hwnd);
     }
+    foreground_target(app)
+}
 
+/// Resolve keyboard input and readiness against the same work window when the HUD has focus.
+#[cfg(target_os = "windows")]
+pub(super) fn foreground_target(app: &AppHandle) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, IsIconic, IsWindowVisible, GW_HWNDNEXT,
+    };
     let mut hwnd = unsafe { GetForegroundWindow() };
     if !read_root_window_identity(hwnd)?
         .0

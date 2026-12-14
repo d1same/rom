@@ -19,6 +19,8 @@ export class ConfirmationGate {
 
   constructor(private readonly display: (proposal: Proposal | null) => void) {}
 
+  get waiting(): boolean { return this.pending !== null; }
+
   request(summary: string): Promise<boolean> {
     this.cancel();
     return new Promise((resolve) => {
@@ -49,6 +51,20 @@ export class ConfirmationGate {
   cancel(): void {
     this.answer(false);
   }
+}
+
+// Busy speech can stop work or explicitly replace a request. Ambient conversation
+// and approval words must never be passed to the regular command router here.
+export function parseInterruption(raw: string): { kind: "stop" } | { kind: "replace"; text: string } | null {
+  const text = raw.trim().replace(/^(?:hey[, ]+)?rom[, ]+/i, "").replace(/\s+/g, " ");
+  if (/^(?:please )?(?:stop|cancel|never mind|nevermind|hold on|wait)(?: (?:that|it|this|the task|the current task))?(?:,? please)?[.!]*$/i.test(text)) {
+    return { kind: "stop" };
+  }
+  const correction = text.match(/^(?:actually|instead|change of plans|no,? instead|scratch that)[, .]+(?:please )?(.+)$/i);
+  if (!correction) return null;
+  const next = correction[1].replace(/\s+instead([.!?]?)$/i, "$1").trim();
+  if (isApproval(next) || !/^(?:open|switch to|show me|read|look at|check|search|find|summarize|explain|click|type|scroll|highlight|point to|draft|write|make|use|change|tell me|what|how|where)\s+\S/i.test(next)) return { kind: "stop" };
+  return { kind: "replace", text: next };
 }
 
 export interface TaskControls {
@@ -84,7 +100,11 @@ export function requiresApproval(req: DesktopActionRequest, askEveryTime: boolea
   return /\b(?:send|submit|apply|delete|remove|buy|pay|order|checkout|post|publish|resolve|close|save|accept|approve)\b/i.test(req.label ?? "");
 }
 
-export async function performAction(req: DesktopActionRequest, controls: TaskControls): Promise<DesktopActionResult> {
+export async function performAction(
+  req: DesktopActionRequest,
+  controls: TaskControls,
+  beforeInput?: () => Promise<void>,
+): Promise<DesktopActionResult> {
   if (controls.isCancelled()) throw new Error("Stopped.");
   const summary = describeAction(req);
   if (scanAndRedactSecrets(summary).detected || /\[REDACTED/i.test(summary)) throw new Error("Please enter sensitive information yourself.");
@@ -95,6 +115,8 @@ export async function performAction(req: DesktopActionRequest, controls: TaskCon
       throw new Error("Cancelled.");
     }
   }
+  if (controls.isCancelled()) throw new Error("Stopped.");
+  if (beforeInput) await beforeInput();
   if (controls.isCancelled()) throw new Error("Stopped.");
   const result = await executeDesktopAction(req, target.token);
   if (!result.ok) throw new Error(result.message || "The desktop action failed.");

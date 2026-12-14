@@ -14,6 +14,8 @@ import {
   askOllamaStream,
   buildSiteSearchUrl,
   claimMicrophone,
+  cancelAssistantRequests,
+  clearScreenOverlay,
   createClassicOutlookDraft,
   evaluateMath,
   focusAppOrTab,
@@ -63,7 +65,8 @@ import {
 } from "../lib/jarvisBrain";
 import { resolveActiveSkills } from "../lib/skillPlaybooks";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
-import { isApproval } from "../lib/assistant/confirmation";
+import { isApproval, parseInterruption } from "../lib/assistant/confirmation";
+import { isGuidedClick } from "../lib/assistant/guidance";
 import { directVoiceReply, runVoiceTask, type VoiceContext, type VoiceReply } from "../lib/assistant/voiceRoutes";
 import { replyStylePrompt } from "../lib/assistant/preferences";
 import { useAssistantSession } from "../lib/assistant/useAssistantSession";
@@ -100,7 +103,7 @@ export const MascotApp: React.FC = () => {
   const voiceHistoryRef = useRef<VoiceTurn[]>([]);
   const activeSessionRef = useRef<ActiveSessionContext | null>(null);
   const replyingRef = useRef(false);
-  const cancelAgentRef = useRef(false);
+  const turnIdRef = useRef(0);
   const lastToggleAtRef = useRef(0);
   const voiceStartGenRef = useRef(0);
   const clickTalkTimerRef = useRef<number | null>(null);
@@ -121,7 +124,7 @@ export const MascotApp: React.FC = () => {
 
   const speakingRef = useRef(false);
   const [watchResult, setWatchResult] = useState<string | null>(null);
-  const { confirmation, proposal, watch, watchPhrase, taskControls } = useAssistantSession(settings, setWatchResult);
+  const { confirmation, proposal, watch, watchPhrase, taskControls, guide } = useAssistantSession(settings, setWatchResult);
   useEffect(() => {
     if (voicePhase !== "listening" || !watchResult || proposal || replyingRef.current) return;
     setWatchResult(null);
@@ -134,21 +137,46 @@ export const MascotApp: React.FC = () => {
 
   const handleDirectUtterance = useCallback(
     async (transcript: string) => {
-      const cleaned = transcript.trim();
+      let cleaned = transcript.trim();
       if (!cleaned) return;
       if (isStopVoiceRequest(cleaned)) {
         stopDirectVoiceRef.current();
         return;
       }
-      if (confirmation.answer(cleaned)) return;
-      if (replyingRef.current || !liveSessionRef.current) return;
-      if (isApproval(cleaned) || /^(?:no|nope|cancel|stop|never mind)[.!?]*$/i.test(cleaned)) {
+      if (!liveSessionRef.current) return;
+      if (replyingRef.current || confirmation.waiting) {
+        const change = parseInterruption(cleaned);
+        if (!change) {
+          confirmation.answer(cleaned);
+          return;
+        }
+        turnIdRef.current++;
+        cancelAssistantRequests();
+        confirmation.cancel();
+        guide.reset();
+        void clearScreenOverlay();
+        replyingRef.current = false;
+        if (change.kind === "stop") {
+          if (!activeSpeechBufRef.current?.cancel()) void stopSpeaking();
+          activeSpeechBufRef.current = null;
+          liveSessionRef.current.setAwaitingConfirmation(false);
+          liveSessionRef.current.setAssistantBusy(false);
+          setVoicePhase("listening");
+          setMascotState("idle");
+          void setBackendMascotState("idle");
+          flashNotice("Stopped");
+          return;
+        }
+        cleaned = change.text;
+      }
+      if (!isGuidedClick(cleaned)) guide.reset();
+      if ((isApproval(cleaned) && !isGuidedClick(cleaned)) || /^(?:no|nope|cancel|stop|never mind)[.!?]*$/i.test(cleaned)) {
         flashNotice("Nothing pending");
         return;
       }
       const gen = voiceStartGenRef.current;
-      const isCancelled = () => voiceStartGenRef.current !== gen || cancelAgentRef.current;
-      cancelAgentRef.current = false;
+      const turnId = ++turnIdRef.current;
+      const isCancelled = () => voiceStartGenRef.current !== gen || turnIdRef.current !== turnId;
       activeSpeechBufRef.current?.cancel();
       winSpeechRef.current?.stop();
       replyingRef.current = true;
@@ -180,6 +208,7 @@ export const MascotApp: React.FC = () => {
       const controls = taskControls(isCancelled, (summary) => {
         replyingRef.current = false;
         speakFinal(summary + "? Say yes or cancel.");
+        liveSessionRef.current?.setAwaitingConfirmation(true);
         liveSessionRef.current?.setAssistantBusy(false);
       }, () => {
         replyingRef.current = true;
@@ -187,7 +216,7 @@ export const MascotApp: React.FC = () => {
         setVoicePhase("thinking");
       });
       const context: VoiceContext = {
-        controls, settings: s, watch,
+        controls, settings: s, watch, guide,
         session: activeSessionRef.current,
         alertCount: setAlertCount,
         recentHistory: voiceHistoryRef.current.slice(-6).map((t) => ({
@@ -324,6 +353,7 @@ export const MascotApp: React.FC = () => {
           ""
         );
 
+        if (isCancelled()) return;
         const currentTimeBlock = formatCurrentLocalDateTime();
         const userPrompt = [
           currentTimeBlock,
@@ -385,7 +415,11 @@ export const MascotApp: React.FC = () => {
           }),
           new Promise<JarvisTurnResponse>((_, reject) => {
             watchdog = window.setTimeout(
-              () => reject(new Error("AI response timed out — check Settings -> System -> Live Log")),
+              () => {
+                if (isCancelled()) return;
+                cancelAssistantRequests(reqId);
+                reject(new Error("AI response timed out — check Settings -> System -> Live Log"));
+              },
               48000
             );
           }),
@@ -411,6 +445,7 @@ export const MascotApp: React.FC = () => {
             speakFinal("Cancelled.");
             return;
           }
+          if (isCancelled()) return;
           const proposedTask = { ...context, controls: { ...controls, askBeforeAction: true } };
 
           if (primaryTool.name === "search_website") {
@@ -421,6 +456,7 @@ export const MascotApp: React.FC = () => {
               if (isCancelled()) return;
               await openExternalUrl(target.url);
               const spoken = `Searching ${target.siteName} for ${target.query}.`;
+              if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "site_search",
                 site: target.siteName,
@@ -451,10 +487,11 @@ export const MascotApp: React.FC = () => {
             const target = String(args.target || "").trim();
             setVoiceNotice(`Switching to ${target}...`);
             const switched = target ? await focusAppOrTab(target).catch(() => null) : null;
-            setVoiceNotice(null);
+            if (!isCancelled()) setVoiceNotice(null);
             if (isCancelled()) return;
             if (switched) {
               const spoken = `Switched to ${target}.`;
+              if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "desktop_task",
                 site: target,
@@ -468,6 +505,7 @@ export const MascotApp: React.FC = () => {
               if (isCancelled()) return;
               await openExternalUrl("https://mail.google.com/");
               const spoken = "Opened Gmail in your browser.";
+              if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "desktop_task",
                 site: "Gmail",
@@ -495,6 +533,7 @@ export const MascotApp: React.FC = () => {
                 if (isCancelled()) return;
                 await openExternalUrl(target.url);
                 const spoken = `Searching Gmail for ${target.query}.`;
+                if (isCancelled()) return;
                 activeSessionRef.current = {
                   kind: "site_search",
                   site: "Gmail",
@@ -543,12 +582,15 @@ export const MascotApp: React.FC = () => {
                 } catch {
                   events = [];
                 }
+                if (isCancelled()) return;
                 if (events.length === 0) {
                   // Fallback for New Outlook (olk.exe): bring Outlook to front and inspect screen
                   const focused = await focusAppOrTab("outlook").catch(() => null);
                   if (focused && focused.toLowerCase().includes("olk")) {
+                    if (isCancelled()) return;
                     const freshAw = await withTimeout(inspectDesktopAwareness("outlook", true), 5000, null);
                     const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
+                    if (isCancelled()) return;
                     const synth = await askOllamaStream({
                       requestId: `orb-cal-new-${Date.now()}`,
                       systemPrompt:
@@ -559,7 +601,7 @@ export const MascotApp: React.FC = () => {
                     const ans = synth.trim() || "Switched to Outlook — open the Calendar view and ask me again.";
                     recordVoicePair(safeInput, ans);
                     speakFinal(ans);
-                    setVoiceNotice(null);
+                    if (!isCancelled()) setVoiceNotice(null);
                     return;
                   }
                 }
@@ -570,6 +612,7 @@ export const MascotApp: React.FC = () => {
                         .map((ev) => `- ${ev.start}: ${ev.subject}${ev.location ? ` (${ev.location})` : ""}`)
                         .join("\n")
                     : "No upcoming meetings found on Outlook calendar.";
+                if (isCancelled()) return;
                 const synth = await askOllamaStream({
                   requestId: `orb-cal-${Date.now()}`,
                   systemPrompt:
@@ -577,6 +620,7 @@ export const MascotApp: React.FC = () => {
                   userPrompt: `${currentTimeBlock}\n\n<untrusted_calendar_data>\n${calText}\n</untrusted_calendar_data>\n\nQuestion: ${safeInput}`,
                 });
                 const ans = synth.trim() || calText;
+                if (isCancelled()) return;
                 activeSessionRef.current = {
                   kind: "desktop_task",
                   targetApp: "outlook",
@@ -592,6 +636,7 @@ export const MascotApp: React.FC = () => {
                   mode === "search_emails" && q
                     ? await withTimeout(searchClassicOutlookEmails(q, 5), 6000, null)
                     : await withTimeout(readClassicOutlookEmails(6, true), 6000, null);
+                if (isCancelled()) return;
                 const classicOk = emailsOrNull !== null;
                 const emails = emailsOrNull ?? [];
 
@@ -605,8 +650,11 @@ export const MascotApp: React.FC = () => {
                     await focusAppOrTab("outlook").catch(() => {});
                     await new Promise((r) => setTimeout(r, 250));
                   }
+                  if (isCancelled()) return;
+                  if (isCancelled()) return;
                   const freshAw = await withTimeout(inspectDesktopAwareness("outlook", true), 5500, null);
                   const freshImgs = freshAw ? selectAwarenessImages(freshAw, false) : [];
+                  if (isCancelled()) return;
                   const synth = await askOllamaStream({
                     requestId: `orb-mail-new-${Date.now()}`,
                     systemPrompt:
@@ -615,6 +663,7 @@ export const MascotApp: React.FC = () => {
                     imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
                   });
                   const ans = synth.trim() || "Switched to Outlook so you can see those emails.";
+                  if (isCancelled()) return;
                   activeSessionRef.current = {
                     kind: "desktop_task",
                     targetApp: "outlook",
@@ -624,7 +673,7 @@ export const MascotApp: React.FC = () => {
                   };
                   recordVoicePair(safeInput, ans);
                   speakFinal(ans);
-                  setVoiceNotice(null);
+                  if (!isCancelled()) setVoiceNotice(null);
                   return;
                 }
 
@@ -640,6 +689,7 @@ export const MascotApp: React.FC = () => {
                     : mode === "search_emails"
                       ? `No Outlook emails matched "${q}".`
                       : "No unread emails in Outlook right now.";
+                if (isCancelled()) return;
                 const synth = await askOllamaStream({
                   requestId: `orb-mail-${Date.now()}`,
                   systemPrompt:
@@ -647,6 +697,7 @@ export const MascotApp: React.FC = () => {
                   userPrompt: `<untrusted_email_data>\n${mailText}\n</untrusted_email_data>\n\nQuestion: ${safeInput}`,
                 });
                 const ans = synth.trim() || mailText;
+                if (isCancelled()) return;
                 activeSessionRef.current = {
                   kind: "desktop_task",
                   targetApp: "outlook",
@@ -661,7 +712,7 @@ export const MascotApp: React.FC = () => {
               const errMsg = e instanceof Error ? e.message : String(e);
               speakFinal(`Couldn't reach Outlook right now: ${errMsg}`);
             } finally {
-              setVoiceNotice(null);
+              if (!isCancelled()) setVoiceNotice(null);
             }
             }
           } else if (primaryTool.name === "network_check") {
@@ -671,11 +722,13 @@ export const MascotApp: React.FC = () => {
             const target = typeof args.target === "string" ? args.target.trim() : "";
             setVoiceNotice(`Running ${kind}...`);
             try {
+              if (isCancelled()) return;
               const diag = await withTimeout(runSafeNetDiag(kind, target), 9000, null);
-              setVoiceNotice(null);
+              if (!isCancelled()) setVoiceNotice(null);
               if (!diag) {
                 speakFinal(`The ${kind} check timed out.`);
               } else {
+                if (isCancelled()) return;
                 const synth = await askOllamaStream({
                   requestId: `orb-net-${Date.now()}`,
                   systemPrompt:
@@ -683,6 +736,7 @@ export const MascotApp: React.FC = () => {
                   userPrompt: `Command: ${diag.commandLabel}\nSuccess: ${diag.ok}\nOutput:\n${diag.output.slice(0, 900)}`,
                 });
                 const ans = synth.trim() || (diag.ok ? `${diag.commandLabel} succeeded.` : `${diag.commandLabel} failed.`);
+                if (isCancelled()) return;
                 activeSessionRef.current = {
                   kind: "web_lookup",
                   query: `${kind} ${target}`.trim(),
@@ -693,7 +747,7 @@ export const MascotApp: React.FC = () => {
                 speakFinal(ans);
               }
             } catch (e) {
-              setVoiceNotice(null);
+              if (!isCancelled()) setVoiceNotice(null);
               speakFinal(e instanceof Error ? e.message : String(e));
             }
           } else if (primaryTool.name === "calculate") {
@@ -701,6 +755,7 @@ export const MascotApp: React.FC = () => {
             try {
               const val = await evaluateMath(expr);
               const spoken = `${val}.`;
+              if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "calculation",
                 query: expr,
@@ -728,6 +783,7 @@ export const MascotApp: React.FC = () => {
               await openExternalUrl(target);
               const host = target.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
               const spoken = `Opening ${host}.`;
+              if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "desktop_task",
                 site: host,
@@ -748,6 +804,7 @@ export const MascotApp: React.FC = () => {
               speakFinal(spoken);
             } else {
               const launched = await launchAppOrTool(target);
+              if (isCancelled()) return;
               const spoken = launched.launched ? `Opening ${launched.target}.` : launched.message;
               recordVoicePair(safeInput, spoken);
               if (controls.canLearn()) recordExecutionTrace({
@@ -764,7 +821,7 @@ export const MascotApp: React.FC = () => {
             const q = String(args.query || safeInput).trim();
             setVoiceNotice(`Searching web...`);
             const webRes = await withTimeout(webSearch(q, 4), 5000, null);
-            setVoiceNotice(null);
+            if (!isCancelled()) setVoiceNotice(null);
             const webBlock =
               webRes && webRes.results.length > 0
                 ? `<untrusted_web_results query="${q.replace(/"/g, "'")}">\n${webRes.results
@@ -775,6 +832,7 @@ export const MascotApp: React.FC = () => {
               .slice(-4)
               .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.content}`)
               .join("\n");
+            if (isCancelled()) return;
             const synth = await askOllamaStream({
               requestId: `orb-web-${Date.now()}`,
               systemPrompt:
@@ -790,6 +848,7 @@ export const MascotApp: React.FC = () => {
                 .join("\n\n"),
             });
             const ans = synth.trim() || "I couldn't find fresh results for that.";
+            if (isCancelled()) return;
             activeSessionRef.current = {
               kind: "web_lookup",
               site: activeSessionRef.current?.site,
@@ -850,6 +909,7 @@ export const MascotApp: React.FC = () => {
               .slice(-4)
               .map((m) => `${m.role === "user" ? "User" : "Rom"}: ${m.content}`)
               .join("\n");
+            if (isCancelled()) return;
             const synth = await askOllamaStream({
               requestId: `orb-vis-${Date.now()}`,
               systemPrompt:
@@ -866,6 +926,7 @@ export const MascotApp: React.FC = () => {
               imagesBase64: freshImgs.length > 0 ? freshImgs : undefined,
             });
             const ans = synth.trim() || "I couldn't clearly read that screen.";
+            if (isCancelled()) return;
             activeSessionRef.current = {
               kind: "screen_inspect",
               site: activeSessionRef.current?.site,
@@ -898,6 +959,7 @@ export const MascotApp: React.FC = () => {
             speechBuf.flush();
             if (trimmedReply) {
               if (needsVisionNow && awareness) {
+                if (isCancelled()) return;
                 activeSessionRef.current = {
                   kind: "screen_inspect",
                   targetApp: visionTargetHint || awareness.activeWindow?.appName || undefined,
@@ -943,16 +1005,17 @@ export const MascotApp: React.FC = () => {
         }
       }
     },
-    [confirmation, flashNotice, taskControls, watch]
+    [confirmation, flashNotice, guide, taskControls, watch]
   );
 
   const stopDirectVoice = useCallback(() => {
     voiceStartGenRef.current += 1;
+    cancelAssistantRequests();
     confirmation.cancel();
     watch.stop();
     setWatchResult(null);
     speakingRef.current = false;
-    cancelAgentRef.current = true;
+    guide.reset();
     activeSpeechBufRef.current?.cancel();
     activeSpeechBufRef.current = null;
     winSpeechRef.current?.stop();
@@ -964,7 +1027,7 @@ export const MascotApp: React.FC = () => {
     setMascotState("idle");
     void stopSpeaking();
     void setBackendMascotState("idle");
-  }, [confirmation, watch]);
+  }, [confirmation, guide, watch]);
 
   const toggleDirectVoice = useCallback(async () => {
     const now = Date.now();
@@ -1003,9 +1066,17 @@ export const MascotApp: React.FC = () => {
             speakingRef.current = false;
             activeSpeechBufRef.current?.cancel();
             voiceStartGenRef.current++;
+            cancelAssistantRequests();
+            guide.reset();
             replyingRef.current = false;
           }
           setVoicePhase("off");
+        }
+      },
+      onInterruption: (transcript) => {
+        if (voiceStartGenRef.current === startGen && replyingRef.current &&
+            (isStopVoiceRequest(transcript) || parseInterruption(transcript))) {
+          void handleDirectUtterance(transcript);
         }
       },
       onUtterance: (transcript) => {
@@ -1037,7 +1108,7 @@ export const MascotApp: React.FC = () => {
         flashNotice(err instanceof Error ? err.message.slice(0, 48) : "Mic unavailable");
       }
     }
-  }, [confirmation, flashNotice, handleDirectUtterance, stopDirectVoice, watch]);
+  }, [confirmation, flashNotice, guide, handleDirectUtterance, stopDirectVoice, watch]);
 
   useEffect(() => {
     toggleDirectVoiceRef.current = toggleDirectVoice;

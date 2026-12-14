@@ -730,12 +730,28 @@ pub fn capture_region_rgba(
     w: i32,
     h: i32,
 ) -> Result<(image::RgbaImage, bool), CaptureError> {
+    capture_region([x, y, w, h], w, h)
+}
+
+/// Scale in GDI so the agent never allocates a full-resolution frame to check for a change.
+#[cfg(target_os = "windows")]
+pub(crate) fn capture_readiness_sample(area: [i32; 4]) -> Result<(image::RgbaImage, bool), CaptureError> {
+    capture_region(area, area[2].min(96), area[3].min(64))
+}
+
+fn capture_region(
+    area: [i32; 4],
+    output_w: i32,
+    output_h: i32,
+) -> Result<(image::RgbaImage, bool), CaptureError> {
+    let [x, y, w, h] = area;
     validate_capture_size(w, h)?;
     #[cfg(target_os = "windows")]
     {
         use crate::awareness::window_probe::{capture_masks, mask_window};
         let mut masks = capture_masks(x, y, w, h)?;
-        let (mut frame, mut black) = capture_pixels(x, y, w, h).map_err(CaptureError::Unavailable)?;
+        let (mut frame, mut black) = capture_pixels(area, output_w, output_h)
+            .map_err(CaptureError::Unavailable)?;
         for rect in capture_masks(x, y, w, h)? {
             if !masks.contains(&rect) {
                 masks.push(rect);
@@ -743,7 +759,7 @@ pub fn capture_region_rgba(
         }
         if !masks.is_empty() {
             for rect in masks {
-                mask_window(&mut frame, x, y, rect);
+                mask_window(&mut frame, area, rect);
             }
             black |= !frame.as_raw().chunks_exact(4).any(|p| p[0] > 4 || p[1] > 4 || p[2] > 4);
         }
@@ -751,19 +767,21 @@ pub fn capture_region_rgba(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        capture_pixels(x, y, w, h).map_err(CaptureError::Unavailable)
+        let _ = (x, y);
+        capture_pixels(area, output_w, output_h).map_err(CaptureError::Unavailable)
     }
 }
 
-fn capture_pixels(x: i32, y: i32, w: i32, h: i32) -> Result<(image::RgbaImage, bool), String> {
+fn capture_pixels(area: [i32; 4], w: i32, h: i32) -> Result<(image::RgbaImage, bool), String> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Graphics::Gdi::{
             BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-            DIB_RGB_COLORS, SRCCOPY,
+            GetDIBits, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, SRCCOPY,
         };
 
+        let [x, y, source_w, source_h] = area;
         unsafe {
             let hdc_screen = GetDC(None);
             if hdc_screen.is_invalid() {
@@ -782,7 +800,14 @@ fn capture_pixels(x: i32, y: i32, w: i32, h: i32) -> Result<(image::RgbaImage, b
             }
             let old_obj = SelectObject(hdc_mem, hbm);
 
-            let blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY).is_ok();
+            let blt_ok = if (source_w, source_h) == (w, h) {
+                BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY).is_ok()
+            } else {
+                SetStretchBltMode(hdc_mem, COLORONCOLOR) != 0
+                    && StretchBlt(
+                        hdc_mem, 0, 0, w, h, hdc_screen, x, y, source_w, source_h, SRCCOPY,
+                    ).as_bool()
+            };
 
             // GetDIBits requires a bitmap that is not selected into the source DC.
             SelectObject(hdc_mem, old_obj);
@@ -845,7 +870,7 @@ fn capture_pixels(x: i32, y: i32, w: i32, h: i32) -> Result<(image::RgbaImage, b
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (x, y);
+        let _ = area;
         Err(format!("Screen capture is Windows-only ({}x{})", w, h))
     }
 }

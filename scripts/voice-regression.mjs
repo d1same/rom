@@ -16,6 +16,7 @@ export async function checkLiveVoice(loadTsModule) {
   let playing = false;
   let transcription = async () => "Yes";
   const clips = [];
+  const handedToSpeechRecognition = [];
   const states = [];
   const transcripts = [];
   const errors = [];
@@ -58,6 +59,7 @@ export async function checkLiveVoice(loadTsModule) {
     getVoiceStatus: async () => ({ isSpeaking: playing }),
     logFrontendDiag: () => {},
     transcribeWavBase64: async (wav) => {
+      handedToSpeechRecognition.push(now);
       clips.push(Buffer.from(wav, "base64"));
       return transcription();
     },
@@ -167,6 +169,109 @@ export async function checkLiveVoice(loadTsModule) {
     await pending;
     assert.equal(track.readyState, "ended", "stop should release a late permission grant");
     assert.equal(states.at(-1), "off");
+
+    // Measure the real delay between the final voiced frame and STT dispatch
+    // on synthetic 48 kHz input. This excludes provider / model runtime.
+    sampleRate = 48000;
+    transcription = async () => "Yes";
+    await session.start();
+    await settle();
+    const responseDelay = async (utterance, trailingVolume = 0) => {
+      const before = clips.length;
+      utterance();
+      const lastVoice = now;
+      feed(1500, trailingVolume);
+      await settle();
+      assert.equal(clips.length, before + 1, "each spoken turn should produce exactly one WAV");
+      return Math.round(handedToSpeechRecognition[before] - lastVoice);
+    };
+    session.setAwaitingConfirmation(true);
+    const approval = await responseDelay(() => feed(170, 0.18));
+    const shortClip = clips.at(-1);
+    const correction = await responseDelay(() => {
+      feed(170, 0.18);
+      feed(390);
+      feed(370, 0.1);
+    });
+    const noisy = await responseDelay(() => feed(320, 0.18), 0.015);
+    session.setAssistantBusy(true);
+    session.setAssistantBusy(false);
+    const brief = await responseDelay(() => feed(340, 0.18));
+    const longer = await responseDelay(() => {
+      feed(3100, 0.18);
+      feed(1100);
+      feed(450, 0.1);
+    });
+    console.log("        End of speech to STT (48 kHz):", { approval, brief, correction, noisy, longer });
+    assert.ok(approval >= 430 && approval <= 550, "a clear short confirmation should dispatch in about half a second");
+    assert.ok(shortClip.length >= 32044, "pad very short approvals to one second for local recognition");
+    assert.ok(brief >= 650 && brief <= 750, "brief everyday requests should leave time for a second clause");
+    assert.ok(correction >= 950, "a mid-sentence pause should restore normal turn timing");
+    assert.ok(noisy >= 950, "background sound near the speech threshold should keep normal timing");
+    assert.ok(longer >= 1250 && longer < 1350, "long requests retain a natural breathing pause");
+    assert.ok(clips.at(-1).length > 5.7 * 32000, "the full long request and follow-up clause must reach STT");
+    session.stop();
+
+    const interruptions = [];
+    const normalTurns = [];
+    const busyStates = [];
+    const interruptible = new LocalLiveVoiceSession({
+      onStatusChange: (state) => busyStates.push(state),
+      onUtterance: (text) => normalTurns.push(text),
+      onInterruption: (text) => interruptions.push(text),
+      onError: (error) => errors.push(error),
+    });
+    await interruptible.start();
+    await settle();
+    interruptible.setAssistantBusy(true);
+    const busyStart = clips.length;
+    feed(1, 0.2);
+    feed(1200);
+    feed(800, 0.006);
+    interruptible.setAssistantSpeaking(true);
+    feed(900, 0.18);
+    interruptible.setAssistantSpeaking(false);
+    feed(550, 0.18);
+    feed(1200);
+    assert.equal(clips.length, busyStart, "taps, room noise, playback and echo must not cause interruptions");
+
+    const quickReply = () => { feed(220, 0.16); feed(580); };
+    transcription = async () => "Stop!";
+    quickReply();
+    await settle();
+    transcription = async () => "stop.";
+    quickReply();
+    await settle();
+    assert.deepEqual(interruptions, ["Stop!"], "repeated stop detections should interrupt only once");
+    assert.deepEqual(normalTurns, [], "a busy interruption must never enter regular routing");
+    assert.deepEqual(busyStates, ["listening"], "checking for an interruption must not disrupt task UI");
+
+    let lateApproval;
+    transcription = () => new Promise((resolve) => { lateApproval = resolve; });
+    quickReply();
+    interruptible.setAwaitingConfirmation(true);
+    interruptible.setAssistantBusy(false);
+    // A fresh response may start before the previous STT promise resolves.
+    transcription = async () => "Cancel";
+    quickReply();
+    lateApproval("Yes");
+    await settle();
+    assert.deepEqual(normalTurns, ["Cancel"], "a stale busy transcript should never count as approval");
+    assert.deepEqual(interruptions, ["Stop!"]);
+
+    const statusCount = busyStates.length;
+    interruptible.setAssistantBusy(true);
+    let lateCorrection;
+    transcription = () => new Promise((resolve) => { lateCorrection = resolve; });
+    quickReply();
+    interruptible.setAssistantBusy(false);
+    interruptible.setAssistantBusy(true);
+    lateCorrection("Actually open calendar");
+    await settle();
+    assert.deepEqual(interruptions, ["Stop!"], "interruption should be scoped to the original busy turn");
+    assert.equal(busyStates.length, statusCount);
+    assert.deepEqual(normalTurns, ["Cancel"]);
+    interruptible.stop();
 
     suspended = true;
     await assert.rejects(session.start(), /Audio access blocked/);

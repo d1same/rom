@@ -1,16 +1,18 @@
 import type { RomSettings } from "../../types/rom";
 import {
   askOllamaStream, buildSiteSearchUrl, completeAllRadarItems, focusAppOrTab,
-  inspectDesktopAwareness, launchAppOrTool, listInstalledApps, listRadarItems,
-  openExternalUrl, showScreenOverlay, toggleHud,
+  desktopReadiness, inspectDesktopAwareness, launchAppOrTool, listInstalledApps, listRadarItems,
+  openExternalUrl, toggleHud,
 } from "../tauriApi";
 import {
   type ActiveSessionContext, analyzeUserQuery, detectDesktopCommand, detectMultiStepTask,
   detectScreenFollowUpHint, formatCurrentLocalDateTime, formatDesktopAwarenessContext,
-  locateVisualTargetWithAI, parseDirectSiteSearch, parseDirectSwitchIntent,
+  parseDirectSiteSearch, parseDirectSwitchIntent,
   parseDirectWebAppIntent, readDisplays, runDesktopAgentTask, selectAwarenessImages,
 } from "../jarvisBrain";
-import { combineTyping, performAction, type TaskControls } from "./confirmation";
+import type { ControlGuide } from "./guidance";
+import { settleDesktop } from "./desktopTiming";
+import { performAction, type TaskControls } from "./confirmation";
 import { learnReplyStyle, parseStylePreference } from "./preferences";
 import { monitorHint, parseWatch, type ScreenWatch } from "./screens";
 
@@ -18,6 +20,7 @@ export interface VoiceContext {
   controls: TaskControls;
   settings: RomSettings;
   watch: ScreenWatch;
+  guide: ControlGuide;
   session: ActiveSessionContext | null;
   recentHistory: { role: "user" | "assistant"; content: string }[];
   progress: (message: string) => void;
@@ -101,14 +104,17 @@ export async function directVoiceReply(text: string, context: VoiceContext): Pro
   if (installed) return installed;
   if (controls.isCancelled()) return cancelled;
 
-  const webApp = parseDirectWebAppIntent(text);
+  const command = detectDesktopCommand(text);
+  const webApp = command ? null : parseDirectWebAppIntent(text);
   if (webApp) {
+    const before = webApp.shouldInspect ? await desktopReadiness() : null;
+    if (controls.isCancelled()) return cancelled;
     const focused = await focusAppOrTab(webApp.tabHint).catch(() => null);
     if (controls.isCancelled()) return cancelled;
     if (!focused) await openExternalUrl(webApp.url);
     if (!webApp.shouldInspect) return result((focused ? "Switched to " : "Opened ") + webApp.name + ".", webApp.tabHint);
     progress("Checking " + webApp.name);
-    await new Promise((resolve) => setTimeout(resolve, focused ? 280 : 2600));
+    await settleDesktop(before, focused ? "switch" : "website", controls.isCancelled);
     if (controls.isCancelled()) return cancelled;
     const snapshot = await inspectDesktopAwareness(webApp.tabHint, true);
     const images = selectAwarenessImages(snapshot, false);
@@ -147,7 +153,7 @@ export async function directVoiceReply(text: string, context: VoiceContext): Pro
   }
 
   if (detectMultiStepTask(text)) return runVoiceTask(text, context);
-  const cmd = detectDesktopCommand(text);
+  const cmd = command;
   if (cmd) {
     if (cmd.kind !== "visual_highlight" && !settings.allowActions) {
       return result("Desktop actions are off. Enable click, type and scroll in Brain and Safety.");
@@ -156,19 +162,7 @@ export async function directVoiceReply(text: string, context: VoiceContext): Pro
       await performAction(cmd.req, controls);
     } else {
       progress("Looking…");
-      const snapshot = await inspectDesktopAwareness(null, true);
-      if (snapshot.privacyBlocked || controls.isCancelled()) return result("Screen reading paused.");
-      const loc = await locateVisualTargetWithAI(cmd.targetDesc, snapshot);
-      if (controls.isCancelled()) return cancelled;
-      if (!loc?.found) return result("I couldn't clearly spot " + cmd.targetDesc + ".");
-      await showScreenOverlay({
-        durationMs: 5500,
-        items: [{ kind: "ring", x: loc.normX, y: loc.normY, radius: 38, label: loc.label, color: "#7ca396" }],
-      });
-      if (cmd.kind === "visual_highlight") return result("I highlighted " + loc.label + ".");
-      await performAction(combineTyping({
-        kind: cmd.actionType, x: loc.absX, y: loc.absY, label: loc.label,
-      }, cmd.thenType), controls);
+      return result(await context.guide.pointOrAct(cmd, controls, settings.allowActions));
     }
     return result("Done.");
   }

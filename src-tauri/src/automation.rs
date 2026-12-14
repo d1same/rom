@@ -219,7 +219,9 @@ pub fn validate_action_policy(
     Ok(())
 }
 
+mod readiness;
 mod target;
+pub use readiness::sample as desktop_readiness;
 pub use target::{preview as preview_desktop_action, TargetPreview};
 
 pub fn execute_desktop_action(

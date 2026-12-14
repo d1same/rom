@@ -1,4 +1,5 @@
 mod actions;
+mod ai_requests;
 mod audio;
 mod automation;
 mod awareness;
@@ -593,9 +594,29 @@ async fn list_lan_server_models(
 }
 
 #[tauri::command]
+fn cancel_ai_request(window: tauri::WebviewWindow, request_id: String) -> bool {
+    ai_requests::cancel(window.label(), request_id)
+}
+
+#[tauri::command]
 async fn ask_ollama_stream(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
+    request_id: String,
+    system_prompt: String,
+    user_prompt: String,
+    images_base64: Option<Vec<String>>,
+    force_bypass_ram_guard: Option<bool>,
+) -> Result<String, String> {
+    let request = ai_requests::Request::start(window.label(), &request_id)?;
+    stream_chat(app, state, request, request_id, system_prompt, user_prompt, images_base64, force_bypass_ram_guard).await
+}
+
+async fn stream_chat(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    request: ai_requests::Request,
     request_id: String,
     system_prompt: String,
     user_prompt: String,
@@ -642,7 +663,7 @@ async fn ask_ollama_stream(
 
     // Strictly honor the user's selected AI provider — NEVER silently jump between providers!
     if cloud_provider == "lan_server" {
-        let res = ollama::stream_lan_chat(
+        let res = request.run(ollama::stream_lan_chat(
             &app,
             &lan_url,
             &lan_model,
@@ -652,8 +673,7 @@ async fn ask_ollama_stream(
             images_base64,
             num_ctx,
             &request_id,
-        )
-        .await;
+        )).await?;
         if !request_id.starts_with("agent-")
             && !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -668,7 +688,7 @@ async fn ask_ollama_stream(
     }
 
     if cloud_provider == "gemini" {
-        let res = cloud_ai::stream_gemini(
+        let res = request.run(cloud_ai::stream_gemini(
             &app,
             &gemini_key,
             &gemini_model,
@@ -676,8 +696,7 @@ async fn ask_ollama_stream(
             &user_prompt,
             images_base64,
             &request_id,
-        )
-        .await;
+        )).await?;
         if !request_id.starts_with("agent-")
             && !state.is_speaking.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -691,47 +710,38 @@ async fn ask_ollama_stream(
         return res.map_err(|e| e.trim_start_matches("NETWORK_ERROR: ").to_string());
     }
 
-    let already_loaded = backend == "builtin_llama" && engine::is_server_running_for(&model);
-    if !already_loaded && min_free > 0.0 && !force_bypass_ram_guard.unwrap_or(false) {
-        let hw = win32::get_hardware_profile(min_free);
-        if let Some(warn) = hw.ram_guardrail_warning {
-            let _ = set_mascot_state(app.clone(), state.clone(), "idle".to_string(), None);
-            return Err(warn);
+    let result = request.run(async {
+        let already_loaded = backend == "builtin_llama" && engine::is_server_running_for(&model);
+        if !already_loaded && min_free > 0.0 && !force_bypass_ram_guard.unwrap_or(false) {
+            let hw = win32::get_hardware_profile(min_free);
+            if let Some(warn) = hw.ram_guardrail_warning {
+                return Err(warn);
+            }
         }
+
+        if backend == "builtin_llama" {
+            engine::stream_chat_builtin(
+                &app, &model, &system_prompt, &user_prompt, images_base64, num_ctx, &request_id,
+            ).await
+        } else {
+            ollama::stream_chat(
+                &app, &url, &model, &system_prompt, &user_prompt, images_base64, &keep_alive,
+                num_ctx, &request_id,
+            ).await
+        }
+    }).await?;
+
+    // Piper uses the atomic flag. WebView speech reports playback through the mascot.
+    if !state.is_speaking.load(Ordering::Relaxed)
+        && state.mascot_state.lock().is_ok_and(|m| *m != "speaking")
+    {
+        let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
+            "focus_sprint"
+        } else {
+            "idle"
+        };
+        let _ = set_mascot_state(app.clone(), state, restore.to_string(), None);
     }
-
-    let result = if backend == "builtin_llama" {
-        engine::stream_chat_builtin(
-            &app,
-            &model,
-            &system_prompt,
-            &user_prompt,
-            images_base64,
-            num_ctx,
-            &request_id,
-        )
-        .await
-    } else {
-        ollama::stream_chat(
-            &app,
-            &url,
-            &model,
-            &system_prompt,
-            &user_prompt,
-            images_base64,
-            &keep_alive,
-            num_ctx,
-            &request_id,
-        )
-        .await
-    };
-
-    let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
-        "focus_sprint"
-    } else {
-        "idle"
-    };
-    let _ = set_mascot_state(app.clone(), state, restore.to_string(), None);
     result
 }
 
@@ -739,6 +749,7 @@ async fn ask_ollama_stream(
 #[tauri::command]
 async fn ask_jarvis_turn(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     request_id: String,
     system_prompt: String,
@@ -747,6 +758,7 @@ async fn ask_jarvis_turn(
     images_base64: Option<Vec<String>>,
     enable_tools: Option<bool>,
 ) -> Result<jarvis_tools::JarvisTurnResponse, String> {
+    let request = ai_requests::Request::start(window.label(), &request_id)?;
     let (
         cloud_provider,
         gemini_model,
@@ -779,7 +791,7 @@ async fn ask_jarvis_turn(
     let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
 
     if cloud_provider == "lan_server" {
-        let res = ollama::stream_lan_jarvis_turn(
+        let res = request.run(ollama::stream_lan_jarvis_turn(
             &app,
             &lan_url,
             &lan_model,
@@ -792,8 +804,7 @@ async fn ask_jarvis_turn(
             allow_actions,
             use_tools,
             &request_id,
-        )
-        .await;
+        )).await?;
         if !state.is_speaking.load(Ordering::Relaxed) {
             let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
                 "focus_sprint"
@@ -806,7 +817,7 @@ async fn ask_jarvis_turn(
     }
 
     if cloud_provider == "gemini" {
-        let res = cloud_ai::stream_gemini_jarvis_turn(
+        let res = request.run(cloud_ai::stream_gemini_jarvis_turn(
             &app,
             &gemini_key,
             &gemini_model,
@@ -817,8 +828,7 @@ async fn ask_jarvis_turn(
             allow_actions,
             use_tools,
             &request_id,
-        )
-        .await;
+        )).await?;
         if !state.is_speaking.load(Ordering::Relaxed) {
             let restore = if state.focus_sprint_active.load(Ordering::Relaxed) {
                 "focus_sprint"
@@ -844,9 +854,10 @@ async fn ask_jarvis_turn(
             .join("\n")
             + "\n\n"
     };
-    let text = ask_ollama_stream(
+    let text = stream_chat(
         app,
         state,
+        request,
         request_id,
         system_prompt,
         format!("{}{}", hist_prefix, user_prompt),
@@ -1686,6 +1697,17 @@ fn log_frontend_diag(category: String, message: String) {
 }
 
 #[tauri::command]
+async fn desktop_readiness(app: AppHandle, window: tauri::WebviewWindow) -> Option<String> {
+    if !matches!(window.label(), "mascot" | "hud" | "settings") {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || automation::desktop_readiness(&app))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
 async fn preview_desktop_action(
     app: AppHandle,
     req: automation::DesktopActionRequest,
@@ -2132,6 +2154,7 @@ pub fn run() {
             get_model_progress,
             ask_ollama_stream,
             ask_jarvis_turn,
+            cancel_ai_request,
             evaluate_math,
             build_site_search_url,
             match_user_skills,
@@ -2205,6 +2228,7 @@ pub fn run() {
             clear_screen_overlay,
             emit_audio_level,
             transcribe_wav_base64,
+            desktop_readiness,
             preview_desktop_action,
             execute_desktop_action,
             inspect_desktop_awareness,

@@ -8,6 +8,7 @@ export async function checkAssistant(loadTsModule) {
   const prompts = [];
   const memories = new Map();
   const opened = [];
+  const overlays = [];
   const snapshot = {
     inspectedLabel: "Editor", inspectedRect: [-1920, 0, 1920, 1080],
     screenImageBase64: "fixture", monitors: [], openWindows: [],
@@ -19,6 +20,7 @@ export async function checkAssistant(loadTsModule) {
   let toolOk = true;
   let display;
   const api = {
+    showScreenOverlay: async (content) => { overlays.push(content); },
     previewDesktopAction: async () => ({ appName: "Notes.exe", token: "Notes-1" }),
     executeDesktopAction: async (action, token) => {
       inputs.push({ action, token });
@@ -40,14 +42,19 @@ export async function checkAssistant(loadTsModule) {
   const dependencies = { "../tauriApi": api, "../secretGuard": guard };
   const actions = loadTsModule("src/lib/assistant/confirmation.ts", dependencies);
   const preferences = loadTsModule("src/lib/assistant/preferences.ts", dependencies);
+  const timing = loadTsModule("src/lib/assistant/desktopTiming.ts", dependencies);
   const brain = loadTsModule("src/lib/jarvisBrain.ts", {
     "./tauriApi": api, "./secretGuard": guard,
+    "./assistant/desktopTiming": timing,
     "./assistant/confirmation": actions, "./assistant/screens": screens,
     "./skillPlaybooks": { resolveActiveSkills: async () => "" },
   });
+  const { ControlGuide } = loadTsModule("src/lib/assistant/guidance.ts", {
+    ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
+  });
   const { directVoiceReply } = loadTsModule("src/lib/assistant/voiceRoutes.ts", {
     ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
-    "./preferences": preferences, "./screens": screens,
+    "./desktopTiming": timing, "./preferences": preferences, "./screens": screens,
   });
 
   const gate = new actions.ConfirmationGate((message) => { display = message; });
@@ -82,7 +89,7 @@ export async function checkAssistant(loadTsModule) {
     confirm: async (summary) => { summaries.push(summary); return approve; },
     canLearn: () => false, canRecall: () => false,
   };
-  const context = { controls, settings: { allowActions: true }, progress: () => {}, recentHistory: [] };
+  const context = { guide: new ControlGuide(), controls, settings: { allowActions: true }, progress: () => {}, recentHistory: [] };
   const ask = () => directVoiceReply("Do I have Notes installed?", context);
   assert.equal((await ask()).text, "Cancelled.");
   assert.equal(opened.length, 0);
@@ -143,6 +150,79 @@ export async function checkAssistant(loadTsModule) {
   const stoppedControls = { ...controls, confirm: async () => { interrupted = true; return true; } };
   await assert.rejects(actions.performAction({ kind: "type_text", text: "oops" }, stoppedControls), /Stopped/);
   assert.equal(inputs.length, 2);
+
+  for (const text of ["yes", "yes, but wait", "I want to stop at 6", "please do it", "do not click", "how do I stop?"]) {
+    assert.equal(actions.parseInterruption(text), null);
+  }
+  assert.equal(actions.parseInterruption("Hey Rom, stop.").kind, "stop");
+  assert.equal(actions.parseInterruption("Actually, yes please").kind, "stop");
+  assert.equal(actions.parseInterruption("Actually, open Calendar instead.").text, "open Calendar.");
+  assert.equal(actions.parseInterruption("Instead, type the updated title").text, "type the updated title");
+
+  // Simulate an app changing twice, a static page, a missing sample and a mid-wait stop.
+  async function measure(samples, stopAt = Infinity) {
+    let at = 0;
+    let calls = 0;
+    const state = await timing.settleDesktop("old", "website", () => at >= stopAt, {
+      now: () => at,
+      sleep: async (ms) => { at += ms; },
+      read: async () => samples[Math.min(calls++, samples.length - 1)],
+    });
+    return { state, at, calls };
+  }
+  assert.deepEqual(await measure(["ready"]), { state: "changed", at: 400, calls: 4 });
+  assert.equal((await measure(["loading", "loading", "ready"])).at, 600);
+  assert.equal((await measure(["loading", null, "ready"])).at, 600);
+  assert.equal((await measure(["old"])).state, "timeout");
+  assert.equal((await measure([null])).state, "timeout");
+  assert.deepEqual(await measure(["old"], 200), { state: "cancelled", at: 200, calls: 1 });
+
+  interrupted = false;
+  toolOk = true;
+  const previousPrompts = prompts.length;
+  const mark = snapshot.uiElements[0];
+  snapshot.monitors = [{ x: -1920, y: 0, width: 1920, height: 1080 }];
+  const highlight = () => directVoiceReply("Can you show me where the Reply is?", context);
+  const clickIt = () => directVoiceReply("Click it.", context);
+  assert.match((await highlight()).text, /highlighted Reply/);
+  assert.equal(overlays.at(-1).items[0].x, 0.5);
+  mark.absX = -720;
+  controls.askBeforeAction = false;
+  approve = false;
+  await assert.rejects(clickIt(), /Cancelled/);
+  assert.equal(inputs.length, 2);
+  await highlight();
+  approve = true;
+  await clickIt();
+  assert.equal(inputs.at(-1).action.x, -720);
+  assert.equal(inputs.at(-1).action.kind, "click");
+  assert.match((await clickIt()).text, /by name/);
+  await highlight();
+  snapshot.inspectedLabel = "Other tab";
+  assert.match((await clickIt()).text, /changed/);
+  snapshot.inspectedLabel = "Editor";
+  await highlight();
+  snapshot.uiElements.push({ ...mark, id: 2, absX: -1400 });
+  assert.match((await clickIt()).text, /changed/);
+  assert.match((await highlight()).text, /single matching/);
+  assert.equal(prompts.length, previousPrompts);
+  assert.equal(inputs.length, 3);
+  snapshot.uiElements.pop();
+  await highlight();
+  const moved = { ...controls, confirm: async () => { mark.absX += 100; return true; } };
+  await assert.rejects(directVoiceReply("Click it.", { ...context, controls: moved }), /moved or changed/);
+  assert.equal(inputs.length, 3);
+  await highlight();
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    mock.timers.tick(45_100);
+    assert.match((await clickIt()).text, /by name/);
+  } finally {
+    mock.timers.reset();
+  }
+  snapshot.privacyBlocked = true;
+  assert.match((await highlight()).text, /privacy/);
+  assert.equal(inputs.length, 3);
 
   const settings = { memoryEnabled: true, memoryAutoLearn: false };
   const short = preferences.parseStylePreference("I prefer short answers.");
