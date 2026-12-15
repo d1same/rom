@@ -9,11 +9,134 @@ function snapshot(...texts) {
   };
 }
 
+async function checkPointerGuidance(loadTsModule, screens, guard) {
+  const mark = { id: 1, role: "Button", name: "Reply", absX: -1910, absY: -470, width: 21, height: 24 };
+  const frame = {
+    inspectedRect: [-1920, -480, 1920, 1080], inspectedLabel: "Mail — Inbox",
+    windowUnderCursor: { x: -1920, y: -480, width: 1920, height: 1080 },
+    monitors: [
+      { x: -1920, y: -480, width: 1920, height: 1080 },
+      { x: 0, y: 0, width: 1920, height: 1080 },
+    ],
+    cursorX: -1920, cursorY: -479, cursorOnRom: false, privacyBlocked: false,
+    screenImageBase64: null, uiElements: [mark],
+  };
+  let current = frame;
+  let decision;
+  let onConfirm = () => true;
+  let cancelled = false;
+  const calls = [], model = [], rings = [], confirmations = [], inputs = [];
+  const api = {
+    inspectDesktopAwareness: async (target) => {
+      calls.push(target);
+      return structuredClone(current);
+    },
+    showScreenOverlay: async (overlay) => rings.push(overlay.items[0]),
+    askOllamaStream: async (request) => { model.push(request); return decision; },
+    previewDesktopAction: async () => ({ appName: "Mail", token: "mail-1" }),
+    executeDesktopAction: async (req) => { inputs.push(req); return { ok: true, message: "Worked" }; },
+  };
+  const deps = { "../tauriApi": api, "../secretGuard": guard };
+  const gate = loadTsModule("src/lib/assistant/confirmation.ts", deps);
+  const brain = loadTsModule("src/lib/jarvisBrain.ts", {
+    "./tauriApi": api, "./secretGuard": guard, "./assistant/screens": screens,
+    "./assistant/confirmation": gate,
+    "./assistant/desktopTiming": loadTsModule("src/lib/assistant/desktopTiming.ts", deps),
+    "./skillPlaybooks": { resolveActiveSkills: async () => "" },
+  });
+  const { ControlGuide, isPointerQuestion } = loadTsModule("src/lib/assistant/guidance.ts", {
+    ...deps, "../jarvisBrain": brain, "./confirmation": gate,
+  });
+  const guide = new ControlGuide();
+  const controls = {
+    isCancelled: () => cancelled, askBeforeAction: false, canRecall: () => false, canLearn: () => false,
+    confirm: async (summary) => { confirmations.push(summary); return onConfirm(); },
+  };
+  const point = (allowActions = true) => guide.identifyPointer(controls, allowActions);
+  const act = (text) => guide.pointOrAct(brain.detectDesktopCommand(text), controls, true);
+
+  for (const question of [
+    "What am I pointing at?", "Which button am I hovering over?", "What’s under my cursor?",
+    "Could you tell me what I'm pointing to?", "Hey Kibo, what is my mouse over?",
+  ]) {
+    assert.equal(isPointerQuestion(question), true, question);
+    const query = brain.analyzeUserQuery(question);
+    assert.equal(query.pointerFocused, true, question);
+    assert.equal(query.targetHint, null, question);
+  }
+  for (const text of ["What is a cursor?", "What am I pointing at and why?", "Click what I'm pointing at"]) {
+    assert.equal(isPointerQuestion(text), false, text);
+  }
+  const previous = { kind: "screen_inspect", targetApp: "all screens", updatedAt: Date.now() };
+  assert.equal(brain.detectScreenFollowUpHint("What about this under my cursor?", previous), null);
+  assert.equal(brain.analyzeUserQuery("Read the text under my mouse in Teams").targetHint, null);
+  assert.equal(brain.detectDesktopCommand("Where is the Reply button?").targetDesc, "Reply button");
+  assert.equal(brain.detectDesktopCommand("Where is New York?"), null);
+  const command = "[RUN_TASK: open Notes and type hello]";
+  assert.equal(brain.extractRunTaskDirective("  " + command + "\n"), "open Notes and type hello");
+  for (const text of [
+    "Example: " + command, '"' + command + '"', command + " please", command + "\n" + command,
+    "[RUN_TASK: click [Delete]]", "[RUN_TASK: scroll\nclick]", "[RUN_TASK: ]",
+  ]) assert.equal(brain.extractRunTaskDirective(text), null, text);
+
+  assert.match(await point(), /Reply.*button.*click it/);
+  assert.deepEqual(calls, ["__controls__"]);
+  assert.equal(model.length, 0);
+  assert.equal(inputs.length, 0);
+  assert.equal(rings[0].x, 10 / 3840);
+  assert.equal(rings[0].y, 10 / 1560);
+  current = { ...frame, uiElements: [{ ...mark, absX: -1780 }] };
+  assert.equal(await act("Click it"), "Worked");
+  assert.equal(inputs[0].x, -1780, "a follow-up should locate the control again");
+  assert.match(confirmations[0], /Reply.*Mail/);
+  assert.match(await act("Click it"), /by name/);
+  current = frame;
+  assert.doesNotMatch(await point(false), /click it/);
+  assert.match(await act("Click it"), /by name/);
+  current = { ...frame, uiElements: [mark, { ...mark, id: 2, absX: -1600 }] };
+  assert.doesNotMatch(await point(), /click it/);
+  current = { ...frame, uiElements: [mark, { ...mark, name: "Forward", id: 2 }] };
+  assert.equal(await point(), null, "overlapping controls cannot be identified unambiguously");
+  current = { ...frame, cursorX: -1899 };
+  assert.equal(await point(), null, "the exclusive right edge is outside the control");
+  const count = rings.length;
+  current = { ...frame, privacyBlocked: true };
+  assert.match(await point(), /privacy/);
+  current = { ...frame, cursorOnRom: true };
+  assert.match(await point(), /pointer is on Rom/);
+  current = { ...frame, uiElements: [{ ...mark, name: "pwd=" + "x".repeat(12) }] };
+  assert.match(await point(), /sensitive/);
+  cancelled = true;
+  assert.match(await point(), /Stopped/);
+  cancelled = false;
+  assert.equal(rings.length, count);
+  assert.equal(model.length, 0);
+  current = frame;
+  assert.match(await act("Click Reply and type hello"), /text field/);
+  controls.askBeforeAction = true;
+  onConfirm = () => { current = { ...frame, uiElements: [{ ...mark, absY: -330 }] }; return true; };
+  await assert.rejects(act("Click Reply"), /moved or changed/);
+  current = { ...frame, screenImageBase64: "editor", uiElements: [{ ...mark, role: "Edit" }] };
+  decision = JSON.stringify({ action: "click_and_type", elementId: 1, text: "hello" });
+  const task = await brain.runDesktopAgentTask({ goal: "Draft a reply", controls, allowActions: true });
+  assert.equal(task.ok, false);
+  assert.match(task.answer, /moved or changed/);
+  assert.equal(inputs.length, 1, "stale approvals must not produce desktop input");
+  const wide = { ...frame, inspectedRect: [-1920, -480, 3840, 1560], uiElements: [], screenImageBase64: "window" };
+  decision = '{"found":true,"x":0.96,"y":0.001}';
+  assert.equal(await brain.locateVisualTargetWithAI("toolbar", wide), null, "point lies in a gap between displays");
+  decision = '{"found":true,"x":1,"y":1}';
+  const bottom = await brain.locateVisualTargetWithAI("toolbar", wide);
+  assert.equal(bottom.absX, 1919);
+  assert.equal(bottom.absY, 1079);
+  assert.deepEqual(brain.desktopInputPoint(screens.screenPoint(wide, 0, 1)), { x: 0.5, y: 481 / 1560 });
+}
+
 export async function checkScreens(loadTsModule) {
-  const { monitorHint, parseWatch, matchingDisplay, ScreenWatch } = loadTsModule(
-    "src/lib/assistant/screens.ts",
-    { "../secretGuard": loadTsModule("src/lib/secretGuard.ts") }
-  );
+  const guard = loadTsModule("src/lib/secretGuard.ts");
+  const screens = loadTsModule("src/lib/assistant/screens.ts", { "../secretGuard": guard });
+  await checkPointerGuidance(loadTsModule, screens, guard);
+  const { monitorHint, parseWatch, matchingDisplay, ScreenWatch } = screens;
 
   for (const [question, expected] of [
     ["What needs attention across both my displays?", "all screens"],

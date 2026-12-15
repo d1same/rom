@@ -10,7 +10,7 @@ import {
   parseDirectSiteSearch, parseDirectSwitchIntent,
   parseDirectWebAppIntent, readDisplays, runDesktopAgentTask, selectAwarenessImages,
 } from "../jarvisBrain";
-import type { ControlGuide } from "./guidance";
+import { isPointerQuestion, type ControlGuide } from "./guidance";
 import { settleDesktop } from "./desktopTiming";
 import { performAction, type TaskControls } from "./confirmation";
 import { learnReplyStyle, parseStylePreference } from "./preferences";
@@ -76,6 +76,11 @@ export async function directVoiceReply(text: string, context: VoiceContext): Pro
   if (watch) return { text: context.watch.handle(watch), transient: true };
   const preference = parseStylePreference(text);
   if (preference) return { text: await learnReplyStyle(preference, settings), transient: true };
+  if (isPointerQuestion(text)) {
+    const answer = await context.guide.identifyPointer(controls, settings.allowActions);
+    if (controls.isCancelled()) return cancelled;
+    if (answer !== null) return { text: answer, transient: true };
+  }
   const hint = monitorHint(text) || detectScreenFollowUpHint(text, session);
   if (hint && monitorHint(hint) && !detectDesktopCommand(text) && !detectMultiStepTask(text)) {
     progress(hint === "all screens" ? "Reading screens" : "Looking…");

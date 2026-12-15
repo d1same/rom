@@ -2,12 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { RomSettings } from "../../types/rom";
 import { inspectDesktopAwareness } from "../tauriApi";
 import { ConfirmationGate, type Proposal, type TaskControls } from "./confirmation";
+import { ForegroundFollow, type FollowState } from "./foreground";
 import { ControlGuide } from "./guidance";
 import { ScreenWatch } from "./screens";
 
 export function useAssistantSession(settings: RomSettings, notify: (message: string) => void) {
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [watchPhrase, setWatchPhrase] = useState<string | null>(null);
+  const [followState, setFollowState] = useState<FollowState>("off");
+  const [follow] = useState(() => new ForegroundFollow(setFollowState));
   const [guide] = useState(() => new ControlGuide());
   const [confirmation] = useState(() => new ConfirmationGate(setProposal));
   const current = useRef({ settings, notify });
@@ -21,7 +24,8 @@ export function useAssistantSession(settings: RomSettings, notify: (message: str
   useEffect(() => () => {
     confirmation.cancel();
     watch.stop();
-  }, [confirmation, watch]);
+    follow.stop();
+  }, [confirmation, follow, watch]);
 
   useEffect(() => {
     confirmation.cancel();
@@ -50,5 +54,5 @@ export function useAssistantSession(settings: RomSettings, notify: (message: str
     };
   }, [confirmation]);
 
-  return { confirmation, proposal, watch, watchPhrase, taskControls, guide };
+  return { confirmation, proposal, watch, watchPhrase, taskControls, guide, follow, followState };
 }

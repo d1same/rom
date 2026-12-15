@@ -537,6 +537,20 @@ export async function askJarvisTurn(params: {
   });
 }
 
+export function prewarmLocalVoice() {
+  if (isTauriRuntime()) void invoke<boolean>("prewarm_local_voice").catch(() => false);
+}
+
+export async function setHudSessionActive(active: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("set_hud_session_active", { active }).catch(() => false);
+}
+
+export async function stopSession(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<void>("stop_session").then(() => true, () => false);
+}
+
 export async function evaluateMath(expression: string): Promise<string> {
   return invoke<string>("evaluate_math", { expression });
 }

@@ -6,6 +6,7 @@
  * (alongside Rust `cargo test --lib`) so solved issues can never silently regress.
  */
 
+import { checkSessions } from "./session-regression.mjs";
 import { checkScreens } from "./screen-regression.mjs";
 import { checkMicrophoneHandoff } from "./microphone-regression.mjs";
 import { checkLiveVoice } from "./voice-regression.mjs";
@@ -303,6 +304,7 @@ check("Privacy & security gate: zero personal LAN IPs, forbidden copy, or unsafe
 });
 
 for (const [name, test] of [
+  ["Live screen follow, stop, offline answers, prompt limits and approvals", checkSessions],
   ["Mic startup and handoff between Kibo and Chat", checkMicrophoneHandoff],
   ["Voice capture and playback lifecycle", checkLiveVoice],
   ["Monitor routing, privacy and timed screen watches", checkScreens],

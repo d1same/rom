@@ -45,6 +45,47 @@ pub(crate) fn bounds(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// Resolve the current work surface without activating a window. While typing in
+/// the HUD only the last observed, still visible work window qualifies.
+pub(super) fn work_window(
+    app: &tauri::AppHandle,
+    monitors: &[crate::win32::MonitorInfo],
+) -> Option<(usize, super::OpenWindowSummary)> {
+    let hwnd = crate::automation::foreground_target(app)?;
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0
+            || pid == std::process::id()
+            || IsIconic(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+        {
+            return None;
+        }
+    }
+    let (app_name, title) = identity(hwnd);
+    if app_name.is_empty() || title.is_empty() || app_name.eq_ignore_ascii_case("rom.exe") {
+        return None;
+    }
+    let rect = bounds(hwnd)?;
+    let (x, y) = (rect.left, rect.top);
+    let (width, height) = (rect.right - x, rect.bottom - y);
+    Some((
+        hwnd.0 as usize,
+        super::OpenWindowSummary {
+            app_name,
+            title,
+            monitor_index: super::monitor_for_rect(monitors, x, y, width, height)?,
+            is_foreground: true,
+            is_under_cursor: false,
+            x,
+            y,
+            width,
+            height,
+        },
+    ))
+}
+
 fn overlaps(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }

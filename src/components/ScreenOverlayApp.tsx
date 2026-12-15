@@ -109,6 +109,10 @@ export const ScreenOverlayApp: React.FC = () => {
             const cx = toPx(item.x, vp.w);
             const cy = toPx(item.y, vp.h);
             const r = item.radius && item.radius > 4 ? item.radius : 44;
+            const labelWidth = Math.min(vp.w - 16, Math.max(108, (item.label?.length ?? 0) * 7.6 + 24));
+            const labelX = cx + r + 14 + labelWidth <= vp.w - 8
+              ? cx + r + 14 : Math.max(8, cx - r - 14 - labelWidth);
+            const labelY = Math.max(8, Math.min(vp.h - 38, cy - 14));
 
             return (
               <g key={idx} filter="url(#jarvisGlow)">
@@ -139,13 +143,13 @@ export const ScreenOverlayApp: React.FC = () => {
                 {/* Inner crisp glowing ring */}
                 <circle cx={cx} cy={cy} r={r * 0.72} fill="none" stroke="#ffffff" strokeWidth="1.5" opacity="0.85" />
                 {item.label && (
-                  <g transform={`translate(${cx + r + 14}, ${cy - 14})`}>
+                  <g transform={`translate(${labelX}, ${labelY})`}>
                     <rect
                       x="0"
                       y="0"
                       rx="7"
                       ry="7"
-                      width={Math.max(108, item.label.length * 7.6 + 24)}
+                      width={labelWidth}
                       height="30"
                       fill="rgba(10, 18, 28, 0.88)"
                       stroke={color}

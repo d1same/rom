@@ -9,7 +9,7 @@ use crate::uia::{self, UiElementMark};
 use crate::win32::{self, MonitorInfo};
 use crate::{diag, ocr, policy};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenWindowSummary {
     pub app_name: String,
@@ -346,10 +346,17 @@ pub fn inspect_desktop_awareness(
 
     let raw_hint = target_hint.unwrap_or_default();
     let trimmed_hint = raw_hint.trim();
+    let controls_only = trimmed_hint == "__controls__";
+    let foreground_only = trimmed_hint == "__foreground__";
+    if foreground_only && include_vision {
+        return Err("Live window context is text only.".into());
+    }
     let (agent_fast_mode, hint_str) = if let Some(rest) = trimmed_hint.strip_prefix("__agent__:") {
         (true, rest.trim().to_string())
-    } else if trimmed_hint == "__agent__" {
+    } else if trimmed_hint == "__agent__" || controls_only {
         (true, String::new())
+    } else if foreground_only {
+        (false, String::new())
     } else {
         (false, raw_hint)
     };
@@ -389,8 +396,22 @@ pub fn inspect_desktop_awareness(
     }
 
     #[cfg(target_os = "windows")]
+    let work_window = if foreground_only {
+        Some(window_probe::work_window(app, &monitors).ok_or("No visible work window.")?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "windows")]
     let (mut open_windows, mut window_under_cursor, mut active_window, cursor_on_rom) =
-        enumerate_desktop_windows(&monitors, cursor_x, cursor_y);
+        if let Some((_, win)) = &work_window {
+            (Vec::new(), None, Some(win.clone()), false)
+        } else {
+            enumerate_desktop_windows(&monitors, cursor_x, cursor_y)
+        };
+    #[cfg(not(target_os = "windows"))]
+    if foreground_only {
+        return Err("No visible work window.".into());
+    }
     #[cfg(not(target_os = "windows"))]
     let (mut open_windows, mut window_under_cursor, mut active_window, cursor_on_rom) = (
         Vec::<OpenWindowSummary>::new(),
@@ -537,6 +558,10 @@ pub fn inspect_desktop_awareness(
             }
             Err(win32::CaptureError::Unavailable(reason)) => return Err(reason),
             Ok((mut rgba, false)) => {
+                #[cfg(target_os = "windows")]
+                if foreground_only && work_window != window_probe::work_window(app, &monitors) {
+                    return Err("The work window changed during capture.".into());
+                }
                 final_inspected_rect = Some([rx, ry, rw, rh]);
                 if include_vision {
                     if agent_fast_mode {
@@ -547,13 +572,15 @@ pub fn inspect_desktop_awareness(
                             rh,
                             target_app_name.as_deref(),
                         );
-                        if !ui_elements.is_empty() {
+                        if !controls_only && !ui_elements.is_empty() {
                             uia::annotate_set_of_mark_rgba(&mut rgba, &ui_elements, rx, ry);
                         }
                     }
-                    let max_w = if agent_fast_mode { 960 } else { 1024 };
-                    screen_image_base64 =
-                        Some(win32::encode_rgba_fast_vision_base64(&rgba, max_w)?);
+                    if !controls_only {
+                        let max_w = if agent_fast_mode { 960 } else { 1024 };
+                        screen_image_base64 =
+                            Some(win32::encode_rgba_fast_vision_base64(&rgba, max_w)?);
+                    }
                 } else {
                     let raw = ocr::recognize_screen(&rgba)?;
                     window_ocr_text = policy::redact_notification_text(raw.trim())
@@ -567,7 +594,12 @@ pub fn inspect_desktop_awareness(
 
     // Scope the pointer spotlight to the pointer's own display. A request for another
     // monitor or a named app never attaches pixels from an unrelated window.
-    if !privacy_blocked && !agent_fast_mode && !cursor_on_rom && hint_str.trim().is_empty() {
+    if !privacy_blocked
+        && !foreground_only
+        && !agent_fast_mode
+        && !cursor_on_rom
+        && hint_str.trim().is_empty()
+    {
         if let Some(m) = monitors.iter().find(|m| m.index == cursor_monitor_index) {
             let (x, y, w, h, rel_x, rel_y) = compute_pointer_crop_rect(
                 cursor_x,

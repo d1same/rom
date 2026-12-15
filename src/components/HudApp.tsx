@@ -46,6 +46,7 @@ import {
   speakText,
 } from "../lib/tauriApi";
 import { applyDocumentTheme, getThemeMeta, themeCssVars } from "../lib/themes";
+import { notifyHudClosing } from "../lib/microphoneWindow";
 import { ChatTab, type ChatMode } from "./tabs/ChatTab";
 import { SecretBanner } from "./ui/SecretBanner";
 
@@ -109,25 +110,16 @@ export const HudApp: React.FC = () => {
     if (fullView) return;
     const hasBanner = showSecretBanner || Boolean(modelProgress);
     const expanded = chatExpanded || showNotifs;
-    let w = 368;
-    let h = 102;
-
+    let w = 408;
+    let h: number;
     if (popupStyle === "spotlight") {
-      w = 368;
-      if (expanded) {
-        h = 376;
-      } else if (hasBanner) {
-        h = 158;
-      } else {
-        h = 102;
-      }
+      h = expanded ? 432 : hasBanner ? 204 : 148;
     } else if (popupStyle === "whisper") {
-      w = 344;
-      h = (expanded ? 380 : 244) + (hasBanner ? 52 : 0);
+      w = 360;
+      h = (expanded ? 418 : 282) + (hasBanner ? 52 : 0);
     } else {
-      // "card" — Slim Companion Card
-      w = 352;
-      h = 356 + (hasBanner ? 52 : 0);
+      w = 376;
+      h = 400 + (hasBanner ? 52 : 0);
     }
 
     const key = `${w}x${h}`;
@@ -230,6 +222,7 @@ export const HudApp: React.FC = () => {
         } else if (showNotifs) {
           setShowNotifs(false);
         } else {
+          notifyHudClosing();
           void hideHud();
         }
       }
@@ -379,7 +372,9 @@ export const HudApp: React.FC = () => {
             >
               {watchedMonitor?.topWindow
                 ? watchedMonitor.topWindow
-                : activeContext?.detectedClient || activeContext?.windowTitle || "Local · Ready"}
+                : activeContext?.detectedClient || activeContext?.windowTitle ||
+                  ((settings.cloudProvider === "local" ? "Local" : settings.cloudProvider === "gemini" ? "Gemini" : "LAN") +
+                    (!ollama ? " · Checking" : ollama.activeModelInstalled && ollama.reachable ? " · Ready" : " · Setup"))}
             </span>
           </div>
 
@@ -481,6 +476,7 @@ export const HudApp: React.FC = () => {
               type="button"
               aria-label="Close Ask Bar"
               onClick={async () => {
+                notifyHudClosing();
                 if (fullView) {
                   await toggleFullView(false);
                 }

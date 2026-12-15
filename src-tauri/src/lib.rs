@@ -15,6 +15,7 @@ mod ollama;
 mod policy;
 mod scheduler;
 mod security;
+mod session;
 mod skills;
 mod state;
 mod tray;
@@ -37,9 +38,9 @@ pub fn toggle_mascot_and_hud(app: &AppHandle) {
     };
     let visible = mascot.is_visible().unwrap_or(false);
     if visible {
-        let _ = mascot.hide();
+        session::hide(&mascot);
         if let Some(hud) = app.get_webview_window("hud") {
-            let _ = hud.hide();
+            session::hide(&hud);
         }
     } else {
         let _ = mascot.show();
@@ -122,7 +123,7 @@ fn update_settings(
         let _ = mascot.set_size(LogicalSize::new(pad_size, pad_size));
         win32::apply_stealth_affinity(&mascot, updated.stealth_on_screen_share);
         if updated.visibility_mode == "hidden" {
-            let _ = mascot.hide();
+            session::hide(&mascot);
         } else if updated.visibility_mode == "always" {
             let _ = mascot.show();
         }
@@ -213,8 +214,7 @@ fn toggle_hud(app: AppHandle, tab: Option<String>) -> Result<bool, String> {
     };
     let is_vis = hud.is_visible().unwrap_or(false);
     if is_vis && tab.is_none() {
-        win32::mark_hud_hidden();
-        let _ = hud.hide();
+        session::hide(&hud);
         Ok(false)
     } else if !is_vis && tab.is_none() && win32::hud_hidden_recently_ms(260) {
         // Clicking mascot immediately after focus-blur hid the HUD should stay closed (no bounce)
@@ -234,8 +234,7 @@ fn set_hud_pinned(state: tauri::State<'_, AppState>, pinned: bool) -> bool {
 #[tauri::command]
 fn hide_hud(app: AppHandle) -> Result<(), String> {
     if let Some(hud) = app.get_webview_window("hud") {
-        win32::mark_hud_hidden();
-        let _ = hud.hide();
+        session::hide(&hud);
     }
     let vis = app
         .state::<AppState>()
@@ -245,7 +244,7 @@ fn hide_hud(app: AppHandle) -> Result<(), String> {
         .unwrap_or_else(|_| "always".to_string());
     if vis == "auto_peek" {
         if let Some(mascot) = app.get_webview_window("mascot") {
-            let _ = mascot.hide();
+            session::hide(&mascot);
         }
     }
     Ok(())
@@ -312,7 +311,7 @@ fn minimize_settings_window(app: AppHandle) -> Result<(), String> {
 fn hide_all_to_tray(app: AppHandle) -> Result<(), String> {
     for label in ["cloud", "quickmenu", "hud", "settings", "mascot"] {
         if let Some(w) = app.get_webview_window(label) {
-            let _ = w.hide();
+            session::hide(&w);
         }
     }
     Ok(())
@@ -654,6 +653,9 @@ async fn stream_chat(
         )
     };
 
+    if request_id.starts_with("follow-") && cloud_provider != "local" {
+        return Err("Live screen text can only use a local model.".into());
+    }
     let active_anim = if images_base64.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
         "scanning"
     } else {
@@ -2004,6 +2006,7 @@ fn register_global_hotkeys(app: &AppHandle) {
             }
         });
     }
+    session::register_stop_shortcut(app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2041,12 +2044,15 @@ pub fn run() {
                 win32::restore_mascot_anchor(&handle);
 
                 if vis_mode == "hidden" || vis_mode == "auto_peek" {
-                    let _ = mascot.hide();
+                    session::hide(&mascot);
                 }
 
                 let m_clone = mascot.clone();
                 mascot.on_window_event(move |event| {
-                    if let WindowEvent::ScaleFactorChanged { .. } = event {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        session::hide(&m_clone);
+                    } else if let WindowEvent::ScaleFactorChanged { .. } = event {
                         win32::force_dwm_repaint(&m_clone);
                     }
                 });
@@ -2057,14 +2063,18 @@ pub fn run() {
                 let h_clone = hud.clone();
                 let h_app = handle.clone();
                 hud.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        session::hide(&h_clone);
+                    } else if matches!(event, WindowEvent::Resized(_)) && h_clone.is_minimized().unwrap_or(false) {
+                        session::notify_hidden(&h_clone);
+                    } else if let WindowEvent::Focused(false) = event {
                         let pinned = h_app
                             .state::<AppState>()
                             .hud_pinned
                             .load(Ordering::Relaxed);
-                        if !pinned && !win32::is_hud_full_view() && !win32::hud_shown_recently_ms(260) {
-                            win32::mark_hud_hidden();
-                            let _ = h_clone.hide();
+                        if !pinned && !session::hud_active() && !win32::is_hud_full_view() && !win32::hud_shown_recently_ms(260) {
+                            session::hide(&h_clone);
                         }
                     }
                 });
@@ -2119,6 +2129,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            session::get_double_click_ms,
+            session::set_hud_session_active,
+            session::stop_session,
+            session::prewarm_local_voice,
             get_settings,
             update_settings,
             set_mascot_state,

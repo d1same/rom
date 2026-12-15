@@ -1,12 +1,11 @@
-use futures_util::StreamExt;
+use crate::ai_requests::{local_token_limit, stream::{self, Format}};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use crate::diag;
-use crate::ollama::AiChunkEvent;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -20,6 +19,8 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(18))
+                .redirect(reqwest::redirect::Policy::none())
                 .pool_idle_timeout(Duration::from_secs(45))
                 .pool_max_idle_per_host(6)
                 .tcp_keepalive(Duration::from_secs(15))
@@ -404,6 +405,99 @@ fn build_gemini_body(
     body
 }
 
+fn next_thinking_mode(mode: ThinkingMode, details: &str) -> Option<ThinkingMode> {
+    let lower = details.to_ascii_lowercase();
+    if !["thinking", "budget", "level"].iter().any(|key| lower.contains(key)) {
+        return None;
+    }
+    match mode {
+        ThinkingMode::None => None,
+        ThinkingMode::Level("MINIMAL") => Some(ThinkingMode::Level("LOW")),
+        _ => Some(ThinkingMode::None),
+    }
+}
+
+fn configure_stream(body: &mut serde_json::Value, base_limit: u32, mode: ThinkingMode) {
+    let config = &mut body["generationConfig"];
+    // Thinking tokens count towards Gemini's output limit.
+    config["maxOutputTokens"] = match mode {
+        ThinkingMode::Level(_) | ThinkingMode::Budget(1..) => base_limit.max(1024),
+        _ => base_limit,
+    }.into();
+    if let Some(map) = config.as_object_mut() {
+        map.remove("thinkingConfig");
+    }
+    apply_thinking_config(config, mode);
+}
+
+/// One header budget includes candidate retries, error bodies and thinking-mode negotiation.
+/// Streaming has separate progress deadlines so long answers can finish normally.
+async fn begin_stream(
+    key: &str, primary: &str, mut body: serde_json::Value, base_limit: u32,
+) -> Result<reqwest::Response, String> {
+    let client = shared_http_client()?;
+    tokio::time::timeout(Duration::from_secs(22), async {
+        let mut last_error = "Google Gemini request failed.".to_string();
+        for model in build_gemini_quota_chain(primary) {
+            let mut mode = if unsupported_thinking_models().lock().is_ok_and(|set| set.contains(&model)) {
+                ThinkingMode::None
+            } else {
+                recommended_thinking_mode(&model)
+            };
+            let url = format!("{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse");
+            loop {
+                configure_stream(&mut body, base_limit, mode);
+                let started = Instant::now();
+                let request = client.post(&url).header("x-goog-api-key", key).json(&body).send();
+                let response = match tokio::time::timeout(Duration::from_secs(16), request).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        last_error = format!("NETWORK_ERROR: Could not reach Google Gemini ({e})");
+                        break;
+                    }
+                    Err(_) => {
+                        last_error = "Google Gemini timed out before streaming.".into();
+                        break;
+                    }
+                };
+                let code = response.status().as_u16();
+                diag::log_line("AI", &format!(
+                    "model={model} mode={mode:?} HTTP {code} headers in {}ms",
+                    started.elapsed().as_millis(),
+                ));
+                match code {
+                    200..=299 => return Ok(response),
+                    401 | 403 => return Err("Google Gemini rejected the API key. Check Settings -> Brain & Safety.".into()),
+                    429 => {
+                        mark_model_rate_limited(&model);
+                        last_error = "Google Gemini rate limit reached. Try again shortly.".into();
+                    }
+                    404 => {
+                        last_error = format!("Gemini model '{model}' was not found. Refresh Models in Settings -> Brain & Safety.");
+                    }
+                    _ => {
+                        let details = response.text().await.unwrap_or_default();
+                        if code == 400 {
+                            if let Some(next) = next_thinking_mode(mode, &details) {
+                                if next == ThinkingMode::None {
+                                    if let Ok(mut set) = unsupported_thinking_models().lock() {
+                                        set.insert(model.clone());
+                                    }
+                                }
+                                mode = next;
+                                continue;
+                            }
+                        }
+                        last_error = format!("Google Gemini HTTP {code}: {}", details.chars().take(180).collect::<String>());
+                    }
+                }
+                break;
+            }
+        }
+        Err(last_error)
+    }).await.map_err(|_| "Google Gemini timed out before streaming.".to_string())?
+}
+
 /// Streams a response from Google Gemini (AI Studio) with native Vision support,
 /// HTTP/2 connection pooling, low-latency thinking budgets, and real-time `rom://ai-chunk` emission.
 pub async fn stream_gemini(
@@ -425,305 +519,16 @@ pub async fn stream_gemini(
         model_raw
     })?;
 
-    let is_fast_turn = request_id.starts_with("orb-voice-")
-        || request_id.starts_with("agent-")
-        || request_id.starts_with("locate-");
-    let base_max_tokens = if is_fast_turn { 420 } else { 960 };
-
-    let candidates = build_gemini_quota_chain(&primary_model);
-    let client = shared_http_client()?;
-    let mut selected_resp: Option<(reqwest::Response, String, Instant)> = None;
-    let mut last_err = String::new();
     let total_started = Instant::now();
-    let img_count = images_base64.as_ref().map(|v| v.len()).unwrap_or(0);
-    let img_kb: usize = images_base64
-        .as_ref()
-        .map(|v| v.iter().map(|s| s.len() / 1024).sum())
-        .unwrap_or(0);
-    diag::log_line(
-        "AI",
-        &format!(
-            "stream_gemini start req={} primary={} imgs={}({}KB) prompt_chars={}",
-            request_id,
-            primary_model,
-            img_count,
-            img_kb,
-            user_prompt.len()
-        ),
+    let limit = local_token_limit(request_id).unwrap_or(960);
+    let body = build_gemini_body(
+        system_prompt, user_prompt, images_base64.as_deref(), limit, ThinkingMode::None,
     );
-
-    for model in candidates {
-        // Hard 22-second wall-clock cap across candidate retries so Kibo never sits in "Thinking..." for minutes!
-        if total_started.elapsed() > Duration::from_secs(22) {
-            diag::log_line("AI", &format!("stream_gemini budget exceeded ({}ms) req={}", total_started.elapsed().as_millis(), request_id));
-            if last_err.is_empty() {
-                last_err = "Google Gemini timed out before responding.".to_string();
-            }
-            break;
-        }
-        let skip_thinking_cfg = unsupported_thinking_models()
-            .lock()
-            .map(|s| s.contains(&model))
-            .unwrap_or(false);
-        let mut thinking_mode = if skip_thinking_cfg {
-            ThinkingMode::None
-        } else {
-            recommended_thinking_mode(&model)
-        };
-        // Gemini's maxOutputTokens includes hidden thinking tokens; give thinking models headroom so visible text isn't starved!
-        let max_tokens = match thinking_mode {
-            ThinkingMode::Level(_) | ThinkingMode::Budget(1..) => base_max_tokens.max(1024),
-            _ => base_max_tokens,
-        };
-
-        let attempt_started = Instant::now();
-        let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
-        let mut resp = {
-            let body = build_gemini_body(
-                system_prompt,
-                user_prompt,
-                images_base64.as_deref(),
-                max_tokens,
-                thinking_mode,
-            );
-            match tokio::time::timeout(
-                Duration::from_secs(16),
-                client
-                    .post(&url)
-                    .header("x-goog-api-key", key)
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send(),
-            )
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    diag::log_line(
-                        "AI",
-                        &format!("model={} network_err in {}ms: {}", model, attempt_started.elapsed().as_millis(), e),
-                    );
-                    last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
-                    continue;
-                }
-                Err(_) => {
-                    diag::log_line(
-                        "AI",
-                        &format!("model={} header_timeout in {}ms", model, attempt_started.elapsed().as_millis()),
-                    );
-                    last_err = "NETWORK_ERROR: Google Gemini timed out before streaming.".to_string();
-                    continue;
-                }
-            }
-        };
-
-        // Self-healing step-down if a model rejects MINIMAL -> try LOW -> only then strip thinkingConfig
-        if resp.status().as_u16() == 400 && thinking_mode != ThinkingMode::None {
-            let err_body = resp.text().await.unwrap_or_default();
-            diag::log_line(
-                "AI",
-                &format!(
-                    "model={} mode={:?} HTTP 400 in {}ms: {}",
-                    model,
-                    thinking_mode,
-                    attempt_started.elapsed().as_millis(),
-                    err_body.chars().take(160).collect::<String>()
-                ),
-            );
-            let low_err = err_body.to_ascii_lowercase();
-            if low_err.contains("thinking") || low_err.contains("budget") || low_err.contains("level") {
-                let fallback_mode = match thinking_mode {
-                    ThinkingMode::Level("MINIMAL") => ThinkingMode::Level("LOW"),
-                    _ => {
-                        if let Ok(mut set) = unsupported_thinking_models().lock() {
-                            set.insert(model.clone());
-                        }
-                        ThinkingMode::None
-                    }
-                };
-                thinking_mode = fallback_mode;
-                let body = build_gemini_body(
-                    system_prompt,
-                    user_prompt,
-                    images_base64.as_deref(),
-                    max_tokens,
-                    thinking_mode,
-                );
-                resp = match client
-                    .post(&url)
-                    .header("x-goog-api-key", key)
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
-                        continue;
-                    }
-                };
-                // If LOW also returned 400, strip thinkingConfig and cache
-                if resp.status().as_u16() == 400 && thinking_mode != ThinkingMode::None {
-                    let err2 = resp.text().await.unwrap_or_default();
-                    diag::log_line(
-                        "AI",
-                        &format!(
-                            "model={} retry_mode={:?} HTTP 400: {}",
-                            model,
-                            thinking_mode,
-                            err2.chars().take(140).collect::<String>()
-                        ),
-                    );
-                    if let Ok(mut set) = unsupported_thinking_models().lock() {
-                        set.insert(model.clone());
-                    }
-                    let body = build_gemini_body(
-                        system_prompt,
-                        user_prompt,
-                        images_base64.as_deref(),
-                        max_tokens,
-                        ThinkingMode::None,
-                    );
-                    resp = match client
-                        .post(&url)
-                        .header("x-goog-api-key", key)
-                        .header("content-type", "application/json")
-                        .json(&body)
-                        .send()
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            last_err = format!("NETWORK_ERROR: Could not reach Google Gemini ({})", e);
-                            continue;
-                        }
-                    };
-                }
-            } else {
-                last_err = format!(
-                    "Google Gemini HTTP 400: {}",
-                    err_body.chars().take(180).collect::<String>()
-                );
-                continue;
-            }
-        }
-
-        let status = resp.status();
-        if status.is_success() {
-            diag::log_line(
-                "AI",
-                &format!(
-                    "model={} mode={:?} HTTP 200 headers in {}ms",
-                    model,
-                    thinking_mode,
-                    attempt_started.elapsed().as_millis()
-                ),
-            );
-            selected_resp = Some((resp, model, attempt_started));
-            break;
-        }
-
-        let code = status.as_u16();
-        let err_body = resp.text().await.unwrap_or_default();
-        diag::log_line(
-            "AI",
-            &format!(
-                "model={} HTTP {} in {}ms: {}",
-                model,
-                code,
-                attempt_started.elapsed().as_millis(),
-                err_body.chars().take(160).collect::<String>()
-            ),
-        );
-        if code == 401 || code == 403 {
-            return Err("Google Gemini rejected the API key. Double-check your AI Studio key in Settings -> Brain & Safety.".to_string());
-        }
-        if code == 429 {
-            mark_model_rate_limited(&model);
-            last_err = "Google Gemini rate limit reached. Make sure your AI Studio API key is linked to your Paid / Google AI Ultra billing project.".to_string();
-            continue;
-        }
-        if code == 404 {
-            last_err = format!("Gemini model '{}' was not found. Click Refresh Models in Settings -> Brain & Safety.", model);
-            continue;
-        }
-        let snippet: String = err_body.chars().take(180).collect();
-        last_err = format!("Google Gemini HTTP {}: {}", code, snippet);
-    }
-
-    let Some((resp, active_model, _attempt_started)) = selected_resp else {
-        diag::log_line("AI", &format!("stream_gemini FAILED req={}: {}", request_id, last_err));
-        return Err(if last_err.is_empty() {
-            "Google Gemini request failed.".to_string()
-        } else {
-            last_err
-        });
-    };
-
-    let mut full = String::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    let mut first_chunk_ms: Option<u128> = None;
-
-    while let Some(chunk_res) = match tokio::time::timeout(Duration::from_secs(18), stream.next()).await {
-        Ok(opt) => opt,
-        Err(_) => {
-            diag::log_line("AI", &format!("stream_gemini chunk TIMEOUT req={} model={} after {}ms", request_id, active_model, total_started.elapsed().as_millis()));
-            return Err("Google Gemini stream timed out while waiting for tokens.".to_string());
-        }
-    } {
-        let bytes = chunk_res.map_err(|e| format!("NETWORK_ERROR: Stream interrupted ({})", e))?;
-        byte_buf.extend_from_slice(&bytes);
-
-        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            if let Some(payload) = line.strip_prefix("data:") {
-                let json_str = payload.trim();
-                if json_str.is_empty() || json_str == "[DONE]" {
-                    continue;
-                }
-                if let Some(delta) = extract_gemini_sse_text(json_str) {
-                    if first_chunk_ms.is_none() {
-                        first_chunk_ms = Some(total_started.elapsed().as_millis());
-                    }
-                    full.push_str(&delta);
-                    let _ = app.emit(
-                        "rom://ai-chunk",
-                        AiChunkEvent {
-                            request_id: request_id.to_string(),
-                            delta,
-                            done: false,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    diag::log_line(
-        "AI",
-        &format!(
-            "stream_gemini done req={} model={} first_chunk={}ms total={}ms chars={}",
-            request_id,
-            active_model,
-            first_chunk_ms.unwrap_or(0),
-            total_started.elapsed().as_millis(),
-            full.len()
-        ),
-    );
-
-    let _ = app.emit(
-        "rom://ai-chunk",
-        AiChunkEvent {
-            request_id: request_id.to_string(),
-            delta: String::new(),
-            done: true,
-        },
-    );
-
-    Ok(full)
+    let resp = begin_stream(key, &primary_model, body, limit).await?;
+    Ok(stream::receive(
+        app, resp, Format::Gemini, false, request_id, total_started,
+        tokio::time::Instant::now() + Duration::from_secs(18),
+    ).await?.text)
 }
 
 /// Quick 1-click connection test for Google Gemini right inside Settings.
@@ -823,35 +628,6 @@ pub async fn test_gemini_connection(
     })
 }
 
-/// Extracts any Gemini native `functionCall` entries from an SSE `data: {...}` JSON payload.
-pub fn extract_gemini_function_calls(json_str: &str) -> Vec<crate::jarvis_tools::JarvisToolCall> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return Vec::new();
-    };
-    let Some(parts) = v
-        .get("candidates")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(|p| p.as_array())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for p in parts {
-        if let Some(fc) = p.get("functionCall") {
-            if let Some(name) = fc.get("name").and_then(|n| n.as_str()) {
-                let args = fc.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
-                out.push(crate::jarvis_tools::JarvisToolCall {
-                    name: name.to_string(),
-                    arguments: args,
-                });
-            }
-        }
-    }
-    out
-}
-
 /// Streams a JARVIS turn from Google Gemini with native `functionDeclarations` tool calling.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_gemini_jarvis_turn(
@@ -875,8 +651,6 @@ pub async fn stream_gemini_jarvis_turn(
     } else {
         model_raw
     })?;
-    let candidates = build_gemini_quota_chain(&primary_model);
-    let client = shared_http_client()?;
     let total_started = Instant::now();
 
     let mut contents: Vec<serde_json::Value> = Vec::new();
@@ -903,212 +677,50 @@ pub async fn stream_gemini_jarvis_turn(
     user_parts.push(serde_json::json!({ "text": user_prompt }));
     contents.push(serde_json::json!({ "role": "user", "parts": user_parts }));
 
-    let mut selected_resp: Option<(reqwest::Response, String)> = None;
-    let mut last_err = String::new();
-
-    for model in candidates {
-        if total_started.elapsed() > Duration::from_secs(22) {
-            break;
-        }
-        let skip_thinking = unsupported_thinking_models()
-            .lock()
-            .map(|s| s.contains(&model))
-            .unwrap_or(false);
-        let thinking_mode = if skip_thinking {
-            ThinkingMode::None
-        } else {
-            recommended_thinking_mode(&model)
-        };
-        let max_tokens = match thinking_mode {
-            ThinkingMode::Level(_) | ThinkingMode::Budget(1..) => 1024,
-            _ => 420,
-        };
-        let mut gen_cfg = serde_json::json!({
-            "temperature": 0.45,
-            "maxOutputTokens": max_tokens
+    let mut body = serde_json::json!({
+        "contents": contents,
+        "generationConfig": { "temperature": 0.45 },
+    });
+    if !system_prompt.trim().is_empty() {
+        body["system_instruction"] = serde_json::json!({
+            "parts": [{ "text": system_prompt }]
         });
-        apply_thinking_config(&mut gen_cfg, thinking_mode);
-
-        let mut body = serde_json::json!({
-            "contents": contents,
-            "generationConfig": gen_cfg
-        });
-        if !system_prompt.trim().is_empty() {
-            body["system_instruction"] = serde_json::json!({
-                "parts": [{ "text": system_prompt }]
-            });
-        }
-        if enable_tools {
-            body["tools"] = crate::jarvis_tools::gemini_jarvis_tools(allow_actions);
-        }
-
-        let url = format!("{}/{}:streamGenerateContent?alt=sse", GEMINI_API_BASE, model);
-        let mut resp = match tokio::time::timeout(
-            Duration::from_secs(16),
-            client
-                .post(&url)
-                .header("x-goog-api-key", key)
-                .header("content-type", "application/json")
-                .json(&body)
-                .send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                last_err = e.to_string();
-                continue;
-            }
-            Err(_) => {
-                last_err = "Google Gemini timed out before streaming.".to_string();
-                continue;
-            }
-        };
-        // Self-heal if model rejects thinkingConfig on tool-calling turns
-        if resp.status().as_u16() == 400
-            && body
-                .get("generationConfig")
-                .and_then(|g| g.get("thinkingConfig"))
-                .is_some()
-        {
-            let err_body = resp.text().await.unwrap_or_default();
-            let low_err = err_body.to_ascii_lowercase();
-            if low_err.contains("thinking") || low_err.contains("budget") || low_err.contains("level") {
-                if let Ok(mut set) = unsupported_thinking_models().lock() {
-                    set.insert(model.clone());
-                }
-                if let Some(gc) = body.get_mut("generationConfig").and_then(|g| g.as_object_mut()) {
-                    gc.remove("thinkingConfig");
-                }
-                resp = match tokio::time::timeout(
-                    Duration::from_secs(16),
-                    client
-                        .post(&url)
-                        .header("x-goog-api-key", key)
-                        .header("content-type", "application/json")
-                        .json(&body)
-                        .send(),
-                )
-                .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        last_err = e.to_string();
-                        continue;
-                    }
-                    Err(_) => {
-                        last_err = "Google Gemini timed out on retry.".to_string();
-                        continue;
-                    }
-                };
-            } else {
-                last_err = format!("Google Gemini HTTP 400: {}", err_body.chars().take(160).collect::<String>());
-                continue;
-            }
-        }
-        if resp.status().is_success() {
-            selected_resp = Some((resp, model));
-            break;
-        }
-        let code = resp.status().as_u16();
-        let err_body = resp.text().await.unwrap_or_default();
-        if code == 401 || code == 403 {
-            return Err("Google Gemini rejected the API key. Check Settings -> Brain & Safety.".to_string());
-        }
-        if code == 429 {
-            mark_model_rate_limited(&model);
-        }
-        last_err = format!("Google Gemini HTTP {}: {}", code, err_body.chars().take(160).collect::<String>());
     }
-
-    let Some((resp, active_model)) = selected_resp else {
-        return Err(if last_err.is_empty() {
-            "Google Gemini request failed.".to_string()
-        } else {
-            last_err
-        });
-    };
-
-    let mut full = String::new();
-    let mut tool_calls: Vec<crate::jarvis_tools::JarvisToolCall> = Vec::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    let mut first_ms: Option<u128> = None;
-
-    while let Some(chunk_res) = match tokio::time::timeout(Duration::from_secs(18), stream.next()).await {
-        Ok(opt) => opt,
-        Err(_) => return Err("Google Gemini stream timed out.".to_string()),
-    } {
-        let bytes = chunk_res.map_err(|e| format!("Stream interrupted ({})", e))?;
-        byte_buf.extend_from_slice(&bytes);
-        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            if let Some(payload) = line.strip_prefix("data:") {
-                let json_str = payload.trim();
-                if json_str.is_empty() || json_str == "[DONE]" {
-                    continue;
-                }
-                let fcs = extract_gemini_function_calls(json_str);
-                if !fcs.is_empty() {
-                    if first_ms.is_none() {
-                        first_ms = Some(total_started.elapsed().as_millis());
-                    }
-                    tool_calls.extend(fcs);
-                }
-                if let Some(delta) = extract_gemini_sse_text(json_str) {
-                    if first_ms.is_none() {
-                        first_ms = Some(total_started.elapsed().as_millis());
-                    }
-                    full.push_str(&delta);
-                    if tool_calls.is_empty() {
-                        let _ = app.emit(
-                            "rom://ai-chunk",
-                            AiChunkEvent {
-                                request_id: request_id.to_string(),
-                                delta,
-                                done: false,
-                            },
-                        );
-                    }
-                }
-            }
-        }
+    if enable_tools {
+        body["tools"] = crate::jarvis_tools::gemini_jarvis_tools(allow_actions);
     }
+    let resp = begin_stream(key, &primary_model, body, 420).await?;
 
-    if tool_calls.is_empty() {
-        let _ = app.emit(
-            "rom://ai-chunk",
-            AiChunkEvent {
-                request_id: request_id.to_string(),
-                delta: String::new(),
-                done: true,
-            },
-        );
-    }
-
-    diag::log_line(
-        "AI",
-        &format!(
-            "gemini_jarvis_turn done req={} model={} first={}ms total={}ms chars={} tools={}",
-            request_id,
-            active_model,
-            first_ms.unwrap_or(0),
-            total_started.elapsed().as_millis(),
-            full.len(),
-            tool_calls.len()
-        ),
-    );
-
-    Ok(crate::jarvis_tools::JarvisTurnResponse {
-        text: full,
-        tool_calls,
-    })
+    stream::receive(
+        app, resp, Format::Gemini, enable_tools, request_id, total_started,
+        tokio::time::Instant::now() + Duration::from_secs(18),
+    ).await.map_err(String::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_for_thinking_errors_and_resets_the_request_for_another_model() {
+        let initial = ThinkingMode::Level("MINIMAL");
+        assert_eq!(next_thinking_mode(initial, "Invalid image"), None);
+        let fallback = next_thinking_mode(initial, "Thinking level unsupported").unwrap();
+        assert_eq!(fallback, ThinkingMode::Level("LOW"));
+        let mut body = build_gemini_body("Reply", "Hi", None, 420, initial);
+        configure_stream(&mut body, 420, fallback);
+        let config = &body["generationConfig"];
+        assert_eq!(config["thinkingConfig"]["thinkingLevel"], "LOW");
+        assert!(config["maxOutputTokens"].as_u64().unwrap() > 420);
+
+        let off = next_thinking_mode(fallback, "Unsupported thinkingConfig").unwrap();
+        configure_stream(&mut body, 420, off);
+        let config = &body["generationConfig"];
+        assert!(config.get("thinkingConfig").is_none());
+        assert_eq!(config["maxOutputTokens"], 420);
+        assert_eq!(next_thinking_mode(off, "Unsupported thinkingConfig"), None);
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "Hi");
+    }
 
     #[test]
     fn validates_gemini_model_names() {

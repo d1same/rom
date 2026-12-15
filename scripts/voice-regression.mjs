@@ -60,6 +60,7 @@ export async function checkLiveVoice(loadTsModule) {
     }
     const step = 1000 * frame.length / sampleRate;
     for (let t = 0; t < duration; t += step) {
+      if (!processor.onaudioprocess) break;
       now += step;
       processor.onaudioprocess({ inputBuffer: { getChannelData: () => frame } });
     }
@@ -350,6 +351,67 @@ export async function checkLiveVoice(loadTsModule) {
     session.stop();
     assert.equal(timers.size, 0, "no microphone deadlines should survive stop");
 
+    const dictation = [];
+    const dictationStates = [];
+    let visible = true;
+    const once = new LocalLiveVoiceSession({
+      onStatusChange: (state) => dictationStates.push(state),
+      onUtterance: (text) => dictation.push(text),
+      onError: (message) => errors.push(message),
+      canDeliver: async () => visible,
+    }, "once");
+    let finishDictation;
+    transcription = () => new Promise((resolve) => { finishDictation = resolve; });
+    await once.start();
+    feed(360, 0.18);
+    feed(1150);
+    assert.equal(track.readyState, "ended", "one-shot input closes before recognition completes");
+    assert.equal(dictationStates.at(-1), "transcribing");
+    once.stop();
+    finishDictation("Open my calendar");
+    await settle();
+    assert.deepEqual(dictation, [], "cancelling during transcription must discard the one-shot command");
+    await once.start();
+    feed(230, 0.18);
+    feed(1150);
+    visible = false;
+    finishDictation("Yes");
+    await settle();
+    assert.deepEqual(dictation, [], "a hidden window cannot receive a delayed approval");
+    assert.equal(dictationStates.at(-1), "off");
+    visible = true;
+    transcription = async () => "Open my calendar.";
+    await once.start();
+    feed(390, 0.18);
+    feed(1100);
+    await settle();
+    assert.deepEqual(dictation, ["Open my calendar."], "one-shot dictation should dispatch exactly one utterance");
+    assert.equal(dictationStates.at(-1), "off");
+    assert.equal(track.readyState, "ended");
+    await once.start();
+    feed(600);
+    expireAfter(8100);
+    assert.equal(track.readyState, "ended", "silent dictation must give up the mic automatically");
+    assert.match(errors.at(-1), /dictation timed out/i);
+    await once.start();
+    feed(300, 0.18);
+    expireAfter(8100);
+    assert.equal(track.readyState, "live", "the idle timeout cannot cut off an ongoing sentence");
+    feed(16000, 0.18);
+    await settle();
+    assert.equal(track.readyState, "ended", "continuous input must still have a hard upper bound");
+    mediaDevices.getUserMedia = () => new Promise((resolve) => { approve = resolve; });
+    const delayedPermission = once.start();
+    once.stop();
+    await settle();
+    assert.equal(timers.size, 0, "stopping before a permission grant must clear all mic deadlines");
+    approve(await grant());
+    await delayedPermission;
+    await settle();
+    assert.equal(track.readyState, "ended", "delayed permission must not reactivate cancelled dictation");
+    assert.equal(dictationStates.at(-1), "off");
+    mediaDevices.getUserMedia = grant;
+
     const { WindowsSpeechController } = loadTsModule("src/lib/windowsVoice.ts", { "./tauriApi": bridge });
     const changes = [];
     const voice = new WindowsSpeechController({ onSpeakingChange: (state) => changes.push(state) });
@@ -394,7 +456,7 @@ export async function checkLiveVoice(loadTsModule) {
     await settle();
     speech.cancel();
     assert.equal(playingText, "New reply.", "late cancellation should leave newer playback alone");
-    console.log("  PASS  Live voice capture, local WAV, echo lock, interruptions, cleanup and playback recovery");
+    console.log("  PASS  Live and one-shot capture, cancellation, local WAV, echo lock, interruptions and playback recovery");
   } finally {
     for (const [name, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);

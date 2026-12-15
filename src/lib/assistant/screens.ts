@@ -1,4 +1,4 @@
-import type { DesktopAwareness } from "../../types/rom";
+import type { DesktopAwareness, UiElementMark } from "../../types/rom";
 import { scanAndRedactSecrets } from "../secretGuard";
 
 const ALL = /\b(?:(?:(?:all|both)(?: of)?|across|on|check|compare|read|scan|watch|summarize|inspect) (?:my |the |your |these |our )?(?:(?:two|three|four|five|six|\d) )?(?:screens|monitors|displays)|every (?:screen|monitor|display)|my (?:screens|monitors|displays))\b/i;
@@ -10,6 +10,48 @@ export function monitorHint(text: string): string | null {
   const hint = ONE.exec(clean)?.[0].toLowerCase();
   if (hint?.startsWith("m") && /^m\d+$/.test(hint) && !/^(?:m\d+|(?:check|look at|inspect|read|what['’]?s on|show me) m\d+)[?.!]*$/i.test(clean)) return null;
   return hint ?? null;
+}
+
+// A named-window lookup can bring a different tab forward and suppress the pointer crop.
+// Explicit references to the current mouse position take precedence over past context.
+export function refersToPointer(text: string): boolean {
+  return /\b(?:pointing (?:at|to)|hovering (?:on|over)|(?:under|beneath|next to|at) (?:my |the )?(?:mouse(?: pointer)?|cursor|pointer)|(?:my |the )?(?:mouse|cursor|pointer) (?:is )?(?:on|over)|right here|over here)\b/i.test(text);
+}
+
+// Use physical pixels throughout the input path. Normalize only the drawing position
+// against the whole virtual desktop, including displays left of or above the primary.
+export function screenPoint(snapshot: DesktopAwareness, absX: number, absY: number) {
+  const rect = snapshot.inspectedRect;
+  if (snapshot.privacyBlocked || !rect || !Number.isInteger(absX) || !Number.isInteger(absY)) return null;
+  const [x, y, width, height] = rect;
+  if (absX < x || absX >= x + width || absY < y || absY >= y + height) return null;
+  const monitors = snapshot.monitors.length ? snapshot.monitors : [{ x, y, width, height }];
+  if (!monitors.some((m) => absX >= m.x && absX < m.x + m.width && absY >= m.y && absY < m.y + m.height)) {
+    return null;
+  }
+  const left = Math.min(...monitors.map((m) => m.x));
+  const top = Math.min(...monitors.map((m) => m.y));
+  const right = Math.max(...monitors.map((m) => m.x + m.width));
+  const bottom = Math.max(...monitors.map((m) => m.y + m.height));
+  return { absX, absY, overlayX: (absX - left) / (right - left), overlayY: (absY - top) / (bottom - top) };
+}
+
+export function controlUnderPointer(snapshot: DesktopAwareness): UiElementMark | null {
+  const { cursorX, cursorY, windowUnderCursor, inspectedRect } = snapshot;
+  if (snapshot.cursorOnRom || !windowUnderCursor || !inspectedRect || !screenPoint(snapshot, cursorX, cursorY)) return null;
+  const { x, y, width, height } = windowUnderCursor;
+  if ([x, y, width, height].some((v, i) => inspectedRect[i] !== v)) return null;
+  const hits = snapshot.uiElements?.filter((mark) => {
+    const left = mark.absX - Math.floor(mark.width / 2);
+    const top = mark.absY - Math.floor(mark.height / 2);
+    return cursorX >= left && cursorX < left + mark.width && cursorY >= top && cursorY < top + mark.height;
+  });
+  return hits?.length === 1 && screenPoint(snapshot, hits[0].absX, hits[0].absY) ? hits[0] : null;
+}
+
+export function safeControlLabel(label: string): boolean {
+  return Boolean(label.trim()) && !scanAndRedactSecrets(label).detected &&
+    !/\[REDACTED|[\r\n\u202a-\u202e\u2066-\u2069]/i.test(label);
 }
 
 export function overviewPrompt(spoken: boolean): string {

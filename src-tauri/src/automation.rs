@@ -172,8 +172,8 @@ pub fn validate_action_policy(
                 (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {}
                 _ => return Err("click_and_type requires finite x and y coordinates.".to_string()),
             }
-            let txt = req.text.as_deref().unwrap_or("").trim();
-            if txt.is_empty() {
+            let txt = req.text.as_deref().unwrap_or("");
+            if txt.trim().is_empty() {
                 return Err("Nothing to type.".to_string());
             }
             if txt.chars().count() > 500 {
@@ -187,8 +187,8 @@ pub fn validate_action_policy(
             }
         }
         "type_text" => {
-            let txt = req.text.as_deref().unwrap_or("").trim();
-            if txt.is_empty() {
+            let txt = req.text.as_deref().unwrap_or("");
+            if txt.trim().is_empty() {
                 return Err("Nothing to type.".to_string());
             }
             if txt.chars().count() > 500 {
@@ -222,6 +222,31 @@ pub fn validate_action_policy(
 mod readiness;
 mod target;
 pub use readiness::sample as desktop_readiness;
+#[cfg(target_os = "windows")]
+pub(crate) use target::foreground_target;
+
+fn check_control(
+    initial: u64,
+    current: u64,
+    expected: (i32, i32),
+    actual: (i32, i32),
+) -> Result<(), String> {
+    if initial != current {
+        return Err("Stopped.".into());
+    }
+    if expected != actual {
+        return Err("Pointer moved. I stopped so you can take over.".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn pointer_position() -> Result<(i32, i32), String> {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }
+        .map_err(|_| "Can't verify pointer position. Stopped.".to_string())?;
+    Ok((point.x, point.y))
+}
 pub use target::{preview as preview_desktop_action, TargetPreview};
 
 pub fn execute_desktop_action(
@@ -231,12 +256,22 @@ pub fn execute_desktop_action(
 ) -> Result<DesktopActionResult, String> {
     #[cfg(target_os = "windows")]
     {
+        static INPUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INPUT.try_lock().map_err(|_| "Another action is still running.")?;
+        let epoch = crate::session::revision();
+        let origin = pointer_position()?;
         let (hwnd, preview) = target::checked_target(app, &req)?;
         if expected_target != preview.token {
             return Err("The target window changed. Ask again to confirm the new target.".into());
         }
+        check_control(epoch, crate::session::revision(), origin, pointer_position()?)?;
         target::ensure_window_focused(hwnd);
+        let expected_point = std::cell::Cell::new(origin);
         let verify_focus = || {
+            check_control(epoch, crate::session::revision(), expected_point.get(), pointer_position()?)?;
+            if !app.state::<AppState>().settings.lock().is_ok_and(|s| s.allow_actions) {
+                return Err("Desktop actions are off.".into());
+            }
             if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd {
                 Ok(())
             } else {
@@ -244,7 +279,7 @@ pub fn execute_desktop_action(
             }
         };
         verify_focus()?;
-        let result = execute_windows_input(app, &req, verify_focus);
+        let result = execute_windows_input(app, &req, verify_focus, &expected_point);
         diag::log_line("ACTION", &format!("kind={} ok={}", req.kind, result.is_ok()));
         result
     }
@@ -256,12 +291,17 @@ pub fn execute_desktop_action(
 }
 
 #[cfg(target_os = "windows")]
+fn normalized_pixel(position: f64, span: i32) -> i32 {
+    ((position * span as f64).round() as i32).min((span - 1).max(0))
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_screen_xy(_app: &AppHandle, raw_x: f64, raw_y: f64) -> (i32, i32) {
     if (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y) {
         // Resolve normalized desktop coordinates against full multi-monitor virtual bounds
         let (vx, vy, vw, vh) = crate::win32::get_virtual_screen_bounds();
-        let px = vx + (raw_x * vw as f64).round() as i32;
-        let py = vy + (raw_y * vh as f64).round() as i32;
+        let px = vx + normalized_pixel(raw_x, vw);
+        let py = vy + normalized_pixel(raw_y, vh);
         return (px, py);
     }
     (raw_x.round() as i32, raw_y.round() as i32)
@@ -272,6 +312,7 @@ fn execute_windows_input(
     app: &AppHandle,
     req: &DesktopActionRequest,
     verify_focus: impl Fn() -> Result<(), String>,
+    expected_point: &std::cell::Cell<(i32, i32)>,
 ) -> Result<DesktopActionResult, String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -282,6 +323,12 @@ fn execute_windows_input(
     };
     use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
+    let move_pointer = |x: i32, y: i32| -> Result<(), String> {
+        verify_focus()?;
+        unsafe { SetCursorPos(x, y) }.map_err(|_| "Could not move the pointer.")?;
+        expected_point.set((x, y));
+        Ok(())
+    };
     let input_failed = std::cell::Cell::new(false);
     let send_inputs = |inputs: &[INPUT]| unsafe {
         if SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize != inputs.len() {
@@ -339,6 +386,7 @@ fn execute_windows_input(
 
         for ch in normalized.chars() {
             if ch == '\n' {
+                verify_focus()?;
                 flush_batch(&mut batch);
                 check_input()?;
                 verify_focus()?;
@@ -385,12 +433,12 @@ fn execute_windows_input(
             let (px, py) = resolve_screen_xy(app, rx, ry);
             let (vx, vy, vw, vh) = win32::get_virtual_screen_bounds();
             let norm_x = if vw > 0 {
-                ((px - vx) as f64 / vw as f64).clamp(0.01, 0.99)
+                ((px - vx) as f64 / vw as f64).clamp(0.0, 1.0)
             } else {
                 0.5
             };
             let norm_y = if vh > 0 {
-                ((py - vy) as f64 / vh as f64).clamp(0.01, 0.99)
+                ((py - vy) as f64 / vh as f64).clamp(0.0, 1.0)
             } else {
                 0.5
             };
@@ -415,9 +463,7 @@ fn execute_windows_input(
                 },
             );
 
-            unsafe {
-                SetCursorPos(px, py).map_err(|_| "Could not move the pointer.")?;
-            }
+            move_pointer(px, py)?;
             std::thread::sleep(std::time::Duration::from_millis(22));
 
             let (down_flag, up_flag) = if req.kind == "right_click" {
@@ -569,6 +615,7 @@ fn execute_windows_input(
                     },
                 });
             }
+            verify_focus()?;
             send_inputs(&seq);
             check_input()?;
             Ok(DesktopActionResult {
@@ -579,9 +626,7 @@ fn execute_windows_input(
         "scroll" => {
             if let (Some(rx), Some(ry)) = (req.x, req.y) {
                 let (px, py) = resolve_screen_xy(app, rx, ry);
-                unsafe {
-                    SetCursorPos(px, py).map_err(|_| "Could not move the pointer.")?;
-                }
+                move_pointer(px, py)?;
                 std::thread::sleep(std::time::Duration::from_millis(45));
             }
             let total_delta = req.scroll_delta.unwrap_or(-600).clamp(-1800, 1800);
@@ -621,6 +666,22 @@ fn execute_windows_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_coordinates_fit_the_last_pixel() {
+        assert_eq!(normalized_pixel(1.0, 1920), 1919);
+        assert_eq!(normalized_pixel(0.99999, 1080), 1079);
+        assert_eq!(normalized_pixel(0.5, 1920), 960);
+        assert_eq!(normalized_pixel(0.0, 1920), 0);
+    }
+
+    #[test]
+    fn manual_takeover_and_global_stop_preempt_input() {
+        let expected = (-1140, 516);
+        assert!(check_control(7, 7, expected, expected).is_ok());
+        assert!(check_control(7, 7, expected, (-1139, 516)).is_err());
+        assert!(check_control(7, 8, expected, expected).is_err());
+    }
 
     #[test]
     fn blocks_when_allow_actions_disabled() {

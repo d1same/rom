@@ -180,6 +180,7 @@ pub fn update_tray_visuals(app: &AppHandle) {
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let toggle_item = MenuItem::with_id(app, "toggle_mascot", "Show / Hide Rom (Ctrl+Shift+Space)", true, None::<&str>).map_err(|e| e.to_string())?;
     let hud_item = MenuItem::with_id(app, "open_hud", "Ask Rom (Quick Bar)", true, None::<&str>).map_err(|e| e.to_string())?;
+    let stop_item = MenuItem::with_id(app, "stop_session", "Stop all activity", true, None::<&str>).map_err(|e| e.to_string())?;
     let settings_item = MenuItem::with_id(app, "open_settings", "Rom Settings...", true, None::<&str>).map_err(|e| e.to_string())?;
     let snip_item = MenuItem::with_id(app, "region_snip", "Region Snip Vision (Ctrl+Alt+S)", true, None::<&str>).map_err(|e| e.to_string())?;
     let dump_item = MenuItem::with_id(app, "brain_dump", "Voice Ask (Ctrl+Alt+V)", true, None::<&str>).map_err(|e| e.to_string())?;
@@ -217,6 +218,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             &settings_item,
             &snip_item,
             &dump_item,
+            &stop_item,
             &sep1,
             &finish_menu,
             &themes_menu,
@@ -255,6 +257,8 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             let id = event.id.as_ref();
             if id == "toggle_mascot" {
                 crate::toggle_mascot_and_hud(app);
+            } else if id == "stop_session" {
+                crate::session::stop_session(app.clone());
             } else if id == "open_hud" {
                 let _ = win32::show_hud_anchored(app, Some("chat"));
             } else if id == "open_settings" {
@@ -295,7 +299,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 }
                 if let Some(mascot) = app.get_webview_window("mascot") {
                     if vis == "hidden" || vis == "auto_peek" {
-                        let _ = mascot.hide();
+                        crate::session::hide(&mascot);
                     } else {
                         let _ = mascot.show();
                     }

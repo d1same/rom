@@ -354,7 +354,7 @@ pub fn is_hud_full_view() -> bool {
 
 fn hud_target_logical_size() -> &'static Mutex<(f64, f64)> {
     static SZ: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
-    SZ.get_or_init(|| Mutex::new((368.0, 102.0)))
+    SZ.get_or_init(|| Mutex::new((408.0, 148.0)))
 }
 
 /// Per-Monitor-V2 DPI-safe snug window anchoring:
@@ -523,7 +523,7 @@ pub fn anchor_hud_near_mascot(app: &AppHandle, mascot: &WebviewWindow, hud: &Web
     let (lw, lh) = hud_target_logical_size()
         .lock()
         .map(|g| *g)
-        .unwrap_or((368.0, 102.0));
+        .unwrap_or((408.0, 148.0));
 
     place_window_snug_near_mascot(mascot, hud, lw, lh, popup_style == "whisper");
 }
@@ -557,8 +557,7 @@ pub fn show_settings_window(app: &AppHandle, section: Option<&str>) -> Result<()
 
     // Hide transient popups cleanly so windows never stack awkwardly
     if let Some(hud) = app.get_webview_window("hud") {
-        mark_hud_hidden();
-        let _ = hud.hide();
+        crate::session::hide(&hud);
     }
     if let Some(menu) = app.get_webview_window("quickmenu") {
         mark_menu_hidden();

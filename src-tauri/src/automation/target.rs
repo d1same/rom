@@ -60,7 +60,7 @@ fn find_target(
 
 /// Resolve keyboard input and readiness against the same work window when the HUD has focus.
 #[cfg(target_os = "windows")]
-pub(super) fn foreground_target(app: &AppHandle) -> Option<windows::Win32::Foundation::HWND> {
+pub(crate) fn foreground_target(app: &AppHandle) -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindow, IsIconic, IsWindowVisible, GW_HWNDNEXT,
     };
@@ -117,6 +117,7 @@ pub(super) fn checked_target(
         &title,
         [rect.left, rect.top, rect.right, rect.bottom],
     );
+    let token = format!("{}-{token}", crate::session::revision());
     Ok((hwnd, TargetPreview { app_name, token }))
 }
 

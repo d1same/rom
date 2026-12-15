@@ -1,9 +1,31 @@
-import { locateVisualTargetWithAI, type DesktopCommandIntent } from "../jarvisBrain";
+import {
+  desktopInputPoint, locateVisualTargetWithAI, pointedControl, recheckControl, type DesktopCommandIntent, type LocatedTarget,
+} from "../jarvisBrain";
+import type { DesktopAwareness } from "../../types/rom";
 import { inspectDesktopAwareness, showScreenOverlay } from "../tauriApi";
 import { combineTyping, performAction, type TaskControls } from "./confirmation";
 
 type VisualCommand = Exclude<DesktopCommandIntent, { kind: "direct_action" }>;
 type Highlight = { name: string; role: string; windowLabel: string; until: number };
+
+export function isPointerQuestion(text: string): boolean {
+  const question = text.trim().replace(/\s+/g, " ")
+    .replace(/^(?:(?:hey )?(?:rom|kibo)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:tell me )?/i, "")
+    .replace(/[?!.]+$/, "");
+  return /^(?:what|(?:what|which) (?:button|link|control|field|tab|icon))(?:(?: is|['’]s) (?:under|beneath) (?:my|the) (?:mouse(?: pointer)?|pointer|cursor)| (?:am i|i['’]m|i am) (?:pointing (?:at|to)|hovering (?:over|on))| is my (?:cursor|mouse|pointer) (?:over|on))$/i.test(question);
+}
+
+const roleNames: Record<string, string> = {
+  Edit: "text field", ComboBox: "combo box", Button: "button", Link: "link", Tab: "tab",
+  MenuItem: "menu item", CheckBox: "checkbox", Radio: "radio button",
+};
+
+function showTarget(loc: LocatedTarget) {
+  return showScreenOverlay({
+    durationMs: 5500,
+    items: [{ kind: "ring", x: loc.normX, y: loc.normY, radius: 38, label: loc.label, color: "#7ca396" }],
+  });
+}
 
 export function isGuidedClick(text: string): boolean {
   return /^(?:(?:can|could|would) you |please )?(?:now )?click (?:on )?(?:it|that|that one|the highlighted (?:one|button))(?: for me| please)?[.!?]*$/i.test(text.trim());
@@ -15,13 +37,40 @@ export class ControlGuide {
 
   reset(): void { this.highlight = null; }
 
+  private remember(snapshot: DesktopAwareness, loc: LocatedTarget, allowActions: boolean): string {
+    const mark = loc.mark;
+    if (!allowActions || !mark?.name || !snapshot.inspectedLabel ||
+        snapshot.uiElements?.filter((el) => el.name === mark.name).length !== 1) return "";
+    this.highlight = { name: mark.name, role: mark.role, windowLabel: snapshot.inspectedLabel, until: Date.now() + 45_000 };
+    return " You can say “click it”.";
+  }
+
+  // No screenshot leaves the native process on this path. Fall through to the
+  // regular vision question when a chart, canvas or picture has no accessible name.
+  async identifyPointer(controls: TaskControls, allowActions: boolean): Promise<string | null> {
+    this.reset();
+    if (controls.isCancelled()) return "Stopped.";
+    const snapshot = await inspectDesktopAwareness("__controls__", true).catch(() => null);
+    if (controls.isCancelled()) return "Stopped.";
+    if (!snapshot) return null;
+    if (snapshot.privacyBlocked) return "Screen reading paused for privacy.";
+    if (snapshot.cursorOnRom) return "Your pointer is on Rom. Move it over a control, then ask again.";
+    const loc = pointedControl(snapshot);
+    if (loc === "sensitive") return "I can’t read out this control’s sensitive label.";
+    if (!loc?.mark) return null;
+    await showTarget(loc);
+    if (controls.isCancelled()) return "Stopped.";
+    const kind = roleNames[loc.mark.role] || "control";
+    return "You’re pointing at the “" + loc.label + "” " + kind + "." + this.remember(snapshot, loc, allowActions);
+  }
+
   async pointOrAct(cmd: VisualCommand, controls: TaskControls, allowActions: boolean): Promise<string> {
     const followUp = cmd.kind === "visual_action" && isGuidedClick("click " + cmd.targetDesc);
     const previous = this.highlight;
     this.reset();
     if (followUp && (!previous || previous.until < Date.now())) return "Please point out the control by name first.";
     if (controls.isCancelled()) return "Stopped.";
-    const snapshot = await inspectDesktopAwareness("__agent__", true);
+    const snapshot = await inspectDesktopAwareness(followUp ? "__controls__" : "__agent__", true);
     if (controls.isCancelled()) return "Stopped.";
     if (snapshot.privacyBlocked) return "Screen reading paused for privacy.";
     const name = followUp && previous ? previous.name : cmd.targetDesc;
@@ -35,33 +84,21 @@ export class ControlGuide {
     const loc = await locateVisualTargetWithAI(name, snapshot, followUp);
     if (controls.isCancelled()) return "Stopped.";
     if (!loc?.found) return "I couldn’t identify a single matching control. Try a more specific name.";
-    await showScreenOverlay({
-      durationMs: 5500,
-      items: [{ kind: "ring", x: loc.normX, y: loc.normY, radius: 38, label: loc.label, color: "#7ca396" }],
-    });
+    await showTarget(loc);
     if (controls.isCancelled()) return "Stopped.";
     if (cmd.kind === "visual_highlight" || !allowActions) {
-      const mark = snapshot.uiElements?.find((el) => el.absX === loc.absX && el.absY === loc.absY && el.name === loc.label);
-      if (mark && allowActions && snapshot.inspectedLabel) {
-        this.highlight = { name: mark.name, role: mark.role, windowLabel: snapshot.inspectedLabel, until: Date.now() + 45_000 };
-        return "I highlighted " + loc.label + ". You can say “click it”.";
-      }
-      return "I highlighted " + loc.label + "." + (cmd.kind === "visual_action" ? " Desktop actions are off in Brain and Safety." : "");
+      return "I highlighted " + loc.label + "." + (cmd.kind === "visual_action"
+        ? " Desktop actions are off in Brain and Safety." : this.remember(snapshot, loc, allowActions));
+    }
+    if (cmd.thenType && loc.mark && !["Edit", "ComboBox"].includes(loc.mark.role)) {
+      return "That control isn’t a text field. Please choose a field to type into.";
     }
     const req = combineTyping({
-      kind: cmd.actionType, x: loc.absX, y: loc.absY, label: loc.label,
+      kind: cmd.actionType, label: loc.label,
+      ...desktopInputPoint({ ...loc, overlayX: loc.normX, overlayY: loc.normY }),
     }, cmd.thenType);
-    // A page can rearrange controls without changing its window title or bounds.
-    const verifyHighlight = followUp && previous ? async () => {
-      const fresh = await inspectDesktopAwareness("__agent__", true);
-      const hits = fresh.uiElements?.filter((el) => el.name === previous.name) ?? [];
-      if (fresh.privacyBlocked || fresh.inspectedLabel !== previous.windowLabel ||
-          hits.length !== 1 || hits[0].role !== previous.role ||
-          hits[0].absX !== loc.absX || hits[0].absY !== loc.absY) {
-        throw new Error("The highlighted control moved or changed. Please point it out again.");
-      }
-    } : undefined;
-    const result = await performAction(req, followUp ? { ...controls, askBeforeAction: true } : controls, verifyHighlight);
+    const verify = loc.mark && recheckControl(snapshot, loc.mark, followUp);
+    const result = await performAction(req, followUp || !loc.mark ? { ...controls, askBeforeAction: true } : controls, verify);
     return result.message || "Done.";
   }
 }

@@ -21,13 +21,17 @@ const MIN_VOICED_MS = 120;
 const PRE_ROLL_MS = 260;
 const INITIAL_NOISE_FLOOR = 0.0035;
 
-async function withMicDeadline<T>(request: Promise<T>, ms: number, message: string): Promise<T> {
+async function withMicDeadline<T>(request: Promise<T>, ms: number, message: string, signal: AbortSignal): Promise<T> {
   let timer: number | undefined;
+  let abort = () => {};
   try {
     return await Promise.race([request, new Promise<never>((_, reject) => {
+      abort = () => reject(new Error("Microphone start cancelled."));
+      signal.addEventListener("abort", abort, { once: true });
       timer = window.setTimeout(() => reject(new Error(message)), ms);
     })]);
   } finally {
+    signal.removeEventListener("abort", abort);
     window.clearTimeout(timer);
   }
 }
@@ -50,6 +54,8 @@ function micStartError(error: unknown): Error {
 
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
+  /** Recheck native visibility before a late transcript can start a task. */
+  canDeliver?: () => Promise<boolean>;
   /** Busy-turn speech is isolated from normal prompts and approval handling. */
   onInterruption?: (transcript: string) => void;
   onStatusChange: (status: "off" | "listening" | "capturing" | "transcribing") => void;
@@ -176,6 +182,8 @@ export class LocalLiveVoiceSession {
   private noiseFloor = INITIAL_NOISE_FLOOR;
   private quietMic = false;
   private inputCheck: number | undefined;
+  private dictationDeadline: number | undefined;
+  private startup: AbortController | null = null;
   private speechActive = false;
   private elapsedMs = 0;
   private voicedMs = 0;
@@ -187,7 +195,7 @@ export class LocalLiveVoiceSession {
   private lastEmittedLevel = 0;
   private cb: LiveVoiceCallbacks;
 
-  constructor(callbacks: LiveVoiceCallbacks) {
+  constructor(callbacks: LiveVoiceCallbacks, private readonly mode: "live" | "once" = "live") {
     this.cb = callbacks;
   }
 
@@ -231,6 +239,7 @@ export class LocalLiveVoiceSession {
 
   /** Prevents Rom's own external TTS speaker output from triggering false self-cutoff or echo transcription. */
   setAssistantSpeaking(speaking: boolean): void {
+    if (this.mode === "once" && this.transcribing) return;
     const now = performance.now();
     if (this.assistantSpeaking && !speaking) {
       this.speakingEndedAtMs = now;
@@ -266,12 +275,14 @@ export class LocalLiveVoiceSession {
   }
 
   async start(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.startup) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Microphone access is not available in this WebView.");
     }
 
     const generation = ++this.generation;
+    this.startup = new AbortController();
+    const { signal } = this.startup;
     const request = navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
@@ -281,11 +292,12 @@ export class LocalLiveVoiceSession {
     });
     let stream: MediaStream;
     try {
-      stream = await withMicDeadline(request, 20000, "Mic request timed out. Allow access and retry.");
+      stream = await withMicDeadline(request, 20000, "Mic request timed out. Allow access and retry.", signal);
     } catch (err) {
       // A permission prompt can resolve after the user has already started over.
       void request.then((late) => late.getTracks().forEach((t) => t.stop())).catch(() => {});
       if (generation !== this.generation) return;
+      this.startup = null;
       logFrontendDiag("VOICE_UI", "Microphone request failed: " + (err instanceof Error ? err.name : "unknown"));
       throw micStartError(err);
     }
@@ -308,7 +320,7 @@ export class LocalLiveVoiceSession {
       ctx = new AudioContext();
       this.ctx = ctx;
       if (ctx.state === "suspended") {
-        await withMicDeadline(ctx.resume(), 4000, "Audio paused. Click the mic again to retry.");
+        await withMicDeadline(ctx.resume(), 4000, "Audio paused. Click the mic again to retry.", signal);
         if (generation !== this.generation) return;
       }
       if (ctx.state !== "running" || !stream.getAudioTracks().some((t) => t.readyState === "live")) {
@@ -330,11 +342,24 @@ export class LocalLiveVoiceSession {
       throw err;
     }
 
+    this.startup = null;
     this.running = true;
     this.noiseFloor = INITIAL_NOISE_FLOOR;
     this.resetCapture();
     if (!this.assistantBusy) this.cb.onStatusChange("listening");
     void this.checkPlayback();
+
+    if (this.mode === "once") {
+      const expire = () => {
+        if (generation !== this.generation || this.transcribing) return;
+        this.cb.onError("Dictation timed out. Click the mic to try again.");
+        this.stop();
+      };
+      this.dictationDeadline = window.setTimeout(() => {
+        if (this.speechActive) this.dictationDeadline = window.setTimeout(expire, MAX_UTTERANCE_MS);
+        else expire();
+      }, 8000);
+    }
 
     // A live track and a running AudioContext do not guarantee frame delivery.
     this.inputCheck = window.setTimeout(() => {
@@ -447,6 +472,9 @@ export class LocalLiveVoiceSession {
     const interrupting = this.assistantBusy;
     const current = () => generation === this.generation && revision === this.turnRevision;
     this.transcribing = true;
+    // One-shot recording ends before recognition starts. Stop/hide still
+    // invalidates the pending transcript, even after the device is released.
+    if (this.mode === "once") this.releaseInput();
     if (!interrupting) {
       this.cb.onStatusChange("transcribing");
       void emitAudioLevel(0);
@@ -473,6 +501,11 @@ export class LocalLiveVoiceSession {
         `transcribe returned in ${Math.round(performance.now() - sttStart)}ms chars=${text.length}`
       );
       if (!current() || this.assistantSpeaking) return;
+      if (this.cb.canDeliver && !await this.cb.canDeliver()) {
+        if (current()) this.stop();
+        return;
+      }
+      if (!current()) return;
       if (text.length < 2) {
         if (!interrupting) this.cb.onError("I couldn’t make that out. Please try again.");
         return;
@@ -495,7 +528,8 @@ export class LocalLiveVoiceSession {
     } finally {
       if (current()) {
         this.transcribing = false;
-        if (!interrupting && !this.assistantSpeaking) this.cb.onStatusChange("listening");
+        if (this.mode === "once") this.stop();
+        else if (!interrupting && !this.assistantSpeaking) this.cb.onStatusChange("listening");
       }
     }
   }
@@ -507,6 +541,8 @@ export class LocalLiveVoiceSession {
 
   private releaseResources(): void {
     this.generation++;
+    this.startup?.abort();
+    this.startup = null;
     this.playbackRevision++;
     this.assistantBusy = false;
     this.awaitingConfirmation = false;
@@ -514,6 +550,12 @@ export class LocalLiveVoiceSession {
     this.speakingEndedAtMs = -Infinity;
     this.running = false;
     this.invalidateTurn();
+    this.releaseInput();
+  }
+
+  private releaseInput(): void {
+    window.clearTimeout(this.dictationDeadline);
+    this.dictationDeadline = undefined;
     window.clearTimeout(this.inputCheck);
     this.inputCheck = undefined;
     if (this.processor) this.processor.onaudioprocess = null;

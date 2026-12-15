@@ -4,6 +4,20 @@ use std::future::Future;
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::oneshot;
 
+pub(crate) mod stream;
+
+pub(crate) fn local_token_limit(request_id: &str) -> Option<u32> {
+    if request_id.starts_with("locate-") {
+        Some(192)
+    } else if request_id.starts_with("orb-") || request_id.starts_with("agent-summary-") {
+        Some(420)
+    } else if request_id.starts_with("agent-") {
+        Some(1024)
+    } else {
+        None
+    }
+}
+
 type Key = (String, String);
 type Registry = HashMap<Key, Option<oneshot::Sender<()>>>;
 

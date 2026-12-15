@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::ai_requests::{local_token_limit, stream::{self, Failure, Format}};
 use crate::diag;
 use crate::security;
 use crate::state::AppState;
@@ -85,33 +86,6 @@ struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<bool>,
     options: ChatOptions,
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamChunk {
-    message: Option<StreamChunkMessage>,
-    done: Option<bool>,
-    error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamChunkMessage {
-    #[serde(default)]
-    content: String,
-    #[serde(default)]
-    tool_calls: Option<Vec<OllamaToolCallChunk>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaToolCallChunk {
-    function: OllamaToolCallFn,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaToolCallFn {
-    name: String,
-    #[serde(default)]
-    arguments: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -596,11 +570,8 @@ pub async fn stream_chat(
     num_ctx: u32,
     request_id: &str,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| e.to_string())?;
-
+    let total_started = Instant::now();
+    let client = shared_lan_client()?;
     let disable_think = if model.to_lowercase().starts_with("qwen3") {
         Some(false)
     } else {
@@ -627,17 +598,16 @@ pub async fn stream_chat(
         options: ChatOptions {
             num_ctx: num_ctx.clamp(2048, 8192),
             temperature: 0.35,
-            num_predict: None,
+            num_predict: local_token_limit(request_id),
         },
     };
 
     let safe_base = security::validate_loopback_url(base_url)?;
     let url = format!("{}/api/chat", safe_base);
-    let resp = client
-        .post(&url)
-        .json(&req_body)
-        .send()
+    let first_token = tokio::time::Instant::now() + Duration::from_secs(90);
+    let resp = tokio::time::timeout_at(first_token, client.post(&url).json(&req_body).send())
         .await
+        .map_err(|_| "Local Ollama timed out before responding.".to_string())?
         .map_err(|e| {
             format!(
                 "Could not reach local Ollama at {}. Click 'Auto-Install AI' in Settings if setup is still running. ({})",
@@ -654,51 +624,9 @@ pub async fn stream_chat(
         ));
     }
 
-    let mut full_text = String::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-
-    while let Some(item) = stream.next().await {
-        let chunk = item.map_err(|e| e.to_string())?;
-        byte_buf.extend_from_slice(&chunk);
-
-        while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=newline_idx).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<StreamChunk>(&line) {
-                if let Some(err) = parsed.error {
-                    let _ = app.emit(
-                        "rom://ai-error",
-                        AiErrorEvent {
-                            request_id: request_id.to_string(),
-                            message: err.clone(),
-                        },
-                    );
-                    return Err(err);
-                }
-                let delta = parsed.message.map(|m| m.content).unwrap_or_default();
-                let done = parsed.done.unwrap_or(false);
-                if !delta.is_empty() {
-                    full_text.push_str(&delta);
-                }
-                if !delta.is_empty() || done {
-                    let _ = app.emit(
-                        "rom://ai-chunk",
-                        AiChunkEvent {
-                            request_id: request_id.to_string(),
-                            delta,
-                            done,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(full_text)
+    Ok(stream::receive(
+        app, resp, Format::Ollama, false, request_id, total_started, first_token,
+    ).await?.text)
 }
 
 /// Immediately unloads model weights from RAM (`keep_alive: 0`) so Rom returns to <100 MB idle.
@@ -723,12 +651,14 @@ pub async fn unload_model(base_url: &str, model: &str) -> Result<(), String> {
 // HOME GPU SERVER (PRIVATE LAN / TAILSCALE OLLAMA & OPENAI-COMPATIBLE)
 // =========================================================================
 
-fn shared_lan_client() -> Result<&'static reqwest::Client, String> {
+pub(crate) fn shared_lan_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
+                .no_proxy()
+                .read_timeout(Duration::from_secs(90))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(6)
                 .tcp_nodelay(true)
@@ -1155,10 +1085,7 @@ pub async fn stream_lan_chat(
         return Err("Select a model on your Home GPU Server in Settings -> Brain & Safety.".to_string());
     }
 
-    let is_fast_turn = request_id.starts_with("orb-voice-")
-        || request_id.starts_with("agent-")
-        || request_id.starts_with("locate-");
-    let max_tokens = if is_fast_turn { 420 } else { 1024 };
+    let max_tokens = local_token_limit(request_id).unwrap_or(1024);
     let img_count = images_base64.as_ref().map(|v| v.len()).unwrap_or(0);
     let img_kb: usize = images_base64
         .as_ref()
@@ -1281,79 +1208,10 @@ pub async fn stream_lan_chat(
         ));
     }
 
-    let mut full_text = String::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    let mut first_chunk_ms: Option<u128> = None;
-
-    loop {
-        let wait_limit = if first_chunk_ms.is_none() {
-            Duration::from_secs(40) // Allow cold load into 24 GB VRAM on very first turn
-        } else {
-            Duration::from_secs(15)
-        };
-        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(_) => {
-                diag::log_line("LAN_AI", &format!("stream TIMEOUT req={} after {}ms", request_id, total_started.elapsed().as_millis()));
-                return Err("Home GPU Server timed out while streaming. Check that the GPU server is awake.".to_string());
-            }
-        };
-        let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
-        byte_buf.extend_from_slice(&chunk);
-
-        while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=newline_idx).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<StreamChunk>(&line) {
-                if let Some(err) = parsed.error {
-                    let _ = app.emit(
-                        "rom://ai-error",
-                        AiErrorEvent {
-                            request_id: request_id.to_string(),
-                            message: err.clone(),
-                        },
-                    );
-                    return Err(err);
-                }
-                let delta = parsed.message.map(|m| m.content).unwrap_or_default();
-                let done = parsed.done.unwrap_or(false);
-                if !delta.is_empty() {
-                    if first_chunk_ms.is_none() {
-                        first_chunk_ms = Some(total_started.elapsed().as_millis());
-                    }
-                    full_text.push_str(&delta);
-                }
-                if !delta.is_empty() || done {
-                    let _ = app.emit(
-                        "rom://ai-chunk",
-                        AiChunkEvent {
-                            request_id: request_id.to_string(),
-                            delta,
-                            done,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    diag::log_line(
-        "LAN_AI",
-        &format!(
-            "stream done req={} model={} first_chunk={}ms total={}ms chars={}",
-            request_id,
-            model,
-            first_chunk_ms.unwrap_or(0),
-            total_started.elapsed().as_millis(),
-            full_text.len()
-        ),
-    );
-    Ok(full_text)
+    Ok(stream::receive(
+        app, resp, Format::Ollama, false, request_id, total_started,
+        tokio::time::Instant::now() + Duration::from_secs(40),
+    ).await?.text)
 }
 
 // Both wire formats must preserve the same recent turns if /api/chat returns 404.
@@ -1432,84 +1290,10 @@ async fn stream_lan_openai_compat(
         return Err(format!("GPU server HTTP {}: {}", code, err.chars().take(180).collect::<String>()));
     }
 
-    let mut full_text = String::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    let mut first_chunk_ms: Option<u128> = None;
-
-    loop {
-        let wait_limit = if first_chunk_ms.is_none() {
-            Duration::from_secs(40)
-        } else {
-            Duration::from_secs(15)
-        };
-        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(_) => {
-                return Err("Home GPU Server timed out while streaming.".to_string());
-            }
-        };
-        let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
-        byte_buf.extend_from_slice(&chunk);
-
-        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            let Some(payload) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let json_str = payload.trim();
-            if json_str.is_empty() || json_str == "[DONE]" {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                if let Some(delta) = v
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|t| t.as_str())
-                {
-                    if !delta.is_empty() {
-                        if first_chunk_ms.is_none() {
-                            first_chunk_ms = Some(total_started.elapsed().as_millis());
-                        }
-                        full_text.push_str(delta);
-                        let _ = app.emit(
-                            "rom://ai-chunk",
-                            AiChunkEvent {
-                                request_id: request_id.to_string(),
-                                delta: delta.to_string(),
-                                done: false,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = app.emit(
-        "rom://ai-chunk",
-        AiChunkEvent {
-            request_id: request_id.to_string(),
-            delta: String::new(),
-            done: true,
-        },
-    );
-    diag::log_line(
-        "LAN_AI",
-        &format!(
-            "openai-compat done req={} model={} first_chunk={}ms total={}ms chars={}",
-            request_id,
-            model,
-            first_chunk_ms.unwrap_or(0),
-            total_started.elapsed().as_millis(),
-            full_text.len()
-        ),
-    );
-    Ok(full_text)
+    Ok(stream::receive(
+        app, resp, Format::OpenAi, false, request_id, total_started,
+        tokio::time::Instant::now() + Duration::from_secs(40),
+    ).await?.text)
 }
 
 /// Streams a JARVIS turn against the LAN/Remote GPU Server with **native structured tool calling**
@@ -1657,156 +1441,20 @@ pub async fn stream_lan_jarvis_turn(
         ));
     }
 
-    let mut full_text = String::new();
-    let mut tool_calls: Vec<crate::jarvis_tools::JarvisToolCall> = Vec::new();
-    let mut byte_buf: Vec<u8> = Vec::new();
-    let mut emitted_text = false;
-    let mut emitted_done = false;
-    let mut stream = resp.bytes_stream();
-    let mut first_chunk_ms: Option<u128> = None;
-
-    loop {
-        let wait_limit = if first_chunk_ms.is_none() {
-            Duration::from_secs(40)
-        } else {
-            Duration::from_secs(15)
-        };
-        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(_) => {
-                return Err("Home GPU Server timed out while streaming.".to_string());
-            }
-        };
-        let chunk = next_item.map_err(|e| format!("LAN stream interrupted ({})", e))?;
-        byte_buf.extend_from_slice(&chunk);
-
-        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<StreamChunk>(&line) {
-                if let Some(err) = parsed.error {
-                    let low_err = err.to_ascii_lowercase();
-                    if enable_tools
-                        && full_text.is_empty()
-                        && (low_err.contains("tool")
-                            || low_err.contains("expected '{'")
-                            || low_err.contains("parse"))
-                    {
-                        diag::log_line(
-                            "LAN_AI",
-                            &format!(
-                                "auto-retry without tools after stream error ({})",
-                                err.chars().take(90).collect::<String>()
-                            ),
-                        );
-                        return Box::pin(stream_lan_jarvis_turn(
-                            app,
-                            base_url,
-                            model_raw,
-                            api_key,
-                            system_prompt,
-                            history,
-                            user_prompt,
-                            cleaned_images,
-                            num_ctx,
-                            allow_actions,
-                            false,
-                            request_id,
-                        ))
-                        .await;
-                    }
-                    return Err(err);
-                }
-                if let Some(msg) = parsed.message {
-                    if let Some(tcs) = msg.tool_calls {
-                        for tc in tcs {
-                            if first_chunk_ms.is_none() {
-                                first_chunk_ms = Some(total_started.elapsed().as_millis());
-                            }
-                            tool_calls.push(crate::jarvis_tools::JarvisToolCall {
-                                name: tc.function.name,
-                                arguments: tc.function.arguments,
-                            });
-                        }
-                    }
-                    if !msg.content.is_empty() {
-                        if first_chunk_ms.is_none() {
-                            first_chunk_ms = Some(total_started.elapsed().as_millis());
-                        }
-                        full_text.push_str(&msg.content);
-                        // Only stream spoken text if no tool call has been emitted
-                        if tool_calls.is_empty() {
-                            emitted_text = true;
-                            let _ = app.emit(
-                                "rom://ai-chunk",
-                                AiChunkEvent {
-                                    request_id: request_id.to_string(),
-                                    delta: msg.content,
-                                    done: false,
-                                },
-                            );
-                        }
-                    }
-                }
-                if parsed.done.unwrap_or(false) && (tool_calls.is_empty() || emitted_text) {
-                    emitted_done = true;
-                    let _ = app.emit(
-                        "rom://ai-chunk",
-                        AiChunkEvent {
-                            request_id: request_id.to_string(),
-                            delta: String::new(),
-                            done: true,
-                        },
-                    );
-                }
-            }
+    let sent_tools = body.get("tools").is_some();
+    match stream::receive(
+        app, resp, Format::Ollama, sent_tools, request_id, total_started,
+        tokio::time::Instant::now() + Duration::from_secs(40),
+    ).await {
+        Err(Failure::RetryWithoutTools) if sent_tools => {
+            diag::log_line("LAN_AI", "auto-retry without tools after stream error");
+            Box::pin(stream_lan_jarvis_turn(
+                app, base_url, model_raw, api_key, system_prompt, history, user_prompt,
+                cleaned_images, num_ctx, allow_actions, false, request_id,
+            )).await
         }
+        result => result.map_err(String::from),
     }
-    if emitted_text && !emitted_done {
-        let _ = app.emit(
-            "rom://ai-chunk",
-            AiChunkEvent {
-                request_id: request_id.to_string(),
-                delta: String::new(),
-                done: true,
-            },
-        );
-    }
-
-    let tool_summary = if let Some(tc) = tool_calls.first() {
-        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_default();
-        let safe_args = crate::policy::redact_sensitive_text(&args_str);
-        format!(
-            " tool={}({})",
-            tc.name,
-            safe_args.chars().take(90).collect::<String>()
-        )
-    } else {
-        String::new()
-    };
-
-    diag::log_line(
-        "LAN_AI",
-        &format!(
-            "jarvis_turn done req={} model={} first={}ms total={}ms chars={} tools={}{}",
-            request_id,
-            model,
-            first_chunk_ms.unwrap_or(0),
-            total_started.elapsed().as_millis(),
-            full_text.len(),
-            tool_calls.len(),
-            tool_summary
-        ),
-    );
-
-    Ok(crate::jarvis_tools::JarvisTurnResponse {
-        text: full_text,
-        tool_calls,
-    })
 }
 
 #[cfg(test)]

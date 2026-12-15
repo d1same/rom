@@ -49,12 +49,13 @@ export async function checkAssistant(loadTsModule) {
     "./assistant/confirmation": actions, "./assistant/screens": screens,
     "./skillPlaybooks": { resolveActiveSkills: async () => "" },
   });
-  const { ControlGuide } = loadTsModule("src/lib/assistant/guidance.ts", {
+  const guidance = loadTsModule("src/lib/assistant/guidance.ts", {
     ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
   });
+  const { ControlGuide } = guidance;
   const { directVoiceReply } = loadTsModule("src/lib/assistant/voiceRoutes.ts", {
     ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
-    "./desktopTiming": timing, "./preferences": preferences, "./screens": screens,
+    "./desktopTiming": timing, "./preferences": preferences, "./screens": screens, "./guidance": guidance,
   });
 
   const gate = new actions.ConfirmationGate((message) => { display = message; });
