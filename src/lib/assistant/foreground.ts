@@ -6,7 +6,9 @@ type Request = "start" | "stop" | "changes" | "read" | "explain";
 
 export function followRequest(raw: string, active: boolean): Request | null {
   const q = raw.toLowerCase().trim().replace(/[’]/g, "'").replace(/\s+/g, " ")
-    .replace(/^(?:(?:hey )?(?:rom|kibo)[, ]+)?(?:(?:can|could|would) you )?(?:please )?/, "").replace(/[.!?]+$/, "");
+    // Local Whisper sometimes joins "my screen" into a single product name.
+    .replace(/\bmy-?(screen|window)\b/g, "my $1")
+    .replace(/^(?:(?:hey )?(?:rom|kibo|keybo)[, ]+)?(?:(?:can|could|would) you )?(?:please )?/, "").replace(/[.!?]+$/, "");
   if (/^(?:start following|follow) (?:my |the |this )?(?:screen|active window|window)(?: for (?:ten|10) minutes)?$/.test(q)) return "start";
   if (/^(?:stop following(?: (?:my |the |this )?(?:screen|window|active window))?|turn off screen follow)$/.test(q)) return "stop";
   if (!active) return null;

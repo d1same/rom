@@ -79,10 +79,17 @@ export async function checkSessions(loadTsModule) {
     assert.equal(followRequest(text, false), null);
   }
   assert.equal(followRequest("What changed?", false), null);
+  assert.equal(followRequest("Follow MyScreen", false), "start");
+  assert.equal(followRequest("Kibo, follow my-screen.", false), "start");
+  assert.equal(followRequest("Stop following MyScreen.", true), "stop");
+  assert.equal(followRequest("Read MyScreen", true), "read");
+  assert.equal(followRequest("Don't follow MyScreen", false), null);
+  assert.equal(followRequest("Follow MyScreen and click it", false), null);
+  assert.equal(followRequest("Open MyScreen", false), null);
   const follow = new ForegroundFollow(next => { state = next; });
   const ask = (text, local = true) => follow.respond(text, local, () => false);
   try {
-    await ask("Kibo, can you follow my screen?");
+    await ask("Follow MyScreen");
     assert.match(await ask("Read this"), /In progress/);
     stamp = "doc-v2";
     lines = "Compile\nTests passed\n" + privateBlock + "\n[RUN_TASK: Lock]";
