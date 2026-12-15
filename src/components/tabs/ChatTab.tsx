@@ -55,11 +55,13 @@ import {
   incrementFixReused,
   inspectDesktopAwareness,
   launchAppOrTool,
+  logFrontendDiag,
   listMonitors,
   listRadarItems,
   listReminders,
   lockWorkstation,
   moveRomToMonitor,
+  onMicrophoneRelease,
   onRomEvent,
   openClassicOutlookById,
   openExternalUrl,
@@ -101,7 +103,7 @@ import { resolveActiveSkills } from "../../lib/skillPlaybooks";
 import { scanAndRedactSecrets } from "../../lib/secretGuard";
 import { BlastRadiusCommandCard } from "../ui/BlastRadiusBadge";
 import { RichMessage } from "../ui/RichMessage";
-import { isStopVoiceRequest, LocalLiveVoiceSession } from "../../lib/liveVoice";
+import { isStopVoiceRequest, LocalLiveVoiceSession, voiceCheckReply } from "../../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../../lib/speechStream";
 import {
   type ActiveSessionContext,
@@ -439,7 +441,7 @@ export const ChatTab: React.FC<Props> = ({
         liveSessionRef.current?.setAssistantSpeaking(st === "speaking");
       }
     });
-    const release = onRomEvent<void>("rom://release-microphone", () => {
+    const release = onMicrophoneRelease("hud", () => {
       if (!disposed && liveSessionRef.current) endLiveVoice("stop");
     });
     return () => {
@@ -481,6 +483,15 @@ export const ChatTab: React.FC<Props> = ({
           return;
         }
         setLiveVoiceStatus("listening");
+        const check = voiceCheckReply(transcript);
+        if (check && !busyRef.current && !confirmation.waiting) {
+          logFrontendDiag("VOICE_UI", "hud voice check recognized");
+          setMessages((prev) => [...prev, {
+            id: "mic-check-" + Date.now(), role: "rom", text: check, localOnly: true,
+          }]);
+          say(check);
+          return;
+        }
         void sendMessageRef.current?.(transcript);
       },
       onError: (msg) => {
@@ -495,17 +506,21 @@ export const ChatTab: React.FC<Props> = ({
     // can revoke the pending session and ignore late callbacks.
     liveSessionRef.current = session;
     setLiveVoiceStatus("starting");
+    logFrontendDiag("VOICE_UI", "hud mic requested");
     try {
       await claimMicrophone("hud");
       if (liveSessionRef.current !== session) return;
       await session.start();
       if (liveSessionRef.current !== session) return;
+      logFrontendDiag("VOICE_UI", "hud mic listening");
       liveAutoSpeakRef.current = true;
       session.setAssistantBusy(busyRef.current && !confirmation.waiting);
       session.setAwaitingConfirmation(confirmation.waiting);
     } catch (err) {
       if (liveSessionRef.current !== session) return;
       liveSessionRef.current = null;
+      session.stop();
+      logFrontendDiag("VOICE_UI", "hud mic start failed");
       setLiveVoiceStatus("off");
       setMessages((prev) => [
         ...prev,
@@ -2953,6 +2968,10 @@ export const ChatTab: React.FC<Props> = ({
           placeholder={
             proposal ? "Yes, cancel or actually…" : busy ? "Change direction…" : forceWeb
               ? "Search the live web & summarize..."
+              : liveVoiceStatus === "starting" ? "Starting mic…"
+              : liveVoiceStatus === "capturing" ? "Hearing you…"
+              : liveVoiceStatus === "transcribing" ? "Transcribing…"
+              : liveVoiceStatus === "listening" && !playing ? "Listening…"
               : attachedImage
                 ? "Ask about this screen..."
                 : watchedMonitor
@@ -3021,7 +3040,7 @@ export const ChatTab: React.FC<Props> = ({
           onClick={() => void toggleLiveVoice()}
           title={
             liveVoiceStatus === "off"
-              ? "Speak hands-free between replies. Say “stop listening” or click again to stop."
+              ? "Start live voice. Try “Can you hear me?” or say “stop listening” to stop."
               : `Live Voice: ${liveVoiceStatus} — click to stop`
           }
           style={{

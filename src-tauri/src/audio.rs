@@ -755,39 +755,39 @@ fn build_whisper_vocab_prompt(app: &AppHandle) -> String {
         .lock()
         .map(|s| (s.known_clients.clone(), s.memory_enabled))
         .unwrap_or_default();
-    let mut terms: Vec<String> = vec![
-        "HaloPSA".into(),
-        "Cordon".into(),
-        "N-able".into(),
-        "Take Control".into(),
-        "IT Glue".into(),
-        "Entra ID".into(),
-        "Intune".into(),
-        "PowerShell".into(),
-        "Active Directory".into(),
-        "BitLocker".into(),
-        "Event Viewer".into(),
-        "RDP".into(),
-        "VLAN".into(),
-        "DHCP".into(),
-        "DNS".into(),
-        "Teams".into(),
-        "Outlook".into(),
+    let hints = if memory_enabled {
+        db::get_speech_vocab_hints()
+    } else {
+        Vec::new()
+    };
+    whisper_vocabulary(&known_clients, &hints)
+}
+
+fn whisper_vocabulary(clients: &[String], learned: &[String]) -> String {
+    // Give the decoder a spoken example of the companion's name without suggesting an approval.
+    const GREETING: &str = "Hello Kibo. ";
+    let mut terms = vec![
+        "Rom", "HaloPSA", "Cordon", "N-able", "Take Control", "IT Glue", "Entra ID", "Intune",
+        "PowerShell", "Active Directory", "BitLocker", "Event Viewer", "RDP", "VLAN", "DHCP",
+        "DNS", "Teams", "Outlook",
     ];
-    for c in known_clients.iter().take(12) {
-        if !c.trim().is_empty() {
-            terms.push(c.trim().to_string());
+    let mut remaining = 420 - GREETING.len() - terms.join(", ").len();
+    for raw in clients.iter().take(12).chain(learned.iter().take(15)) {
+        let term = raw.trim();
+        if term.is_empty()
+            || term.chars().any(char::is_control)
+            || term.eq_ignore_ascii_case("Kibo")
+            || terms.iter().any(|seen| seen.eq_ignore_ascii_case(term))
+        {
+            continue;
+        }
+        let cost = term.chars().count() + 2;
+        if cost <= remaining {
+            terms.push(term);
+            remaining -= cost;
         }
     }
-    if memory_enabled {
-        for m in db::get_speech_vocab_hints().into_iter().take(15) {
-            if !terms.iter().any(|t| t.eq_ignore_ascii_case(&m)) {
-                terms.push(m);
-            }
-        }
-    }
-    let joined = terms.join(", ");
-    joined.chars().take(420).collect()
+    format!("{GREETING}{}", terms.join(", "))
 }
 
 /// Accent-Resilient Local Voice Capture:
@@ -1240,6 +1240,17 @@ mod tests {
         assert_eq!(parse_warm_transcript(r#"{"text":"(noise)"}"#).unwrap(), "");
         assert!(parse_warm_transcript(r#"{"error":"model loading"}"#).is_err());
         assert!(parse_warm_transcript("yes").is_err());
+        assert_eq!(parse_warm_transcript(r#"{"text":" Yes? "}"#).unwrap(), "Yes?");
+    }
+
+    #[test]
+    fn whisper_preserves_names_and_fits_whole_vocabulary_hints() {
+        let clients = [" Kibo ".to_string(), "Contoso".to_string(), "x".repeat(500)];
+        let learned = ["CONTOSO".into(), "Two\nlines".into(), "Málaga".into()];
+        let prompt = whisper_vocabulary(&clients, &learned);
+        assert!(prompt.starts_with("Hello Kibo. Rom, HaloPSA"));
+        assert!(prompt.ends_with("Outlook, Contoso, Málaga"));
+        assert!(prompt.chars().count() <= 420);
     }
 
     #[test]

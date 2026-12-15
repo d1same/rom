@@ -847,10 +847,22 @@ export async function speakTextQueued(text: string): Promise<string> {
   return invoke<string>("speak_text_queued", { text });
 }
 
-// Both webviews can start live voice. Stop the previous listener before opening a new mic.
-export async function claimMicrophone(owner: "hud" | "mascot"): Promise<void> {
+type VoiceWindow = "hud" | "mascot";
+const micReleaseEvent = "rom://release-microphone";
+
+// Tauri delivers even targeted events to unscoped listeners in both webviews.
+// Bind to the peer label and check the destination before releasing a pending mic.
+export async function onMicrophoneRelease(owner: VoiceWindow, release: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<VoiceWindow>(micReleaseEvent, ({ payload }) => {
+    if (payload === owner) release();
+  }, { target: owner });
+}
+
+export async function claimMicrophone(owner: VoiceWindow): Promise<void> {
   if (!isTauriRuntime()) return;
-  await emitTo(owner === "hud" ? "mascot" : "hud", "rom://release-microphone");
+  const peer = owner === "hud" ? "mascot" : "hud";
+  await emitTo(peer, micReleaseEvent, peer);
 }
 
 export async function toggleDirectVoice(): Promise<void> {

@@ -7,6 +7,7 @@
  */
 
 import { checkScreens } from "./screen-regression.mjs";
+import { checkMicrophoneHandoff } from "./microphone-regression.mjs";
 import { checkLiveVoice } from "./voice-regression.mjs";
 import { checkAssistant } from "./assistant-regression.mjs";
 import assert from "node:assert/strict";
@@ -302,6 +303,7 @@ check("Privacy & security gate: zero personal LAN IPs, forbidden copy, or unsafe
 });
 
 for (const [name, test] of [
+  ["Mic startup and handoff between Kibo and Chat", checkMicrophoneHandoff],
   ["Voice capture and playback lifecycle", checkLiveVoice],
   ["Monitor routing, privacy and timed screen watches", checkScreens],
   ["Confirmations, desktop tasks, voice follow-ups and reply preferences", checkAssistant],

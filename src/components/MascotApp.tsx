@@ -29,6 +29,7 @@ import {
   launchAppOrTool,
   loadRecentConversationTurns,
   logFrontendDiag,
+  onMicrophoneRelease,
   onRomEvent,
   openExternalUrl,
   openMailtoDraft,
@@ -49,7 +50,7 @@ import {
   upsertSemanticMemory,
   webSearch,
 } from "../lib/tauriApi";
-import { isStopVoiceRequest, LocalLiveVoiceSession } from "../lib/liveVoice";
+import { isStopVoiceRequest, LocalLiveVoiceSession, voiceCheckReply } from "../lib/liveVoice";
 import { StreamingSpeechBuffer } from "../lib/speechStream";
 import { WindowsSpeechController, type WindowsSpeakPayload } from "../lib/windowsVoice";
 import {
@@ -74,6 +75,7 @@ import { MascotRenderer, type MascotTrick } from "../skins/MascotRenderer";
 
 type DirectVoicePhase =
   | "off"
+  | "starting"
   | "listening"
   | "capturing"
   | "transcribing"
@@ -109,17 +111,18 @@ export const MascotApp: React.FC = () => {
   const clickTalkTimerRef = useRef<number | null>(null);
   const toggleDirectVoiceRef = useRef<() => Promise<void>>(async () => {});
   const stopDirectVoiceRef = useRef<() => void>(() => {});
-  const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
+  const micStartingRef = useRef(false);
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
 
-  const flashNotice = useCallback((msg: string) => {
+  const flashNotice = useCallback((msg: string, duration = 3400) => {
     setVoiceNotice(msg);
     window.setTimeout(() => {
       setVoiceNotice((cur) => (cur === msg ? null : cur));
-    }, 3400);
+    }, duration);
   }, []);
 
   const speakingRef = useRef(false);
@@ -200,7 +203,8 @@ export const MascotApp: React.FC = () => {
           liveSessionRef.current?.setAssistantSpeaking(false);
           setMascotState("idle");
           setVoicePhase("listening");
-          flashNotice(clean);
+          const note = status === "muted_on_call" ? "Muted on call" : "Voice off";
+          flashNotice(voiceCheckReply(safeInput) ? "Heard you · " + note : clean);
           // Do not accept an approval for an inaudible prompt.
           confirmation.cancel();
         });
@@ -253,6 +257,12 @@ export const MascotApp: React.FC = () => {
       let unlistenChunk: (() => void) | null = null;
       let watchdog: number | undefined;
       try {
+        const check = voiceCheckReply(safeInput);
+        if (check) {
+          logFrontendDiag("VOICE_UI", "mascot voice check recognized");
+          speakFinal(check);
+          return;
+        }
         const direct = await directVoiceReply(safeInput, context);
         if (isCancelled()) return;
         if (direct) {
@@ -1010,6 +1020,7 @@ export const MascotApp: React.FC = () => {
 
   const stopDirectVoice = useCallback(() => {
     voiceStartGenRef.current += 1;
+    micStartingRef.current = false;
     cancelAssistantRequests();
     confirmation.cancel();
     watch.stop();
@@ -1031,7 +1042,7 @@ export const MascotApp: React.FC = () => {
 
   const toggleDirectVoice = useCallback(async () => {
     const now = Date.now();
-    if (now - lastToggleAtRef.current < 450) return;
+    if (now - lastToggleAtRef.current < 120) return;
     lastToggleAtRef.current = now;
 
     if (liveSessionRef.current) {
@@ -1040,6 +1051,10 @@ export const MascotApp: React.FC = () => {
     }
 
     const startGen = ++voiceStartGenRef.current;
+    micStartingRef.current = true;
+    setVoicePhase("starting");
+    setVoiceNotice(null);
+    logFrontendDiag("VOICE_UI", "mascot mic requested");
     const session = new LocalLiveVoiceSession({
       onStatusChange: (st) => {
         if (voiceStartGenRef.current !== startGen) return;
@@ -1051,7 +1066,7 @@ export const MascotApp: React.FC = () => {
           setMascotState("thinking");
           void setBackendMascotState("thinking");
         } else if (st === "listening") {
-          if (!replyingRef.current) {
+          if (!replyingRef.current && !micStartingRef.current) {
             speakingRef.current = false;
             setVoicePhase("listening");
             setMascotState("idle");
@@ -1060,6 +1075,7 @@ export const MascotApp: React.FC = () => {
         } else {
           if (liveSessionRef.current === session) {
             liveSessionRef.current = null;
+            micStartingRef.current = false;
             confirmation.cancel();
             watch.stop();
             setWatchResult(null);
@@ -1083,7 +1099,7 @@ export const MascotApp: React.FC = () => {
         if (voiceStartGenRef.current === startGen) void handleDirectUtterance(transcript);
       },
       onError: (msg) => {
-        flashNotice(msg.slice(0, 48));
+        if (voiceStartGenRef.current === startGen) flashNotice(msg, 10_000);
       },
     });
 
@@ -1097,7 +1113,8 @@ export const MascotApp: React.FC = () => {
         session.stop();
         return;
       }
-      liveSessionRef.current = session;
+      micStartingRef.current = false;
+      logFrontendDiag("VOICE_UI", "mascot mic listening");
       setVoicePhase("listening");
       setTrickSignal({ trick: "dance", nonce: Date.now() });
     } catch (err) {
@@ -1105,7 +1122,9 @@ export const MascotApp: React.FC = () => {
       session.stop();
       if (voiceStartGenRef.current === startGen) {
         setVoicePhase("off");
-        flashNotice(err instanceof Error ? err.message.slice(0, 48) : "Mic unavailable");
+        micStartingRef.current = false;
+        logFrontendDiag("VOICE_UI", "mascot mic start failed");
+        flashNotice(err instanceof Error ? err.message : "Mic unavailable. Click to retry.", 10_000);
       }
     }
   }, [confirmation, flashNotice, guide, handleDirectUtterance, stopDirectVoice, watch]);
@@ -1143,7 +1162,7 @@ export const MascotApp: React.FC = () => {
           if (liveSessionRef.current) setVoicePhase("speaking");
         } else {
           setMascotState("idle");
-          if (liveSessionRef.current && !replyingRef.current) setVoicePhase("listening");
+          if (liveSessionRef.current && !micStartingRef.current && !replyingRef.current) setVoicePhase("listening");
         }
       },
       onLevelChange: (lvl) => setAudioLevel(lvl),
@@ -1180,7 +1199,7 @@ export const MascotApp: React.FC = () => {
       setMascotState(st);
       if (st === "speaking" && liveSessionRef.current) {
         setVoicePhase("speaking");
-      } else if (st === "idle" && liveSessionRef.current && !replyingRef.current) {
+      } else if (st === "idle" && liveSessionRef.current && !micStartingRef.current && !replyingRef.current) {
         setVoicePhase("listening");
       }
     });
@@ -1190,9 +1209,9 @@ export const MascotApp: React.FC = () => {
       setTrickSignal({ trick, nonce: Date.now() });
     });
     sub<number>("rom://audio-level", setAudioLevel);
-    sub<void>("rom://release-microphone", () => {
-      if (liveSessionRef.current) stopDirectVoiceRef.current();
-    });
+    void onMicrophoneRelease("mascot", () => {
+      if (!disposed && liveSessionRef.current) stopDirectVoiceRef.current();
+    }).then((off) => { if (disposed) off(); else unlisteners.push(off); });
     sub<boolean>("rom://toggle-direct-voice", () => {
       void toggleDirectVoiceRef.current();
     });
@@ -1210,72 +1229,58 @@ export const MascotApp: React.FC = () => {
     };
   }, []);
 
-  const handleMouseDown = async (e: React.MouseEvent) => {
+  const cancelPendingClick = () => {
+    if (clickTalkTimerRef.current !== null) window.clearTimeout(clickTalkTimerRef.current);
+    clickTalkTimerRef.current = null;
+  };
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    cancelPendingClick();
+    pointerDownRef.current = null;
     if (e.button === 2) {
       e.preventDefault();
-      await toggleQuickMenu();
-      return;
-    }
-    if (e.button !== 0) return;
-
-    await hideQuickMenu();
-    // Ignore the 2nd click of a double-click so Region Snip doesn't also toggle the mic
-    if (e.detail >= 2) {
-      if (clickTalkTimerRef.current !== null) {
-        window.clearTimeout(clickTalkTimerRef.current);
-        clickTalkTimerRef.current = null;
-      }
-      return;
-    }
-    pointerDownRef.current = { x: e.screenX, y: e.screenY, time: Date.now() };
-
-    let moved = false;
-    if (isTauriRuntime()) {
-      const win = getCurrentWindow();
-      const startPos = await win.outerPosition();
-      await win.startDragging();
-      const endPos = await win.outerPosition();
-
-      const dx = Math.abs(endPos.x - startPos.x);
-      const dy = Math.abs(endPos.y - startPos.y);
-      const elapsedMs = Date.now() - (pointerDownRef.current?.time ?? Date.now());
-      if (dx > 4 || dy > 4 || elapsedMs > 320) {
-        moved = true;
-        if (dx > 4 || dy > 4) {
-          await saveMascotPosition();
-        }
-      }
-    }
-
-    if (!moved) {
-      if (clickTalkTimerRef.current !== null) {
-        window.clearTimeout(clickTalkTimerRef.current);
-      }
-      clickTalkTimerRef.current = window.setTimeout(() => {
-        clickTalkTimerRef.current = null;
-        if (settingsRef.current.orbClickToTalk !== false) {
-          void toggleDirectVoice();
-        } else {
-          void toggleHud("chat");
-        }
-      }, 200);
+      void toggleQuickMenu();
+    } else if (e.button === 0 && e.detail < 2) {
+      pointerDownRef.current = { x: e.screenX, y: e.screenY };
+      void hideQuickMenu().catch(() => {});
     }
   };
 
-  const handleDoubleClick = async (e: React.MouseEvent) => {
-    e.preventDefault();
-    if (clickTalkTimerRef.current !== null) {
-      window.clearTimeout(clickTalkTimerRef.current);
-      clickTalkTimerRef.current = null;
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const start = pointerDownRef.current;
+    if (!start || !(e.buttons & 1)) return;
+    if (Math.hypot(e.screenX - start.x, e.screenY - start.y) <= 4) return;
+    pointerDownRef.current = null;
+    // Starting a native drag releases pointer capture. Do it only after movement.
+    if (isTauriRuntime()) {
+      void getCurrentWindow().startDragging()
+        .then(() => saveMascotPosition())
+        .catch(() => flashNotice("Couldn't move Kibo"));
     }
-    await hideQuickMenu();
-    await startRegionSnip("vision");
+  };
+
+  const handleClick = (e: React.MouseEvent) => {
+    if (e.button !== 0 || e.detail > 1 || !pointerDownRef.current) return;
+    pointerDownRef.current = null;
+    cancelPendingClick();
+    clickTalkTimerRef.current = window.setTimeout(() => {
+      clickTalkTimerRef.current = null;
+      if (settingsRef.current.orbClickToTalk !== false) void toggleDirectVoiceRef.current();
+      else void toggleHud("chat");
+    }, 200);
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent) => {
+    e.preventDefault();
+    cancelPendingClick();
+    void startRegionSnip("vision");
   };
 
   const listeningNow = voicePhase === "listening" || voicePhase === "capturing";
   const pillLabel =
     (proposal && listeningNow ? "Yes or no?" : voiceNotice) ??
-    (voicePhase === "listening"
+    (voicePhase === "starting" ? "Starting mic…"
+      : voicePhase === "listening"
       ? watchPhrase ? "Watching" : "Listening…"
       : voicePhase === "capturing"
         ? "Hearing you…"
@@ -1291,10 +1296,12 @@ export const MascotApp: React.FC = () => {
 
   return (
     <div
-      onMouseDown={(e) => void handleMouseDown(e)}
-      onDoubleClick={(e) => void handleDoubleClick(e)}
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onClick={handleClick}
+      onDoubleClick={handleDoubleClick}
       onContextMenu={(e) => e.preventDefault()}
-      title={proposal?.summary ?? (watchPhrase ? "Watching for “" + watchPhrase + "” · Say stop watching" :
+      title={proposal?.summary ?? voiceNotice ?? (watchPhrase ? "Watching for “" + watchPhrase + "” · Say stop watching" :
         settings.orbClickToTalk !== false
           ? "Click: Talk to Rom (sees your mouse & screens) · Right-Click: Menu & Chat · Drag: Move"
           : "Click: Ask Rom · Right-Click: Menu · Drag: Move")
@@ -1329,7 +1336,9 @@ export const MascotApp: React.FC = () => {
             color: "#ece7dc",
             backdropFilter: "blur(8px)",
           }}
-          className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 max-w-[98%] whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-medium tracking-tight shadow-md flex items-center gap-1.5"
+          className={`pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 max-w-[98%] border px-1.5 py-0.5 text-[10px] font-medium tracking-tight shadow-md flex items-center gap-1.5 ${
+            voiceNotice && voicePhase === "off" ? "w-full rounded-lg leading-tight py-1.5" : "rounded-full whitespace-nowrap"
+          }`}
         >
           <span
             style={{
@@ -1342,7 +1351,7 @@ export const MascotApp: React.FC = () => {
               voicePhase !== "off" ? "motion-safe:animate-pulse" : ""
             }`}
           />
-          <span className="truncate">{pillLabel}</span>
+          <span className={voiceNotice && voicePhase === "off" ? "break-words" : "truncate"}>{pillLabel}</span>
         </div>
       )}
     </div>

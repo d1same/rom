@@ -19,6 +19,34 @@ const LONG_SILENCE_END_MS = 1250;
 const MAX_UTTERANCE_MS = 15000;
 const MIN_VOICED_MS = 120;
 const PRE_ROLL_MS = 260;
+const INITIAL_NOISE_FLOOR = 0.0035;
+
+async function withMicDeadline<T>(request: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([request, new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error(message)), ms);
+    })]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function micStartError(error: unknown): Error {
+  if (!(error instanceof Error)) return new Error("Couldn’t start the microphone. Try again.");
+  switch (error.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return new Error("Allow mic access for desktop apps in Windows Settings → Privacy & security → Microphone, then retry.");
+    case "NotFoundError":
+      return new Error("No microphone found. Connect an input device.");
+    case "NotReadableError":
+    case "AbortError":
+      return new Error("Mic unavailable. Check Windows Sound → Input and close other apps using the microphone.");
+    default:
+      return error;
+  }
+}
 
 export interface LiveVoiceCallbacks {
   onUtterance: (transcript: string) => void;
@@ -28,10 +56,18 @@ export interface LiveVoiceCallbacks {
   onError: (message: string) => void;
 }
 
+// Test the live microphone and speaker locally even if the answer provider is offline.
+export function voiceCheckReply(transcript: string): string | null {
+  const text = transcript.trim().replace(/\s+/g, " ");
+  return /^(?:(?:hey|hello)[, ]+)?(?:(?:rom|kibo|keybo)[, .]+)?(?:can you hear me(?: now)?|(?:mic|microphone) (?:test|check))[.!?]*$/i.test(text)
+    ? "I can hear you."
+    : null;
+}
+
 /** Only a standalone spoken request should end the session, including during confirmation. */
 export function isStopVoiceRequest(text: string): boolean {
   const command = text.trim().replace(/[.!?]+$/, "").replace(/\s+/g, " ")
-    .replace(/^(?:hey[, ]+)?rom[, ]+/i, "").replace(/^please[, ]+/i, "")
+    .replace(/^(?:hey[, ]+)?(?:rom|kibo|keybo)[, ]+/i, "").replace(/^please[, ]+/i, "")
     .replace(/[, ]+please$/i, "").trim();
   return /^(?:stop listening|stop (?:live )?voice|turn (?:the )?mic(?:rophone)? off|turn off (?:the )?mic(?:rophone)?|go to sleep)$/i.test(command);
 }
@@ -137,7 +173,9 @@ export class LocalLiveVoiceSession {
   private playbackRevision = 0;
   private nextPlaybackCheckMs = 0;
   private speakingEndedAtMs = -Infinity;
-  private noiseFloor = 0.008;
+  private noiseFloor = INITIAL_NOISE_FLOOR;
+  private quietMic = false;
+  private inputCheck: number | undefined;
   private speechActive = false;
   private elapsedMs = 0;
   private voicedMs = 0;
@@ -161,6 +199,7 @@ export class LocalLiveVoiceSession {
     this.voicedMs = 0;
     this.silentMs = 0;
     this.quietMs = 0;
+    this.quietMic = false;
   }
 
   private invalidateTurn(): void {
@@ -233,13 +272,23 @@ export class LocalLiveVoiceSession {
     }
 
     const generation = ++this.generation;
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const request = navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
       },
     });
+    let stream: MediaStream;
+    try {
+      stream = await withMicDeadline(request, 20000, "Mic request timed out. Allow access and retry.");
+    } catch (err) {
+      // A permission prompt can resolve after the user has already started over.
+      void request.then((late) => late.getTracks().forEach((t) => t.stop())).catch(() => {});
+      if (generation !== this.generation) return;
+      logFrontendDiag("VOICE_UI", "Microphone request failed: " + (err instanceof Error ? err.name : "unknown"));
+      throw micStartError(err);
+    }
     if (generation !== this.generation) {
       stream.getTracks().forEach((track) => track.stop());
       return;
@@ -259,7 +308,7 @@ export class LocalLiveVoiceSession {
       ctx = new AudioContext();
       this.ctx = ctx;
       if (ctx.state === "suspended") {
-        await ctx.resume();
+        await withMicDeadline(ctx.resume(), 4000, "Audio paused. Click the mic again to retry.");
         if (generation !== this.generation) return;
       }
       if (ctx.state !== "running" || !stream.getAudioTracks().some((t) => t.readyState === "live")) {
@@ -282,13 +331,26 @@ export class LocalLiveVoiceSession {
     }
 
     this.running = true;
-    this.noiseFloor = 0.008;
+    this.noiseFloor = INITIAL_NOISE_FLOOR;
     this.resetCapture();
     if (!this.assistantBusy) this.cb.onStatusChange("listening");
     void this.checkPlayback();
 
+    // A live track and a running AudioContext do not guarantee frame delivery.
+    this.inputCheck = window.setTimeout(() => {
+      if (generation !== this.generation) return;
+      logFrontendDiag("VOICE_UI", "Microphone has no input frames");
+      this.cb.onError("No mic audio. Unmute or check Windows Sound → Input, then retry.");
+      this.stop();
+    }, 5000);
     proc.onaudioprocess = (ev) => {
       if (!this.running || generation !== this.generation) return;
+      if (this.inputCheck !== undefined) {
+        if (!stream.getAudioTracks().some((track) => !track.muted && track.enabled !== false)) return;
+        window.clearTimeout(this.inputCheck);
+        this.inputCheck = undefined;
+        logFrontendDiag("VOICE_UI", "Microphone input active, rate=" + ctx.sampleRate);
+      }
       const now = performance.now();
       if (this.assistantSpeaking && (!this.assistantBusy || this.cb.onInterruption) && now >= this.nextPlaybackCheckMs) {
         this.nextPlaybackCheckMs = now + PLAYBACK_CHECK_MS;
@@ -312,7 +374,7 @@ export class LocalLiveVoiceSession {
       let sumSq = 0;
       for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i];
       const rms = Math.sqrt(sumSq / copy.length);
-      const normLevel = rms < 0.008 ? 0 : Math.min(1, rms * 6.5);
+      const normLevel = rms < 0.005 ? 0 : Math.min(1, rms * 8);
 
       // Only emit over Tauri IPC when amplitude meaningfully changes (stops silent IPC flood!)
       if (
@@ -331,12 +393,15 @@ export class LocalLiveVoiceSession {
         this.noiseFloor = this.noiseFloor * 0.96 + rms * 0.04;
       }
 
-      const startThresh = Math.max(0.022, Math.min(0.055, this.noiseFloor * 2.5));
-      const keepThresh = Math.max(0.012, Math.min(0.032, this.noiseFloor * 1.55));
+      // A low-gain headset may never reach 0.022 RMS. Keep the higher
+      // endpoint threshold for normal voices so desk noise cannot prolong them.
+      const startThresh = Math.max(0.007, Math.min(0.055, this.noiseFloor * 2.5));
+      const keepThresh = Math.max(this.quietMic ? 0.004 : 0.012, Math.min(0.032, this.noiseFloor * 1.55));
 
       if (!this.speechActive) {
         if (rms >= startThresh) {
           this.speechActive = true;
+          this.quietMic = rms < 0.022;
           this.elapsedMs = frameMs;
           this.voicedMs = frameMs;
           this.chunks = [...this.preRoll, copy];
@@ -350,6 +415,7 @@ export class LocalLiveVoiceSession {
       } else {
         this.chunks.push(copy);
         this.elapsedMs += frameMs;
+        if (rms >= 0.022) this.quietMic = false;
         if (rms >= keepThresh) {
           this.silentMs = 0;
           this.quietMs = 0;
@@ -406,7 +472,11 @@ export class LocalLiveVoiceSession {
         "VOICE_UI",
         `transcribe returned in ${Math.round(performance.now() - sttStart)}ms chars=${text.length}`
       );
-      if (!current() || text.length < 2 || this.assistantSpeaking) return;
+      if (!current() || this.assistantSpeaking) return;
+      if (text.length < 2) {
+        if (!interrupting) this.cb.onError("I couldn’t make that out. Please try again.");
+        return;
+      }
       if (interrupting) {
         const key = text.toLowerCase().replace(/[.!?,]+$/, "").replace(/\s+/g, " ");
         const at = performance.now();
@@ -444,35 +514,17 @@ export class LocalLiveVoiceSession {
     this.speakingEndedAtMs = -Infinity;
     this.running = false;
     this.invalidateTurn();
-    try {
-      this.sourceNode?.disconnect();
-    } catch {
-      // ignore
+    window.clearTimeout(this.inputCheck);
+    this.inputCheck = undefined;
+    if (this.processor) this.processor.onaudioprocess = null;
+    this.stream?.getTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
+    for (const node of [this.sourceNode, this.processor, this.silentGain]) {
+      try { node?.disconnect(); } catch { /* The context may have already closed. */ }
     }
-    try {
-      if (this.processor) this.processor.onaudioprocess = null;
-      this.processor?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.silentGain?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      void this.ctx?.close().catch(() => {});
-    } catch {
-      // ignore
-    }
-    try {
-      this.stream?.getTracks().forEach((t) => {
-        t.onended = null;
-        t.stop();
-      });
-    } catch {
-      // ignore
-    }
+    void this.ctx?.close().catch(() => {});
     this.sourceNode = null;
     this.processor = null;
     this.silentGain = null;

@@ -13,6 +13,7 @@ export async function checkLiveVoice(loadTsModule) {
   let processor;
   let track;
   let suspended = false;
+  let resumeAudio = async () => { throw new Error("Audio access blocked"); };
   let playing = false;
   let transcription = async () => "Yes";
   const clips = [];
@@ -21,6 +22,16 @@ export async function checkLiveVoice(loadTsModule) {
   const transcripts = [];
   const errors = [];
   const queue = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  const expireAfter = (ms) => {
+    for (const [id, timer] of timers) {
+      if (timer.delay <= ms) {
+        timers.delete(id);
+        timer.fn();
+      }
+    }
+  };
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const mediaDevices = {
     async getUserMedia() {
@@ -40,7 +51,7 @@ export async function checkLiveVoice(loadTsModule) {
       return processor;
     }
     async close() { this.state = "closed"; }
-    async resume() { throw new Error("Audio access blocked"); }
+    async resume() { await resumeAudio(); this.state = "running"; }
   }
   const feed = (duration, volume = 0) => {
     const frame = new Float32Array(processor.frameSize);
@@ -72,6 +83,12 @@ export async function checkLiveVoice(loadTsModule) {
     install("SpeechSynthesisUtterance", class {});
     install("window", {
       btoa,
+      setTimeout: (fn, delay) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id) => { timers.delete(id); },
       setInterval: () => 1,
       clearInterval: () => {},
       speechSynthesis: {
@@ -82,7 +99,12 @@ export async function checkLiveVoice(loadTsModule) {
         pending: false,
       },
     });
-    const { LocalLiveVoiceSession, isStopVoiceRequest } = loadTsModule("src/lib/liveVoice.ts", { "./tauriApi": bridge });
+    const { LocalLiveVoiceSession, isStopVoiceRequest, voiceCheckReply } = loadTsModule("src/lib/liveVoice.ts", { "./tauriApi": bridge });
+    assert.equal(voiceCheckReply("Hey Kibo, can you hear me?"), "I can hear you.");
+    assert.equal(voiceCheckReply("Can you hear me?"), "I can hear you.");
+    assert.equal(voiceCheckReply("Can you hear me and open a file?"), null);
+    assert.equal(voiceCheckReply("Type can you hear me"), null);
+    assert.ok(isStopVoiceRequest("Hey Kibo, stop listening."));
     assert.ok(isStopVoiceRequest("Hey, Rom, please stop listening."));
     assert.ok(isStopVoiceRequest("Turn the mic off, please!"));
     assert.ok(!isStopVoiceRequest("Don't stop listening."));
@@ -277,6 +299,56 @@ export async function checkLiveVoice(loadTsModule) {
     await assert.rejects(session.start(), /Audio access blocked/);
     assert.equal(track.readyState, "ended", "audio initialization failure must release the microphone");
     assert.equal(states.at(-1), "off");
+
+    resumeAudio = () => new Promise(() => {});
+    const blocked = session.start();
+    await settle();
+    expireAfter(5000);
+    await assert.rejects(blocked, /audio paused/i);
+    assert.equal(track.readyState, "ended", "a suspended WebView must not keep the input open indefinitely");
+    suspended = false;
+    const grant = mediaDevices.getUserMedia;
+    mediaDevices.getUserMedia = async () => { throw new DOMException("Denied", "NotAllowedError"); };
+    await assert.rejects(session.start(), /Allow mic access for desktop apps/i);
+    let approve;
+    mediaDevices.getUserMedia = () => new Promise((resolve) => { approve = resolve; });
+    const unanswered = session.start();
+    expireAfter(21000);
+    await assert.rejects(unanswered, /mic request timed out/i);
+    approve(await grant());
+    await settle();
+    assert.equal(track.readyState, "ended", "a permission grant after timeout cannot reopen the mic");
+    mediaDevices.getUserMedia = grant;
+
+    await session.start();
+    expireAfter(5500);
+    assert.equal(track.readyState, "ended", "a track without Web Audio callbacks must release the device");
+    assert.equal(states.at(-1), "off");
+    assert.match(errors.at(-1), /no mic audio/i);
+    await session.start();
+    track.muted = true;
+    feed(600, 0.12);
+    track.muted = false;
+    feed(800, 0.002);
+    expireAfter(5500);
+    assert.equal(track.readyState, "live", "a temporarily muted input should recover when frames start");
+    const quietStart = clips.length;
+    transcription = async () => "Open my calendar.";
+    feed(350, 0.017);
+    feed(120, 0.003);
+    feed(450, 0.012);
+    feed(1200, 0.002);
+    await settle();
+    assert.equal(clips.length, quietStart + 1, "low-gain speech should reach STT without splitting syllables");
+    assert.equal(transcripts.at(-1), "Open my calendar.");
+    transcription = async () => "";
+    feed(320, 0.016);
+    feed(1200);
+    await settle();
+    assert.match(errors.at(-1), /please try again/i, "a blank STT result should give feedback");
+    assert.equal(states.at(-1), "listening");
+    session.stop();
+    assert.equal(timers.size, 0, "no microphone deadlines should survive stop");
 
     const { WindowsSpeechController } = loadTsModule("src/lib/windowsVoice.ts", { "./tauriApi": bridge });
     const changes = [];
