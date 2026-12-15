@@ -5,7 +5,7 @@ import {
   openExternalUrl, toggleHud,
 } from "../tauriApi";
 import {
-  type ActiveSessionContext, analyzeUserQuery, detectDesktopCommand, detectMultiStepTask,
+  type ActiveSessionContext, analyzeUserQuery, DESKTOP_ACTIONS_OFF, desktopRequestText, detectDesktopCommand, detectMultiStepTask,
   detectScreenFollowUpHint, formatCurrentLocalDateTime, formatDesktopAwarenessContext,
   parseDirectSiteSearch, parseDirectSwitchIntent,
   parseDirectWebAppIntent, readDisplays, runDesktopAgentTask, selectAwarenessImages,
@@ -69,9 +69,23 @@ export async function appQuestion(text: string, controls: TaskControls): Promise
   return null;
 }
 
-export async function directVoiceReply(text: string, context: VoiceContext): Promise<VoiceReply | null> {
+export async function directVoiceReply(raw: string, context: VoiceContext): Promise<VoiceReply | null> {
   const { controls, session, settings, progress, alertCount } = context;
   const cancelled = { text: "Cancelled.", transient: true };
+  const text = desktopRequestText(raw);
+  const command = detectDesktopCommand(text);
+  // Resolve explicit input first. A typed message can itself mention an app,
+  // an inbox or a web search without asking for any of those actions.
+  if (command) {
+    if (command.kind !== "visual_highlight" && !settings.allowActions) return result(DESKTOP_ACTIONS_OFF);
+    if (command.kind === "direct_action") {
+      await performAction(command.req, controls);
+      return result("Done.");
+    }
+    if (detectMultiStepTask(text)) return runVoiceTask(text, context);
+    progress("Looking…");
+    return result(await context.guide.pointOrAct(command, controls, settings.allowActions));
+  }
   const watch = parseWatch(text);
   if (watch) return { text: context.watch.handle(watch), transient: true };
   const preference = parseStylePreference(text);
@@ -109,8 +123,7 @@ export async function directVoiceReply(text: string, context: VoiceContext): Pro
   if (installed) return installed;
   if (controls.isCancelled()) return cancelled;
 
-  const command = detectDesktopCommand(text);
-  const webApp = command ? null : parseDirectWebAppIntent(text);
+  const webApp = parseDirectWebAppIntent(text);
   if (webApp) {
     const before = webApp.shouldInspect ? await desktopReadiness() : null;
     if (controls.isCancelled()) return cancelled;
@@ -158,20 +171,6 @@ export async function directVoiceReply(text: string, context: VoiceContext): Pro
   }
 
   if (detectMultiStepTask(text)) return runVoiceTask(text, context);
-  const cmd = command;
-  if (cmd) {
-    if (cmd.kind !== "visual_highlight" && !settings.allowActions) {
-      return result("Desktop actions are off. Enable click, type and scroll in Brain and Safety.");
-    }
-    if (cmd.kind === "direct_action") {
-      await performAction(cmd.req, controls);
-    } else {
-      progress("Looking…");
-      return result(await context.guide.pointOrAct(cmd, controls, settings.allowActions));
-    }
-    return result("Done.");
-  }
-
   const { wantsOpenApp } = analyzeUserQuery(text);
   if (wantsOpenApp) {
     const opened = await launchAppOrTool(wantsOpenApp).catch(() => null);

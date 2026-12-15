@@ -1,18 +1,11 @@
 use super::{validate_action_policy, AppHandle, AppState, DesktopActionRequest, Manager};
 use serde::Serialize;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetPreview {
     pub app_name: String,
     pub token: String,
-}
-
-fn window_token(handle: usize, app: &str, title: &str, rect: [i32; 4]) -> String {
-    let mut hash = DefaultHasher::new();
-    (handle, app, title, rect).hash(&mut hash);
-    format!("{:016x}", hash.finish())
 }
 
 #[cfg(target_os = "windows")]
@@ -97,8 +90,7 @@ pub(super) fn checked_target(
     app: &AppHandle,
     req: &DesktopActionRequest,
 ) -> Result<(windows::Win32::Foundation::HWND, TargetPreview), String> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use crate::awareness::binding::WindowBinding;
     let enabled = app
         .state::<AppState>()
         .settings
@@ -109,15 +101,9 @@ pub(super) fn checked_target(
     let (app_name, title) =
         read_root_window_identity(hwnd).ok_or("Could not identify the target.")?;
     validate_action_policy(enabled, req, &app_name, &title)?;
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|_| "The target is no longer available.")?;
-    let token = window_token(
-        hwnd.0 as usize,
-        &app_name,
-        &title,
-        [rect.left, rect.top, rect.right, rect.bottom],
-    );
-    let token = format!("{}-{token}", crate::session::revision());
+    let token = WindowBinding::read(hwnd, &app_name, &title)
+        .ok_or("The target is no longer available.")?
+        .token;
     Ok((hwnd, TargetPreview { app_name, token }))
 }
 
@@ -131,21 +117,4 @@ pub fn preview(app: &AppHandle, req: &DesktopActionRequest) -> Result<TargetPrev
         let _ = (app, req);
         Err("Desktop automation requires Windows.".into())
     }
-}
-
-#[test]
-fn confirmation_tracks_window_title_position_and_identity() {
-    let original = window_token(1, "notes", "Draft", [0, 0, 800, 600]);
-    assert_ne!(
-        original,
-        window_token(2, "notes", "Draft", [0, 0, 800, 600])
-    );
-    assert_ne!(
-        original,
-        window_token(1, "notes", "Other", [0, 0, 800, 600])
-    );
-    assert_ne!(
-        original,
-        window_token(1, "notes", "Draft", [5, 0, 805, 600])
-    );
 }

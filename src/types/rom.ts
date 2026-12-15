@@ -626,6 +626,7 @@ export interface DesktopAwareness {
   openWindows: OpenWindowSummary[];
   monitors: MonitorInfo[];
   inspectedLabel: string;
+  windowToken?: string | null;
   inspectedRect: [number, number, number, number] | null;
   privacyBlocked: boolean;
   pointerOcrText: string;

@@ -56,7 +56,7 @@ export class ConfirmationGate {
 // Busy speech can stop work or explicitly replace a request. Ambient conversation
 // and approval words must never be passed to the regular command router here.
 export function parseInterruption(raw: string): { kind: "stop" } | { kind: "replace"; text: string } | null {
-  const text = raw.trim().replace(/^(?:hey[, ]+)?rom[, ]+/i, "").replace(/\s+/g, " ");
+  const text = raw.trim().replace(/^(?:hey[, ]+)?(?:rom|kibo)[, ]+/i, "").replace(/\s+/g, " ");
   if (/^(?:please )?(?:stop|cancel|never mind|nevermind|hold on|wait)(?: (?:that|it|this|the task|the current task))?(?:,? please)?[.!]*$/i.test(text)) {
     return { kind: "stop" };
   }
@@ -104,12 +104,16 @@ export async function performAction(
   req: DesktopActionRequest,
   controls: TaskControls,
   beforeInput?: () => Promise<void>,
+  expectedWindowToken?: string | null,
 ): Promise<DesktopActionResult> {
   if (controls.isCancelled()) throw new Error("Stopped.");
   const summary = describeAction(req);
   if (scanAndRedactSecrets(summary).detected || /\[REDACTED/i.test(summary)) throw new Error("Please enter sensitive information yourself.");
   const target = await previewDesktopAction(req);
   if (controls.isCancelled()) throw new Error("Stopped.");
+  if (expectedWindowToken && target.token !== expectedWindowToken) {
+    throw new Error("The target window changed. Please select the control again.");
+  }
   if (requiresApproval(req, controls.askBeforeAction)) {
     if (!await controls.confirm(summary + " in " + target.appName.replace(/\.exe$/i, ""))) {
       throw new Error("Cancelled.");

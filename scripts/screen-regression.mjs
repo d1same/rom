@@ -32,7 +32,7 @@ async function checkPointerGuidance(loadTsModule, screens, guard) {
       return structuredClone(current);
     },
     showScreenOverlay: async (overlay) => rings.push(overlay.items[0]),
-    askOllamaStream: async (request) => { model.push(request); return decision; },
+    askOllamaStream: async (request) => { model.push(request); if (decision instanceof Error) throw decision; return decision; },
     previewDesktopAction: async () => ({ appName: "Mail", token: "mail-1" }),
     executeDesktopAction: async (req) => { inputs.push(req); return { ok: true, message: "Worked" }; },
   };
@@ -40,6 +40,7 @@ async function checkPointerGuidance(loadTsModule, screens, guard) {
   const gate = loadTsModule("src/lib/assistant/confirmation.ts", deps);
   const brain = loadTsModule("src/lib/jarvisBrain.ts", {
     "./tauriApi": api, "./secretGuard": guard, "./assistant/screens": screens,
+    "./assistant/controlMatch": loadTsModule("src/lib/assistant/controlMatch.ts"),
     "./assistant/confirmation": gate,
     "./assistant/desktopTiming": loadTsModule("src/lib/assistant/desktopTiming.ts", deps),
     "./skillPlaybooks": { resolveActiveSkills: async () => "" },
@@ -130,6 +131,65 @@ async function checkPointerGuidance(loadTsModule, screens, guard) {
   assert.equal(bottom.absX, 1919);
   assert.equal(bottom.absY, 1079);
   assert.deepEqual(brain.desktopInputPoint(screens.screenPoint(wide, 0, 1)), { x: 0.5, y: 481 / 1560 });
+
+  // Use real command parsing, the action gate and fresh windows. Never pass an
+  // ambiguous match or a stale selection to either the model or the desktop.
+  const bound = { ...frame, windowToken: "mail-1", screenImageBase64: "window" };
+  const search = { ...mark, name: "Search", role: "Edit" };
+  current = { ...bound, uiElements: [search, { ...mark, id: 2, name: "Search", absX: -1600 }] };
+  controls.askBeforeAction = false;
+  const prompts = model.length;
+  const before = confirmations.length;
+  onConfirm = () => { current = { ...current, cursorOnRom: true, inspectedLabel: "Mail" }; return true; };
+  assert.equal(await act("Hey Kibo, click the search box."), "Worked");
+  assert.equal(confirmations.length, before + 1, "field aliases always need approval");
+  assert.equal(calls.at(-1), "__controls__:mail-1");
+  assert.equal(inputs.at(-1).x, search.absX);
+  assert.equal(await act("click Search button"), "Worked");
+  assert.equal(inputs.at(-1).x, -1600);
+  assert.equal(await act("click the Search text field and type hello there"), "Worked");
+  assert.equal(inputs.at(-1).kind, "click_and_type");
+  assert.equal(inputs.at(-1).text, "hello there");
+  assert.equal(inputs.at(-1).pressEnter, false);
+  current = { ...bound, uiElements: [{ ...mark, name: "Reply… (Ctrl+R)", role: "MenuItem" }] };
+  assert.equal(await act('Click "Reply" menu item'), "Worked");
+  assert.match(confirmations.at(-1), /Ctrl\+R/);
+  current = { ...bound, uiElements: [{ ...mark, id: 2, absX: -1550 }, mark] };
+  const inputCount = inputs.length;
+  assert.match(await act("Click Reply"), /2 matching controls.*second/);
+  assert.match(await act("Click third Reply"), /position/);
+  assert.equal(inputs.length, inputCount);
+  assert.equal(await act("Click the second Reply button"), "Worked");
+  assert.equal(inputs.at(-1).x, -1550);
+  assert.match(confirmations.at(-1), /Reply \(2 of 2\)/);
+  onConfirm = () => { current.uiElements.push({ ...mark, id: 3, absX: -1700 }); return true; };
+  await assert.rejects(act("Click second Reply"), /moved or changed/);
+  current = { ...bound, windowToken: "different-window" };
+  await assert.rejects(act("Click Reply"), /target window changed/);
+  controls.askBeforeAction = true;
+  current = bound;
+  onConfirm = () => { current = { ...bound, windowToken: "other-mail" }; return true; };
+  await assert.rejects(act("Click Reply"), /moved or changed/);
+  current = bound;
+  assert.match(await act("Highlight Reply"), /click it/);
+  current = { ...bound, windowToken: "other-mail" };
+  assert.match(await act("Click it"), /changed/);
+  assert.equal(calls.at(-1), "__controls__:mail-1");
+  current = { ...bound, uiElements: [{ ...mark, name: "[REDACTED]" }] };
+  assert.match(await act("Click [REDACTED]"), /couldn’t find/);
+  assert.equal(model.length, prompts);
+  current = { ...bound, uiElements: [{ ...mark, name: "Send later" }], screenImageBase64: null };
+  assert.match(await act("Click Send"), /full name/);
+  assert.equal(inputs.length, inputCount + 1);
+  current = { ...bound, uiElements: [] };
+  decision = new Error("This local model has no vision encoder.");
+  assert.match(await act("Click Reply"), /full name.*click here/);
+  decision = 'Maybe {"found":true,"x":0.2,"y":0.5}';
+  assert.match(await act("Click Reply"), /couldn’t find/);
+  assert.equal(inputs.length, inputCount + 1);
+  const inspected = calls.length;
+  assert.match(await guide.pointOrAct(brain.detectDesktopCommand("Click Reply"), controls, false), /Desktop actions are off/);
+  assert.equal(calls.length, inspected);
 }
 
 export async function checkScreens(loadTsModule) {

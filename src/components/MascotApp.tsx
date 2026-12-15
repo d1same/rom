@@ -57,6 +57,7 @@ import { WindowsSpeechController, type WindowsSpeakPayload } from "../lib/window
 import {
   type ActiveSessionContext,
   analyzeUserQuery,
+  desktopRequestText,
   buildJarvisVoiceSystemPrompt,
   detectScreenFollowUpHint,
   extractRunTaskDirective,
@@ -182,8 +183,9 @@ export const MascotApp: React.FC = () => {
         }
         cleaned = change.text;
       }
-      if (!isGuidedClick(cleaned)) guide.reset();
-      if ((isApproval(cleaned) && !isGuidedClick(cleaned)) || /^(?:no|nope|cancel|stop|never mind)[.!?]*$/i.test(cleaned)) {
+      const request = desktopRequestText(cleaned);
+      if (!isGuidedClick(request)) guide.reset();
+      if ((isApproval(request) && !isGuidedClick(request)) || /^(?:no|nope|cancel|stop|never mind)[.!?]*$/i.test(cleaned)) {
         flashNotice("Nothing pending");
         return;
       }

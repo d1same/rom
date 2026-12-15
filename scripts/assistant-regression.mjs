@@ -9,6 +9,7 @@ export async function checkAssistant(loadTsModule) {
   const memories = new Map();
   const opened = [];
   const overlays = [];
+  let inspections = 0;
   const snapshot = {
     inspectedLabel: "Editor", inspectedRect: [-1920, 0, 1920, 1080],
     screenImageBase64: "fixture", monitors: [], openWindows: [],
@@ -31,7 +32,7 @@ export async function checkAssistant(loadTsModule) {
       opened.push(target);
       return { launched: true, target, message: "Opened " + target };
     },
-    inspectDesktopAwareness: async () => snapshot,
+    inspectDesktopAwareness: async () => { inspections++; return snapshot; },
     askOllamaStream: async (request) => {
       prompts.push(request);
       return decision;
@@ -44,6 +45,7 @@ export async function checkAssistant(loadTsModule) {
   const preferences = loadTsModule("src/lib/assistant/preferences.ts", dependencies);
   const timing = loadTsModule("src/lib/assistant/desktopTiming.ts", dependencies);
   const brain = loadTsModule("src/lib/jarvisBrain.ts", {
+    "./assistant/controlMatch": loadTsModule("src/lib/assistant/controlMatch.ts"),
     "./tauriApi": api, "./secretGuard": guard,
     "./assistant/desktopTiming": timing,
     "./assistant/confirmation": actions, "./assistant/screens": screens,
@@ -205,7 +207,7 @@ export async function checkAssistant(loadTsModule) {
   await highlight();
   snapshot.uiElements.push({ ...mark, id: 2, absX: -1400 });
   assert.match((await clickIt()).text, /changed/);
-  assert.match((await highlight()).text, /single matching/);
+  assert.match((await highlight()).text, /2 matching controls/i);
   assert.equal(prompts.length, previousPrompts);
   assert.equal(inputs.length, 3);
   snapshot.uiElements.pop();
@@ -224,6 +226,55 @@ export async function checkAssistant(loadTsModule) {
   snapshot.privacyBlocked = true;
   assert.match((await highlight()).text, /privacy/);
   assert.equal(inputs.length, 3);
+
+  // Addressing Kibo must lead to the same preview, target and confirmation as
+  // the bare command. Other requests should never trigger an embedded command.
+  snapshot.privacyBlocked = false;
+  controls.askBeforeAction = true;
+  for (const text of [
+    "Hey Kibo, don't click Reply", "Rom, how do I click Reply?",
+    "Hey Rom, can you explain how to open Gmail?",
+    "Please draft a message saying can you click Reply",
+    "Hey Kibo, don't open Gmail and click Compose",
+    "Could you write a reply asking them to open Gmail?",
+  ]) {
+    assert.equal(brain.detectDesktopCommand(text), null, text);
+    assert.equal(brain.detectMultiStepTask(text), false, text);
+    assert.equal(brain.parseDirectSwitchIntent(text), null, text);
+    assert.equal(brain.parseDirectWebAppIntent(text), null, text);
+    assert.equal(brain.analyzeUserQuery(text).wantsOpenApp, null, text);
+  }
+  const compound = "Hey Kibo, could you please open Gmail and click Compose?";
+  assert.equal(brain.parseDirectWebAppIntent(compound), null);
+  assert.equal(brain.detectMultiStepTask(compound), true);
+  assert.equal(brain.parseDirectWebAppIntent("Hey Kibo, please open Gmail.")?.tabHint, "gmail");
+  assert.equal(brain.parseDirectSwitchIntent("Hey, Rom, can you switch to Outlook?"), "Outlook");
+  assert.equal(brain.detectDesktopCommand("Kibo, click Reply and type “Yes, please!”")?.thenType, "Yes, please!");
+  assert.equal((await directVoiceReply("Hey Kibo, can you open Notes?", context)).text, "Opened Notes");
+  assert.equal(opened.at(-1), "Notes");
+  const off = { ...context, settings: { allowActions: false } };
+  const beforeLookup = inspections;
+  for (const text of ["Hey Rom, scroll down.", "Hey Kibo, click on Reply.", "Please type hello"]) {
+    assert.match((await directVoiceReply(text, off)).text, /desktop actions are off.*brain & safety/i);
+  }
+  assert.equal(inspections, beforeLookup, "disabled clicks must not read or locate a target");
+  assert.match((await directVoiceReply("Hey Kibo, point to Reply.", off)).text, /highlighted Reply/);
+  assert.equal(inputs.length, 3);
+  approve = false;
+  await assert.rejects(directVoiceReply("Hey Kibo, click on Reply.", context), /Cancelled/);
+  assert.match(summaries.at(-1), /click Reply in Notes/i);
+  assert.equal(inputs.length, 3);
+  approve = true;
+  await directVoiceReply("Hey Rom, please scroll down.", context);
+  assert.equal(inputs.at(-1).action.scrollDelta, -480);
+  await directVoiceReply("Hey Kibo, click at 50%, 25%.", context);
+  assert.deepEqual(inputs.at(-1).action, { kind: "click", x: 0.5, y: 0.25 });
+  const speechPayload = "Open Gmail and check notifications,  please";
+  await directVoiceReply("Hey Kibo, please type " + speechPayload, context);
+  assert.equal(inputs.at(-1).action.text, speechPayload);
+  assert.equal(inputs.at(-1).action.kind, "type_text");
+  assert.equal(inputs.length, 6);
+  assert.equal(actions.isApproval("Hey Kibo, yes, but wait"), false);
 
   const settings = { memoryEnabled: true, memoryAutoLearn: false };
   const short = preferences.parseStylePreference("I prefer short answers.");

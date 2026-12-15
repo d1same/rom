@@ -209,6 +209,7 @@ pub fn collect_window_ui_elements(
     rw: i32,
     rh: i32,
     app_hint: Option<&str>,
+    selected_window: Option<usize>,
 ) -> Vec<UiElementMark> {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, POINT};
@@ -232,20 +233,28 @@ pub fn collect_window_ui_elements(
         let must_uninit = co_hr.is_ok();
 
         let result = (|| -> Vec<UiElementMark> {
-            let probe_pts = [
-                POINT { x: rx + rw / 2, y: ry + rh / 2 },
-                POINT { x: rx + rw / 2, y: ry + (rh / 3).max(160) },
-                POINT { x: rx + (rw / 4).max(40), y: ry + rh / 2 },
-            ];
-            let mut root_hwnd = HWND::default();
-            for pt in probe_pts {
+            let root_at = |pt: POINT| {
                 let raw = WindowFromPoint(pt);
-                if !raw.0.is_null() {
-                    let anc = GetAncestor(raw, GA_ROOT);
-                    root_hwnd = if anc.0.is_null() { raw } else { anc };
-                    break;
+                if raw.0.is_null() {
+                    return HWND::default();
                 }
-            }
+                GetAncestor(raw, GA_ROOT)
+            };
+            // A floating HUD can cover the center probe. Enumerate the selected
+            // window directly and check visibility at each control's actual center.
+            let root_hwnd = if let Some(handle) = selected_window {
+                HWND(handle as *mut _)
+            } else {
+                [
+                    POINT { x: rx + rw / 2, y: ry + rh / 2 },
+                    POINT { x: rx + rw / 2, y: ry + (rh / 3).max(160) },
+                    POINT { x: rx + (rw / 4).max(40), y: ry + rh / 2 },
+                ]
+                .into_iter()
+                .map(root_at)
+                .find(|hwnd| !hwnd.0.is_null())
+                .unwrap_or_default()
+            };
             if root_hwnd.0.is_null() {
                 return Vec::new();
             }
@@ -494,6 +503,7 @@ pub fn collect_window_ui_elements(
                 }
             }
 
+            raw_hits.retain(|(_, y, x, _)| root_at(POINT { x: *x, y: *y }) == root_hwnd);
             // Prioritize search/text inputs first, then buttons, then links, in top-to-bottom order
             raw_hits.sort_by(|a, b| {
                 a.0.cmp(&b.0)
@@ -540,6 +550,7 @@ pub fn collect_window_ui_elements(
     _rw: i32,
     _rh: i32,
     _app_hint: Option<&str>,
+    _selected_window: Option<usize>,
 ) -> Vec<UiElementMark> {
     Vec::new()
 }

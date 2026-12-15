@@ -87,3 +87,13 @@ Living map of every user-facing feature in Rom, its key source files, adjacent a
 **Entry points** — `src/components/ui/SessionControls.tsx`, `src/components/{MascotApp,HudApp}.tsx`, `src/components/tabs/ChatTab.tsx`, `src/lib/{microphoneWindow,liveVoice}.ts`, `src/lib/assistant/{foreground,localContext,quickReplies,guidance}.ts`, `src-tauri/src/{session,automation,awareness}.rs`, `src-tauri/src/engine/runtime.rs`, `src-tauri/src/ai_requests/stream.rs`.
 
 **Adjacent checks** — Run `scripts/verify.ps1`, including session, microphone, voice, screen and assistant regressions. Check 408 × 148 and 408 × 432 HUDs, smaller layouts, delayed permission grants, failed playback, voice-to-type approval, stale replies, protected windows, cloud provider changes, edge coordinates, keyboard conflicts, model readiness, partial streams and cancellation.
+
+## 13. Finding controls and confirming actions
+
+**Flow** — Ask “Hey Kibo, click the search box” in chat or by voice. Windows control names and roles resolve locally, including field names and menu shortcuts. If more than one control matches, give its position (“click the second Reply button”, top to bottom then left to right) or point at it and say “click here”. Ambiguous requests never go to vision. Highlights are available with actions off. To enable input, go to Settings → Brain & Safety → Allow Click, Type & Scroll.
+
+**Approval and recovery** — Switching from chat to voice can read the pending proposal without extending its lifetime. Inferred matches, position choices, guided follow-ups and typing require confirmation. At preview and again before input, check the original window and revalidate named controls. Moving the pointer over the HUD to approve is safe. A changed window, obscured control, changed ordinal or expired approval stops the action. A text-only local planner can use a uniquely named control after confirmation. Incomplete plans report progress and stop. Drafts never clear fields or auto-submit.
+
+**Entry points** — `src/components/{MascotApp,tabs/ChatTab}.tsx`, `src/lib/jarvisBrain.ts`, `src/lib/assistant/{controlMatch,guidance,confirmation,voiceRoutes}.ts`, `src-tauri/src/{awareness,awareness/binding,awareness/window_probe,automation/target,uia}.rs`.
+
+**Adjacent checks** — Run `scripts/verify.ps1` including `scripts/{assistant,screen,planner}-regression.mjs` and native binding tests. Exercise action-disabled feedback, literal typing, negative requests, compound launches, duplicates, “click it”, pointer cancellation, reordered controls, other windows with the same title, privacy blackout, text-only fallback, invalid JSON, stale voice responses and Stop all. In the HUD confirm one proposal, cancel another and check for console errors.

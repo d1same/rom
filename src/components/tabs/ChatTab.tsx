@@ -24,7 +24,6 @@ import {
 } from "lucide-react";
 import type {
   ActiveWindowContext,
-  DesktopActionRequest,
   FixVaultEntry,
   MemoryCategory,
   MonitorInfo,
@@ -105,6 +104,8 @@ import { StreamingSpeechBuffer } from "../../lib/speechStream";
 import {
   type ActiveSessionContext,
   analyzeUserQuery,
+  DESKTOP_ACTIONS_OFF,
+  desktopRequestText,
   buildJarvisChatSystemPrompt,
   detectDesktopCommand,
   detectMultiStepTask,
@@ -359,14 +360,15 @@ export const ChatTab: React.FC<Props> = ({
   }, [messages.length, attachedImage, blackFrameWarning, listening, onExpandedChange]);
 
   const spokenPrompt = useRef<SpokenApproval | null>(null);
+  const pendingSummary = useRef<string | null>(null);
   const approvalPanel = useRef<HTMLDivElement>(null);
   const [voiceApproval, setVoiceApproval] = useState(false);
-  const say = useCallback(async (text: string) => {
+  const say = useCallback(async (text: string, prompt?: SpokenApproval) => {
     const session = liveSessionRef.current;
     if (!session || !liveAutoSpeakRef.current) return false;
     session.setAssistantSpeaking(true);
     const status = await speakText(text).catch(() => "disabled");
-    if (liveSessionRef.current !== session) return false;
+    if (liveSessionRef.current !== session || (prompt && spokenPrompt.current !== prompt)) return false;
     if (status === "queued" || status === "windows_speaking") return true;
     session.setAssistantSpeaking(false);
     return false;
@@ -377,6 +379,20 @@ export const ChatTab: React.FC<Props> = ({
     setMessages((prev) => [...prev, { id: "watch-" + Date.now(), role: "rom", text: message, localOnly: true }]);
     if (liveSessionRef.current) setWatchResult(message);
   });
+  // Voice can start after a typed proposal. Replay that same proposal without
+  // renewing its deadline or inheriting playback from a previous session.
+  const speakPendingApproval = useCallback(() => {
+    const summary = pendingSummary.current;
+    if (!summary || !confirmation.waiting || !liveAutoSpeakRef.current) return;
+    const prompt = new SpokenApproval();
+    spokenPrompt.current = prompt;
+    setVoiceApproval(false);
+    void say(summary + "? Say yes or cancel.", prompt).then((queued) => {
+      if (spokenPrompt.current !== prompt || !confirmation.waiting) return;
+      prompt.queued = queued;
+      setVoiceApproval(prompt.available);
+    });
+  }, [confirmation, say]);
   useEffect(() => {
     if (!watchResult || busy || playing || proposal || liveVoiceStatus !== "listening") return;
     setWatchResult(null);
@@ -392,6 +408,7 @@ export const ChatTab: React.FC<Props> = ({
     cancelAgentRef.current = true;
     confirmation.cancel();
     spokenPrompt.current = null;
+    pendingSummary.current = null;
     guide.reset();
     const live = liveSessionRef.current;
     live?.setAwaitingConfirmation(false);
@@ -449,6 +466,7 @@ export const ChatTab: React.FC<Props> = ({
     cancelAgentRef.current = true;
     confirmation.cancel();
     spokenPrompt.current = null;
+    pendingSummary.current = null;
     watch.stop();
     follow.stop();
     const speech = activeSpeechBufRef.current;
@@ -575,6 +593,7 @@ export const ChatTab: React.FC<Props> = ({
       liveAutoSpeakRef.current = true;
       session.setAssistantBusy(busyRef.current && !confirmation.waiting);
       session.setAwaitingConfirmation(confirmation.waiting);
+      speakPendingApproval();
     } catch (err) {
       if (liveSessionRef.current !== session) return;
       liveSessionRef.current = null;
@@ -596,6 +615,7 @@ export const ChatTab: React.FC<Props> = ({
     if (clearSignal > 0) {
       cancelOneShot();
       spokenPrompt.current = null;
+      pendingSummary.current = null;
       followBottomRef.current = true;
       cancelAssistantRequests();
       setWatchResult(null);
@@ -672,11 +692,12 @@ export const ChatTab: React.FC<Props> = ({
       if (!text && !img && !opts?.followUp) return;
 
       const gen = ++streamGenRef.current;
-      if (!isGuidedClick(text)) guide.reset();
+      const actionText = desktopRequestText(text);
+      if (!isGuidedClick(actionText)) guide.reset();
       const updateTurn = (change: (prev: ChatMessage[]) => ChatMessage[]) => {
         if (streamGenRef.current === gen) setMessages(change);
       };
-      let useMode = opts?.forceMode ?? inferNaturalMode(text);
+      let useMode = opts?.forceMode ?? inferNaturalMode(actionText);
       const low = text.toLowerCase();
       let useForceWeb = Boolean(opts?.forceWebSearch) || forceWeb;
       busyRef.current = true;
@@ -686,19 +707,15 @@ export const ChatTab: React.FC<Props> = ({
       const controls = taskControls(
         () => cancelAgentRef.current || streamGenRef.current !== gen,
         (summary) => {
-          const prompt = new SpokenApproval();
-          spokenPrompt.current = prompt;
-          setVoiceApproval(false);
-          void say(summary + "? Say yes or cancel.").then((queued) => {
-            if (spokenPrompt.current !== prompt || !confirmation.waiting) return;
-            prompt.queued = queued;
-            setVoiceApproval(prompt.available);
-          });
+          pendingSummary.current = summary;
           liveSessionRef.current?.setAwaitingConfirmation(true);
           liveSessionRef.current?.setAssistantBusy(false);
+          speakPendingApproval();
         },
         () => {
           spokenPrompt.current = null;
+          pendingSummary.current = null;
+          setVoiceApproval(false);
           liveSessionRef.current?.setAssistantBusy(true);
         },
       );
@@ -754,6 +771,67 @@ export const ChatTab: React.FC<Props> = ({
         .join("\n");
 
       try {
+        // Treat text to type as literal input, even if it mentions another command.
+        if (!opts?.followUp && !opts?.forceMode && useMode === "ask" && !useForceWeb) {
+          const command = detectDesktopCommand(actionText);
+          if (command && command.kind !== "visual_highlight" && !settings.allowActions) {
+            reply(DESKTOP_ACTIONS_OFF);
+            return;
+          }
+          if (command?.kind === "direct_action") {
+            const desktopAct = command.req;
+            if (desktopAct.x !== undefined && desktopAct.y !== undefined) {
+              void showScreenOverlay({
+                durationMs: 4500,
+                items: [
+                  {
+                    kind: "ring",
+                    x: desktopAct.x,
+                    y: desktopAct.y,
+                    radius: 40,
+                    label: desktopAct.label || "Target",
+                    color: "#7ca396",
+                  },
+                ],
+              });
+            }
+            try {
+              const res = await performAction(desktopAct, controls);
+              reply(res.message);
+            } catch (err) {
+              reply(err instanceof Error ? err.message : String(err));
+            }
+            return;
+          }
+
+          if (command && !detectMultiStepTask(actionText)) {
+            const romId = pushRom({
+              text: "",
+              statusNote: `Locating "${command.targetDesc}" on screen...`,
+            });
+            try {
+              const answer = await guide.pointOrAct(command, controls, settings.allowActions);
+              if (controls.isCancelled()) return;
+              say(answer);
+              updateTurn((prev) =>
+                prev.map((m) => m.id === romId ? { ...m, statusNote: undefined, text: answer } : m)
+              );
+            } catch (err) {
+              if (controls.isCancelled()) return;
+              const message = err instanceof Error ? err.message : String(err);
+              say(message);
+              updateTurn((prev) =>
+                prev.map((m) =>
+                  m.id === romId
+                    ? { ...m, statusNote: undefined, text: message }
+                    : m
+                )
+              );
+            }
+            return;
+          }
+        }
+
         if (!opts?.forceMode && !opts?.followUp && !useForceWeb && !img) {
           if (followIntent) {
             if (followIntent === "start") watch.stop();
@@ -845,14 +923,14 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         // === MULTI-STEP AUTONOMOUS VISUAL DESKTOP AGENT (SCROLL & READ TICKETS/PAGES, CLICK & TYPE REPLIES) ===
-        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && !img && detectMultiStepTask(text)) {
+        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && !img && detectMultiStepTask(actionText)) {
           const romId = pushRom({
             text: "",
             statusNote: "Inspecting active window...",
           });
           try {
             const result = await runDesktopAgentTask({
-              goal: text,
+              goal: actionText,
               allowActions: settings.allowActions,
               spokenStyle: liveAutoSpeakRef.current,
               activeSession: activeSessionRef.current,
@@ -1641,90 +1719,8 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
 
-          if (((isApproval(text) && !isGuidedClick(text)) || /^(?:no|cancel|nope|never mind)[.!]*$/i.test(text)) && !img) {
+          if (((isApproval(actionText) && !isGuidedClick(actionText)) || /^(?:no|cancel|nope|never mind)[.!]*$/i.test(text)) && !img) {
             reply("There’s no action waiting for approval.");
-            return;
-          }
-
-          // Safe Desktop UI Automation ("click at 50% 50%", "type ...", "press Ctrl+S", "scroll down")
-          const parseSafeDesktopAction = (): DesktopActionRequest | null => {
-            const clickM = text.match(
-              /^(double\s+click|right\s+click|click)\s+(?:at\s+)?(\d+(?:\.\d+)?)(%)?\s*[,\s]\s*(\d+(?:\.\d+)?)(%)?$/i
-            );
-            if (clickM) {
-              const rawKind = clickM[1].toLowerCase().replace(/\s+/g, "_");
-              const kind =
-                rawKind === "double_click"
-                  ? "double_click"
-                  : rawKind === "right_click"
-                    ? "right_click"
-                    : "click";
-              const x = clickM[3] ? Number(clickM[2]) / 100 : Number(clickM[2]);
-              const y = clickM[5] ? Number(clickM[4]) / 100 : Number(clickM[4]);
-              return { kind, x, y };
-            }
-            const direct = detectDesktopCommand(text);
-            return direct?.kind === "direct_action" ? direct.req : null;
-          };
-
-          const desktopAct = parseSafeDesktopAction();
-          if (desktopAct) {
-            if (!settings.allowActions) {
-              pushRom({
-                text: "Desktop actions are currently **OFF** for safety. Turn on **Allow Click, Type & Scroll** in **Settings → Brain & Safety** to let Rom click, type, or scroll for you.",
-              });
-              return;
-            }
-            if (desktopAct.x !== undefined && desktopAct.y !== undefined) {
-              void showScreenOverlay({
-                durationMs: 4500,
-                items: [
-                  {
-                    kind: "ring",
-                    x: desktopAct.x,
-                    y: desktopAct.y,
-                    radius: 40,
-                    label: desktopAct.label || "Target",
-                    color: "#7ca396",
-                  },
-                ],
-              });
-            }
-            try {
-              const res = await performAction(desktopAct, controls);
-              reply(res.message);
-            } catch (err) {
-              reply(err instanceof Error ? err.message : String(err));
-            }
-            return;
-          }
-
-          // Vision-guided desktop actions & screen highlights ("click the play button", "show me where X is")
-          const visualCmd = detectDesktopCommand(text);
-          if (visualCmd && (visualCmd.kind === "visual_highlight" || visualCmd.kind === "visual_action")) {
-            const romId = pushRom({
-              text: "",
-              statusNote: `Locating "${visualCmd.targetDesc}" on screen...`,
-            });
-            try {
-              const answer = await guide.pointOrAct(visualCmd, controls, settings.allowActions);
-              if (controls.isCancelled()) return;
-              say(answer);
-              updateTurn((prev) =>
-                prev.map((m) => m.id === romId ? { ...m, statusNote: undefined, text: answer } : m)
-              );
-            } catch (err) {
-              if (controls.isCancelled()) return;
-              const message = err instanceof Error ? err.message : String(err);
-              say(message);
-              updateTurn((prev) =>
-                prev.map((m) =>
-                  m.id === romId
-                    ? { ...m, statusNote: undefined, text: message }
-                    : m
-                )
-              );
-            }
             return;
           }
 
@@ -1833,7 +1829,7 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
 
-          const openMatch = text.match(/^(?:open|launch|start|run)\s+(.+?)[.!?]*$/i);
+          const openMatch = actionText.match(/^(?:open|launch|start|run)\s+(.+?)[.!?]*$/i);
           if (openMatch) {
             const target = openMatch[1].trim();
             if (/^(\d+)\s*m(?:in)?\s*(?:focus|sprint)/i.test(target)) {
@@ -1847,7 +1843,7 @@ export const ChatTab: React.FC<Props> = ({
             return;
           }
 
-          const jumpMatch = text.match(/^(?:find|focus|jump to|switch to)\s+(.+)$/i);
+          const jumpMatch = actionText.match(/^(?:find|focus|jump to|switch to)\s+(.+)$/i);
           if (jumpMatch) {
             const target = jumpMatch[1].trim().replace(/[.?!]+$/, "");
             const ok = await focusWindowBeacon(target);
@@ -2345,7 +2341,7 @@ export const ChatTab: React.FC<Props> = ({
       }
     },
     [
-      confirmation, watch, guide, follow, taskControls, cancelOneShot, endLiveVoice, stopTask, say,
+      confirmation, watch, guide, follow, taskControls, cancelOneShot, endLiveVoice, stopTask, say, speakPendingApproval,
       lastEmails,
       lastReviewTopic,
       attachedImage,

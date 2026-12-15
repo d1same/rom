@@ -1,3 +1,4 @@
+pub(crate) mod binding;
 mod displays;
 #[cfg(target_os = "windows")]
 pub(crate) mod window_probe;
@@ -12,6 +13,8 @@ use crate::{diag, ocr, policy};
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenWindowSummary {
+    #[serde(skip)]
+    binding: Option<binding::WindowBinding>,
     pub app_name: String,
     pub title: String,
     pub monitor_index: usize,
@@ -36,6 +39,8 @@ pub struct DesktopAwareness {
     pub monitors: Vec<MonitorInfo>,
     pub inspected_label: String,
     pub inspected_rect: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_token: Option<String>,
     pub privacy_blocked: bool,
     pub pointer_ocr_text: String,
     pub window_ocr_text: String,
@@ -286,6 +291,7 @@ fn enumerate_desktop_windows(
             return BOOL(1);
         };
         state.items.push(OpenWindowSummary {
+            binding: binding::WindowBinding::read(hwnd, &app_name, &title),
             app_name,
             title,
             monitor_index: mon_idx,
@@ -346,7 +352,8 @@ pub fn inspect_desktop_awareness(
 
     let raw_hint = target_hint.unwrap_or_default();
     let trimmed_hint = raw_hint.trim();
-    let controls_only = trimmed_hint == "__controls__";
+    let requested_token = binding::requested_token(trimmed_hint, include_vision)?;
+    let controls_only = trimmed_hint == "__controls__" || requested_token.is_some();
     let foreground_only = trimmed_hint == "__foreground__";
     if foreground_only && include_vision {
         return Err("Live window context is text only.".into());
@@ -358,7 +365,7 @@ pub fn inspect_desktop_awareness(
     } else if foreground_only {
         (false, String::new())
     } else {
-        (false, raw_hint)
+        (false, raw_hint.clone())
     };
 
     let all_screens = hint_str.trim().eq_ignore_ascii_case("all screens");
@@ -380,6 +387,7 @@ pub fn inspect_desktop_awareness(
             inspected_label: format!("All {} connected displays (local OCR)", monitors.len()),
             monitors,
             inspected_rect: None,
+            window_token: None,
             privacy_blocked: overview.privacy_blocked,
             pointer_ocr_text: String::new(),
             window_ocr_text: overview.summary,
@@ -420,6 +428,12 @@ pub fn inspect_desktop_awareness(
         false,
     );
 
+    if let Some(token) = requested_token {
+        let verified = binding::resolve(&open_windows, token)?;
+        open_windows.clear();
+        window_under_cursor = None;
+        active_window = Some(verified);
+    }
     update_monitor_titles(&mut monitors, &open_windows);
     for win in open_windows
         .iter_mut()
@@ -434,6 +448,7 @@ pub fn inspect_desktop_awareness(
     let mut inspected_label = String::new();
     let mut target_rect: Option<(i32, i32, i32, i32)> = None;
     let mut target_app_name: Option<String> = None;
+    let mut selected = None;
 
     // 1. Check explicit monitor target ("monitor 2", "left screen", etc.)
     if let Some(m) = monitors.iter().find(|m| Some(m.index) == target_monitor) {
@@ -513,6 +528,7 @@ pub fn inspect_desktop_awareness(
             };
             target_rect = Some((win.x, win.y, win.width, win.height));
             target_app_name = Some(win.app_name.clone());
+            selected = win.binding.clone();
         }
     }
 
@@ -536,6 +552,7 @@ pub fn inspect_desktop_awareness(
                     format!("{} — {} (M{})", win.app_name, win.title, win.monitor_index);
                 target_rect = Some((win.x, win.y, win.width, win.height));
                 target_app_name = Some(win.app_name.clone());
+                selected = win.binding.clone();
             }
         } else if let Some(m) = monitors.iter().find(|m| m.index == cursor_monitor_index) {
             inspected_label = m.label.clone();
@@ -549,6 +566,16 @@ pub fn inspect_desktop_awareness(
     let mut screen_image_base64 = None;
     let mut final_inspected_rect = None;
     let mut ui_elements = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    if agent_fast_mode
+        && target_app_name.is_some()
+        && !selected
+            .as_ref()
+            .is_some_and(binding::WindowBinding::still_matches)
+    {
+        return Err("The selected window changed before inspection.".into());
+    }
 
     if let Some((rx, ry, rw, rh)) = target_rect {
         match win32::capture_region_rgba(rx, ry, rw, rh) {
@@ -571,7 +598,15 @@ pub fn inspect_desktop_awareness(
                             rw,
                             rh,
                             target_app_name.as_deref(),
+                            selected.as_ref().map(|window| window.handle),
                         );
+                        #[cfg(target_os = "windows")]
+                        if selected
+                            .as_ref()
+                            .is_some_and(|window| !window.still_matches())
+                        {
+                            return Err("The selected window changed during inspection.".into());
+                        }
                         if !controls_only && !ui_elements.is_empty() {
                             uia::annotate_set_of_mark_rgba(&mut rgba, &ui_elements, rx, ry);
                         }
@@ -659,6 +694,9 @@ pub fn inspect_desktop_awareness(
         monitors,
         inspected_label,
         inspected_rect: final_inspected_rect,
+        window_token: selected
+            .filter(|_| !privacy_blocked)
+            .map(|window| window.token),
         privacy_blocked,
         pointer_ocr_text,
         window_ocr_text,
@@ -714,6 +752,7 @@ mod tests {
     fn matches_named_window_and_skips_private() {
         let wins = vec![
             OpenWindowSummary {
+                binding: None,
                 app_name: "bitwarden.exe".to_string(),
                 title: "Bitwarden Password Manager".to_string(),
                 monitor_index: 1,
@@ -725,6 +764,7 @@ mod tests {
                 height: 600,
             },
             OpenWindowSummary {
+                binding: None,
                 app_name: "chrome.exe".to_string(),
                 title: "YouTube — Guitar Tutorial".to_string(),
                 monitor_index: 2,

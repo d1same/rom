@@ -73,6 +73,7 @@ pub(super) fn work_window(
     Some((
         hwnd.0 as usize,
         super::OpenWindowSummary {
+            binding: super::binding::WindowBinding::read(hwnd, &app_name, &title),
             app_name,
             title,
             monitor_index: super::monitor_for_rect(monitors, x, y, width, height)?,

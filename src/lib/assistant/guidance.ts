@@ -1,12 +1,12 @@
 import {
-  desktopInputPoint, locateVisualTargetWithAI, pointedControl, recheckControl, type DesktopCommandIntent, type LocatedTarget,
+  DESKTOP_ACTIONS_OFF, desktopInputPoint, locateVisualTargetWithAI, pointedControl, recheckControl, type DesktopCommandIntent, type LocatedTarget,
 } from "../jarvisBrain";
 import type { DesktopAwareness } from "../../types/rom";
 import { inspectDesktopAwareness, showScreenOverlay } from "../tauriApi";
 import { combineTyping, performAction, type TaskControls } from "./confirmation";
 
 type VisualCommand = Exclude<DesktopCommandIntent, { kind: "direct_action" }>;
-type Highlight = { name: string; role: string; windowLabel: string; until: number };
+type Highlight = { name: string; role: string; windowLabel: string; windowToken?: string | null; until: number };
 
 export function isPointerQuestion(text: string): boolean {
   const question = text.trim().replace(/\s+/g, " ")
@@ -41,7 +41,7 @@ export class ControlGuide {
     const mark = loc.mark;
     if (!allowActions || !mark?.name || !snapshot.inspectedLabel ||
         snapshot.uiElements?.filter((el) => el.name === mark.name).length !== 1) return "";
-    this.highlight = { name: mark.name, role: mark.role, windowLabel: snapshot.inspectedLabel, until: Date.now() + 45_000 };
+    this.highlight = { name: mark.name, role: mark.role, windowLabel: snapshot.inspectedLabel, windowToken: snapshot.windowToken, until: Date.now() + 45_000 };
     return " You can say “click it”.";
   }
 
@@ -68,27 +68,30 @@ export class ControlGuide {
     const followUp = cmd.kind === "visual_action" && isGuidedClick("click " + cmd.targetDesc);
     const previous = this.highlight;
     this.reset();
+    if (cmd.kind === "visual_action" && !allowActions) return DESKTOP_ACTIONS_OFF;
     if (followUp && (!previous || previous.until < Date.now())) return "Please point out the control by name first.";
     if (controls.isCancelled()) return "Stopped.";
-    const snapshot = await inspectDesktopAwareness(followUp ? "__controls__" : "__agent__", true);
+    const hint = previous?.windowToken ? "__controls__:" + previous.windowToken : "__controls__";
+    const snapshot = await inspectDesktopAwareness(followUp ? hint : "__agent__", true);
     if (controls.isCancelled()) return "Stopped.";
     if (snapshot.privacyBlocked) return "Screen reading paused for privacy.";
     const name = followUp && previous ? previous.name : cmd.targetDesc;
     if (followUp && previous) {
       const hits = snapshot.uiElements?.filter((el) => el.name === name) ?? [];
-      if (snapshot.inspectedLabel !== previous.windowLabel || !snapshot.inspectedLabel ||
+      const changed = previous.windowToken ? snapshot.windowToken !== previous.windowToken : snapshot.inspectedLabel !== previous.windowLabel;
+      if (changed || !snapshot.inspectedLabel ||
           hits.length !== 1 || hits[0].role !== previous.role || previous.until < Date.now()) {
         return "The window or control changed. Please point it out again.";
       }
     }
     const loc = await locateVisualTargetWithAI(name, snapshot, followUp);
     if (controls.isCancelled()) return "Stopped.";
-    if (!loc?.found) return "I couldn’t identify a single matching control. Try a more specific name.";
+    if (loc && "problem" in loc) return loc.problem;
+    if (!loc?.found) return "I couldn’t find that control in this window. Try its full name or point and say “click here”.";
     await showTarget(loc);
     if (controls.isCancelled()) return "Stopped.";
-    if (cmd.kind === "visual_highlight" || !allowActions) {
-      return "I highlighted " + loc.label + "." + (cmd.kind === "visual_action"
-        ? " Desktop actions are off in Brain and Safety." : this.remember(snapshot, loc, allowActions));
+    if (cmd.kind === "visual_highlight") {
+      return "I highlighted " + loc.label + "." + this.remember(snapshot, loc, allowActions);
     }
     if (cmd.thenType && loc.mark && !["Edit", "ComboBox"].includes(loc.mark.role)) {
       return "That control isn’t a text field. Please choose a field to type into.";
@@ -97,8 +100,9 @@ export class ControlGuide {
       kind: cmd.actionType, label: loc.label,
       ...desktopInputPoint({ ...loc, overlayX: loc.normX, overlayY: loc.normY }),
     }, cmd.thenType);
-    const verify = loc.mark && recheckControl(snapshot, loc.mark, followUp);
-    const result = await performAction(req, followUp || !loc.mark ? { ...controls, askBeforeAction: true } : controls, verify);
+    const verify = loc.mark && recheckControl(snapshot, loc.mark, followUp, loc.matchedDescription);
+    const review = followUp || !loc.mark || loc.requireApproval;
+    const result = await performAction(req, review ? { ...controls, askBeforeAction: true } : controls, verify, snapshot.windowToken);
     return result.message || "Done.";
   }
 }
