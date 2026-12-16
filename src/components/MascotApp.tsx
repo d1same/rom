@@ -72,7 +72,7 @@ import { localSystemPrompt, memoryContext, recentTurns, withTimeout } from "../l
 import { scanAndRedactSecrets } from "../lib/secretGuard";
 import { isApproval, parseInterruption } from "../lib/assistant/confirmation";
 import { isGuidedClick } from "../lib/assistant/guidance";
-import { directVoiceReply, pendingSiteSearch, reviewVoiceTool, runVoiceTask, type VoiceContext, type VoiceReply } from "../lib/assistant/voiceRoutes";
+import { directVoiceReply, pendingSiteSearch, requestedTask, reviewVoiceTool, runVoiceTask, type VoiceContext, type VoiceReply } from "../lib/assistant/voiceRoutes";
 import { replyStylePrompt } from "../lib/assistant/preferences";
 import { followRequest } from "../lib/assistant/foreground";
 import { parseWatch } from "../lib/assistant/screens";
@@ -473,7 +473,7 @@ export const MascotApp: React.FC = () => {
               const target = await buildSiteSearchUrl(site, q);
               if (isCancelled()) return;
               await openExternalUrl(target.url);
-              const spoken = `Searching ${target.siteName} for ${target.query}.`;
+              const spoken = "Done.";
               if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "site_search",
@@ -498,17 +498,19 @@ export const MascotApp: React.FC = () => {
               finish(await runVoiceTask("Search for " + q + " on " + (site || "this page"), proposedTask));
             }
           } else if (primaryTool.name === "act_on_screen") {
-            const goal = String(args.goal || safeInput).trim();
+            const goal = typeof args.goal === "string" && args.goal.trim() ? args.goal.trim() : safeInput;
             const target = typeof args.target_app === "string" ? args.target_app.trim() : "";
-            finish(await runVoiceTask(target ? goal + " on " + target : goal, proposedTask));
+            finish(requestedTask(safeInput, goal, target)
+              ? await runVoiceTask(safeInput, context)
+              : await runVoiceTask(target ? goal + " on " + target : goal, proposedTask));
           } else if (primaryTool.name === "switch_to_app_or_tab") {
             const target = String(args.target || "").trim();
-            setVoiceNotice(`Switching to ${target}...`);
+            setVoiceNotice("Switching…");
             const switched = target ? await focusAppOrTab(target).catch(() => null) : null;
             if (!isCancelled()) setVoiceNotice(null);
             if (isCancelled()) return;
             if (switched) {
-              const spoken = `Switched to ${target}.`;
+              const spoken = "Done.";
               if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "desktop_task",
@@ -522,7 +524,7 @@ export const MascotApp: React.FC = () => {
             } else if (target.toLowerCase().includes("gmail")) {
               if (isCancelled()) return;
               await openExternalUrl("https://mail.google.com/");
-              const spoken = "Opened Gmail in your browser.";
+              const spoken = "Done.";
               if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "desktop_task",
@@ -536,7 +538,7 @@ export const MascotApp: React.FC = () => {
             } else {
               const launched = await launchAppOrTool(target).catch(() => null);
               const spoken = launched?.launched
-                ? `Opening ${launched.target}.`
+                ? "Done."
                 : `I couldn't find an open ${target} window or browser tab.`;
               recordVoicePair(safeInput, spoken);
               speakFinal(spoken);
@@ -550,7 +552,7 @@ export const MascotApp: React.FC = () => {
                 const target = await buildSiteSearchUrl("gmail", q);
                 if (isCancelled()) return;
                 await openExternalUrl(target.url);
-                const spoken = `Searching Gmail for ${target.query}.`;
+                const spoken = "Done.";
                 if (isCancelled()) return;
                 activeSessionRef.current = {
                   kind: "site_search",
@@ -567,7 +569,7 @@ export const MascotApp: React.FC = () => {
                 const switched = await focusAppOrTab("gmail").catch(() => null);
                 if (isCancelled()) return;
                 if (!switched) await openExternalUrl("https://mail.google.com/");
-                const spoken = switched ? "Switched to Gmail." : "Opened Gmail in your browser.";
+                const spoken = "Done.";
                 recordVoicePair(safeInput, spoken);
                 speakFinal(spoken);
               }
@@ -800,7 +802,7 @@ export const MascotApp: React.FC = () => {
               if (isCancelled()) return;
               await openExternalUrl(target);
               const host = target.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
-              const spoken = `Opening ${host}.`;
+              const spoken = "Done.";
               if (isCancelled()) return;
               activeSessionRef.current = {
                 kind: "desktop_task",
@@ -823,13 +825,13 @@ export const MascotApp: React.FC = () => {
             } else {
               const launched = await launchAppOrTool(target);
               if (isCancelled()) return;
-              const spoken = launched.launched ? `Opening ${launched.target}.` : launched.message;
+              const spoken = launched.launched ? "Done." : launched.message;
               recordVoicePair(safeInput, spoken);
               if (controls.canLearn()) recordExecutionTrace({
                 domainKey: target.toLowerCase(),
                 goal: safeInput,
                 toolName: "open_app_or_url",
-                actionSummary: spoken,
+                actionSummary: launched.message,
                 success: launched.launched,
                 latencyMs: performance.now() - turnStartedAt,
               });
@@ -966,11 +968,14 @@ export const MascotApp: React.FC = () => {
             );
           } else if (delegatedGoal) {
             speechBuf.cancel();
-            if (!await controls.confirm("Start a desktop task — " + delegatedGoal) || isCancelled()) {
+            const requested = requestedTask(safeInput, delegatedGoal);
+            const review = controls.askBeforeAction || !requested;
+            if ((review && !await controls.confirm("Start a desktop task — " + delegatedGoal)) || isCancelled()) {
               if (!isCancelled()) speakFinal("Cancelled.");
               return;
             }
-            finish(await runVoiceTask(delegatedGoal, { ...context, controls: { ...controls, askBeforeAction: true } }));
+            finish(requested ? await runVoiceTask(safeInput, context)
+              : await runVoiceTask(delegatedGoal, { ...context, controls: { ...controls, askBeforeAction: true } }));
           } else {
             if (holdingDirective && !flushedHold && trimmedReply) {
               speechBuf.push(trimmedReply);

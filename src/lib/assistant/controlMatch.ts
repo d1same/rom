@@ -2,7 +2,6 @@ import type { UiElementMark } from "../../types/rom";
 
 type Match = {
   mark: UiElementMark;
-  requireApproval: boolean;
   position?: string;
 };
 
@@ -51,7 +50,7 @@ export function matchAccessibleControl(
 ): Match | { problem: string } | null {
   if (exactOnly) {
     const hits = marks.filter((mark) => mark.name === description);
-    return hits.length === 1 ? { mark: hits[0], requireApproval: true } : null;
+    return hits.length === 1 ? { mark: hits[0] } : null;
   }
   const full = clean(description);
   const request = full.replace(/^the /, "");
@@ -68,13 +67,11 @@ export function matchAccessibleControl(
     if (!ordered[index] || ordered.some((m, i) => i && m.absY === ordered[i - 1].absY && m.absX === ordered[i - 1].absX)) {
       return { problem: "I can’t verify that position. Point at the control and say “click here”." };
     }
-    return { mark: ordered[index], position: (index + 1) + " of " + ordered.length, requireApproval: true };
+    return { mark: ordered[index], position: (index + 1) + " of " + ordered.length };
   }
   if (hits.length > 1) {
     return { problem: "I found " + hits.length + " matching controls. Say the name with “first” or “second”, counting from the top left, or point and say “click here”." };
   }
   if (!hits.length) return null;
-  const mark = hits[0];
-  const label = clean(mark.name);
-  return { mark, requireApproval: label !== full && label !== request && label + " " + mark.role.toLowerCase() !== request };
+  return { mark: hits[0] };
 }

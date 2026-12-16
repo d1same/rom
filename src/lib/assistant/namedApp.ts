@@ -39,6 +39,8 @@ function words(text: string): string[] {
 
 function matches(row: UiElementMark, target: Target) {
   if (!rows.has(row.role) || !safeControlLabel(row.name) || unsafeAction.test(row.name)) return false;
+  if (target.app === "teams" && /\b(?:call|mute|unmute|block|leave|invite|join|delete|remove)\b/i.test(row.name) &&
+      (row.role === "Button" || row.role === "Link")) return false;
   const query = words(target.query);
   const name = words(row.name);
   if (!query.length || !query.every(token => name.includes(token))) return false;
@@ -67,7 +69,7 @@ function ambiguity(target: Target, count: number) {
 
 // Use the original application token for the second look, even when the
 // confirmation moved focus to the HUD or the pointer is on a different display.
-async function approvedInput(
+async function selectControl(
   snapshot: DesktopAwareness, target: Target, row: UiElementMark, search: boolean, controls: TaskControls,
 ) {
   const point = screenPoint(snapshot, row.absX, row.absY);
@@ -79,9 +81,9 @@ async function approvedInput(
   await performAction({
     kind: search ? "click_and_type" : "click",
     ...desktopInputPoint(point),
-    label: search ? row.name : (target.app === "teams" ? "Teams chat with " + target.query : "ticket " + row.name.slice(0, 100)),
+    label: row.name,
     ...(search && { text: target.query, clearFirst: true, pressEnter: target.app === "halo" }),
-  }, { ...controls, askBeforeAction: true }, verify, snapshot.windowToken);
+  }, controls, verify, snapshot.windowToken, search ? (target.app === "halo" ? "haloSearch" : "teamsSearch") : "direct");
 }
 
 export async function namedAppAction(
@@ -120,16 +122,18 @@ export async function namedAppAction(
       return "I couldn’t identify the Teams search box. Show the chat list and try again.";
     }
     const before = await desktopReadiness();
-    await approvedInput(snapshot, target, fields[0], true, controls);
+    const searchedWindow = snapshot.windowToken;
+    await selectControl(snapshot, target, fields[0], true, controls);
     await settleDesktop(before, "results", controls.isCancelled);
     if (controls.isCancelled()) return "Stopped.";
     snapshot = await inspectDesktopAwareness(hint, true);
     if (controls.isCancelled()) return "Stopped.";
     if (snapshot.privacyBlocked) return "Screen reading paused for privacy.";
+    if (snapshot.windowToken !== searchedWindow) return "The search window changed. Please try again.";
     hits = candidates(snapshot, target, false);
     if (!hits.length) return "I searched " + app + " but couldn’t verify a matching result. Try a more specific name or title.";
     if (hits.length > 1) return ambiguity(target, hits.length);
   }
-  await approvedInput(snapshot, target, hits[0], false, controls);
-  return target.app === "teams" ? "Selected the Teams chat for " + target.query + "." : "Selected the matching Halo ticket.";
+  await selectControl(snapshot, target, hits[0], false, controls);
+  return "Done.";
 }

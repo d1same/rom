@@ -94,10 +94,28 @@ export function describeAction(req: DesktopActionRequest): string {
   }
 }
 
-export function requiresApproval(req: DesktopActionRequest, askEveryTime: boolean): boolean {
-  if (askEveryTime || req.kind === "type_text" || req.kind === "click_and_type") return true;
-  if (req.kind === "press_key") return !/^(?:up|down|left|right|pageup|pagedown|home|end|tab|escape|esc)$/i.test(req.keyCombo ?? "");
-  return /\b(?:send|submit|apply|delete|remove|buy|pay|order|checkout|post|publish|resolve|close|save|accept|approve)\b/i.test(req.label ?? "");
+// This comes from the local command parser, never from model output or a UI label.
+type InputSource = "planner" | "direct" | "haloSearch" | "teamsSearch";
+
+const sensitiveControl = /\b(?:send|submit|apply|delete|remove|buy|pay|order|checkout|post|publish|resolve|close|save|accept|approve|discard|share|invite|confirm|purchase|transfer|install|uninstall|allow|grant|mute|unmute|call|join|leave|block|forward|assign|sign out|log out|reset|erase|clear|archive)\b/i;
+
+export function requiresApproval(
+  req: DesktopActionRequest, askEveryTime: boolean, source: InputSource = "planner",
+): boolean {
+  if (askEveryTime) return true;
+  if (req.kind === "press_key") {
+    if (source === "direct" && /^(?:ctrl\+[ct]|alt\+tab)$/i.test(req.keyCombo ?? "")) return false;
+    return !/^(?:up|down|left|right|pageup|pagedown|home|end|tab|escape|esc)$/i.test(req.keyCombo ?? "");
+  }
+  if (req.kind === "type_text" || req.kind === "click_and_type") {
+    if (!req.text?.trim() || /[\x00-\x1f\x7f\u2028\u2029]/.test(req.text)) return true;
+    if (req.kind === "click_and_type" && sensitiveControl.test(req.label ?? "")) return true;
+    if (source === "direct") return !!req.clearFirst || !!req.pressEnter;
+    if (req.kind !== "click_and_type" || !req.clearFirst) return true;
+    return !(source === "haloSearch" && req.pressEnter === true ||
+             source === "teamsSearch" && req.pressEnter === false);
+  }
+  return sensitiveControl.test(req.label ?? "");
 }
 
 export async function performAction(
@@ -105,6 +123,7 @@ export async function performAction(
   controls: TaskControls,
   beforeInput?: () => Promise<void>,
   expectedWindowToken?: string | null,
+  source: InputSource = "planner",
 ): Promise<DesktopActionResult> {
   if (controls.isCancelled()) throw new Error("Stopped.");
   const summary = describeAction(req);
@@ -114,7 +133,14 @@ export async function performAction(
   if (expectedWindowToken && target.token !== expectedWindowToken) {
     throw new Error("The target window changed. Please select the control again.");
   }
-  if (requiresApproval(req, controls.askBeforeAction)) {
+  // A combined click and type needs a named field in a bound window, even when
+  // the dictated words or the search terms came directly from the user.
+  const unboundField = req.kind === "click_and_type" && (!beforeInput || !expectedWindowToken);
+  // A browser's tab title alone cannot identify the recipient of a private
+  // lookup. Only the corresponding native app can receive it automatically.
+  const verifyDestination = (source === "haloSearch" && !/^(?:halopsa|cordon)\.exe$/i.test(target.appName))
+    || (source === "teamsSearch" && !/^(?:ms-?teams|teams)\.exe$/i.test(target.appName));
+  if (requiresApproval(req, controls.askBeforeAction || unboundField || verifyDestination, source)) {
     if (!await controls.confirm(summary + " in " + target.appName.replace(/\.exe$/i, ""))) {
       throw new Error("Cancelled.");
     }

@@ -304,7 +304,7 @@ export async function checkAssistant(loadTsModule) {
   assert.equal(brain.parseDirectWebAppIntent("Hey Kibo, please open Gmail.")?.tabHint, "gmail");
   assert.equal(brain.parseDirectSwitchIntent("Hey, Rom, can you switch to Outlook?"), "Outlook");
   assert.equal(brain.detectDesktopCommand("Kibo, click Reply and type “Yes, please!”")?.thenType, "Yes, please!");
-  assert.equal((await directVoiceReply("Hey Kibo, can you open Notes?", context)).text, "Opened Notes");
+  assert.equal((await directVoiceReply("Hey Kibo, can you open Notes?", context)).text, "Done.");
   assert.equal(opened.at(-1), "Notes");
   const off = { ...context, settings: { allowActions: false } };
   const beforeLookup = inspections;
@@ -351,7 +351,7 @@ export async function checkAssistant(loadTsModule) {
   assert.equal(inputs.length, 6, "a hidden window or unavailable UIA rows must not generate input");
   assert.equal(searches.length, 0);
   approve = true;
-  assert.match((await search()).text, /searching Google for calendar templates/i);
+  assert.equal((await search()).text, "Done.");
   assert.equal(searches.length, 1);
   for (const prompt of [
     "Hello. Can you search for calendar templates on Google for me?",
@@ -359,9 +359,66 @@ export async function checkAssistant(loadTsModule) {
     "Search for calendar templates.",
   ]) {
     const response = await directVoiceReply(prompt, { ...context, session: overview.session });
-    assert.match(response.text, /searching Google for calendar templates\.$/i);
+    assert.equal(response.text, "Done.");
+    assert.equal(response.session.query, "calendar templates");
   }
   assert.equal(searches.length, 4);
+
+  // Upgrade from a saved opt-in. Exercise the same router that handles a
+  // follow-up after a missing search query. No model or public lookup is needed.
+  let saved = { askBeforeAction: true, allowActions: true, memoryEnabled: false, voiceSpeed: 1.1 };
+  let writes = 0;
+  api.getSettings = async () => ({ ...saved });
+  api.updateSettings = async next => { writes++; saved = next; return next; };
+  const directControls = { ...controls, get askBeforeAction() { return saved.askBeforeAction; } };
+  const talk = (text, session) => directVoiceReply(text, { ...context, controls: directControls, session });
+  const prior = summaries.length;
+  const modelCount = prompts.length;
+  const launchesBefore = opened.length;
+  approve = false;
+  assert.match((await talk("Hey Kibo, stop asking before actions.", missing.session)).text, /directly/);
+  assert.deepEqual(saved, { askBeforeAction: false, allowActions: true, memoryEnabled: false, voiceSpeed: 1.1 });
+  assert.equal(searches.length, 4);
+  assert.equal((await talk("Do I have Notes installed?")).text, "Yes, Notes is installed.");
+  assert.equal(opened.length, launchesBefore, "checking installation isn't a launch request");
+  assert.equal((await talk("Please open Notes.")).text, "Done.");
+  assert.equal(opened.length, launchesBefore + 1);
+  assert.equal((await talk("Search for calendar templates", missing.session)).text, "Done.");
+  assert.equal(searches.length, 5);
+  const beforeInputs = inputs.length;
+  const literal = "Ask before actions";
+  assert.equal((await talk("Type " + literal)).text, "Done.");
+  assert.equal(inputs.at(-1).action.text, literal);
+  assert.equal(inputs.at(-1).action.pressEnter, undefined);
+  assert.equal((await talk("Scroll down")).text, "Done.");
+  assert.equal((await talk("Open a new tab")).text, "Done.");
+  assert.equal(inputs.at(-1).action.keyCombo, "ctrl+t");
+  assert.equal(inputs.length, beforeInputs + 3);
+  assert.equal(prompts.length, modelCount);
+  options.allowActions = saved.allowActions;
+  assert.equal(await review("open_app_or_url", { target: "Notes" }, "Open Notes", directControls), null);
+  assert.equal(await review("search_website", { site: "Google", query: "spring" }, "Search for spring", directControls), null);
+  assert.equal(await review("act_on_screen", { goal: "Open Notes" }, "Open Notes", directControls), null);
+  assert.equal(summaries.length, prior, "direct requests must not ask for yes or no");
+  assert.equal(await review("open_app_or_url", { target: "Other" }, "Open Notes", directControls), "Cancelled.");
+  assert.equal(await review("act_on_screen", { goal: "Open Notes", target_app: "Other" }, "Open Notes", directControls), "Cancelled.");
+  assert.equal(await review("act_on_screen", { goal: "Delete the file" }, "Open Notes", directControls), "Cancelled.");
+  await assert.rejects(talk("Press Enter"), /Cancelled/);
+  await assert.rejects(actions.performAction({ kind: "type_text", text: "hello\nsubmit" }, directControls,
+    undefined, undefined, "direct"), /Cancelled/);
+  assert.equal(inputs.length, beforeInputs + 3);
+  for (const phrase of ["Should I stop asking before actions?", "Don't turn off action confirmations", "Type ask before actions", "Stop asking before actions and send this"]) {
+    assert.equal(await preferences.actionPreference(phrase, () => false), null);
+  }
+  assert.equal(writes, 1);
+  await talk("Ask before actions.");
+  assert.equal(saved.askBeforeAction, true);
+  await assert.rejects(talk("Scroll down"), /Cancelled/);
+  assert.equal(inputs.length, beforeInputs + 3);
+  saved.allowActions = false;
+  assert.match((await talk("Turn off action confirmations.")).text, /still off/);
+  assert.equal(saved.allowActions, false);
+  assert.equal(writes, 3);
 
   const settings = { memoryEnabled: true, memoryAutoLearn: false };
   const short = preferences.parseStylePreference("I prefer short answers.");

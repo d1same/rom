@@ -148,7 +148,7 @@ export async function checkPlanner(loadTsModule) {
   afterInput.push(matches, { ...matches, screenImageBase64: "ticket details" });
   const ticket = await plan(ticketGoal, searchStep, select, opened);
   assert.equal(ticket.ok, true);
-  assert.equal(ticket.answer, opened.answer);
+  assert.equal(ticket.answer, "Done.");
   assert.equal(requests.length, 3);
   assert.equal(inputs.length, 2);
   assert.equal(inputs[0].pressEnter, true);
@@ -170,4 +170,20 @@ export async function checkPlanner(loadTsModule) {
   assert.equal(wrongWindow.ok, false);
   assert.equal(requests.length + confirmations.length + inputs.length, 0);
 
+  controls.askBeforeAction = false;
+  approve = false;
+  snapshot = frame;
+  const click = { action: "click", elementId: field.id };
+  const complete = { action: "done", answer: "Done." };
+  const requested = await plan("Open Notes and click Reply", click, complete);
+  assert.equal(requested.ok, true);
+  assert.equal(inputs.length, 1);
+  assert.equal(confirmations.length, 0);
+  const different = await plan("Open Notes and click Search", click, complete);
+  assert.equal(different.ok, false, "a different model-selected control still needs review");
+  assert.equal(confirmations.length, 1);
+  assert.equal(inputs.length, 0);
+  assert.equal((await plan("Draft a reply", type)).ok, false);
+  assert.equal(confirmations.length, 1);
+  assert.equal(inputs.length, 0);
 }

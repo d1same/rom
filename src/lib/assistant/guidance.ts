@@ -101,8 +101,9 @@ export class ControlGuide {
       ...desktopInputPoint({ ...loc, overlayX: loc.normX, overlayY: loc.normY }),
     }, cmd.thenType);
     const verify = loc.mark && recheckControl(snapshot, loc.mark, followUp, loc.matchedDescription);
-    const review = followUp || !loc.mark || loc.requireApproval;
-    const result = await performAction(req, review ? { ...controls, askBeforeAction: true } : controls, verify, snapshot.windowToken);
-    return result.message || "Done.";
+    const bound = verify && snapshot.windowToken;
+    await performAction(req, bound ? controls : { ...controls, askBeforeAction: true },
+      verify, snapshot.windowToken, "direct");
+    return "Done.";
   }
 }

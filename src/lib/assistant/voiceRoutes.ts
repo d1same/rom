@@ -13,7 +13,7 @@ import {
 import { isPointerQuestion, type ControlGuide } from "./guidance";
 import { settleDesktop } from "./desktopTiming";
 import { performAction, type TaskControls } from "./confirmation";
-import { learnReplyStyle, parseStylePreference } from "./preferences";
+import { actionPreference, learnReplyStyle, parseStylePreference } from "./preferences";
 import { monitorHint, parseWatch, type ScreenWatch } from "./screens";
 import { namedAppAction } from "./namedApp";
 import { confirmedShortcut, quickReply } from "./quickReplies";
@@ -43,6 +43,37 @@ export function privateWebFallback(text: string): boolean {
   if (!/^(?:search|look up|find|google)\b/i.test(request)) return false;
   return /\b(?:on|in|within)\s+(?!(?:the )?(?:web|internet)\b)\S/i.test(request) ||
     /^(?:search|look up|find|google)\s+(?:for\s+)?(?:my|our|this|that|teams|slack|outlook|gmail|drive|onedrive|halo|jira)\b/i.test(request);
+}
+
+// Compare against the current utterance only. A model's extra steps, a more
+// specific recipient or a different window are separate proposals.
+export function requestedTask(text: string, goal: string, target = ""): boolean {
+  const command = spokenRequest(text).replace(/[.?!]+$/, "").trim();
+  const app = target.trim().toLowerCase();
+  if (app && !(" " + command.toLowerCase() + " ").includes(" " + app + " ")) return false;
+  return /^(?:open|switch to|go to|find|look up|search|scroll|click|show me|select|highlight|read|check|inspect)\s+\S/i.test(command)
+    && command === goal.replace(/[.?!]+$/, "").trim();
+}
+
+function matchesRequest(name: string, arg: (key: string) => string, userText: string) {
+  const request = spokenRequest(userText).replace(/[!?]+$/, "");
+  switch (name) {
+    case "act_on_screen": return requestedTask(userText, arg("goal") || userText, arg("target_app"));
+    case "open_app_or_url":
+      return !!arg("target") && request.match(/^(?:launch|open|start) (.+)$/i)?.[1] === arg("target");
+    case "switch_to_app_or_tab":
+      return !!arg("target") && parseDirectSwitchIntent(request) === arg("target");
+    case "search_website": {
+      const search = parseDirectSiteSearch(userText);
+      return !!search && !search.hasFollowUp && search.site.toLowerCase() === arg("site").toLowerCase() &&
+        search.query === arg("query");
+    }
+    case "check_outlook":
+      if (/\bgmail\b/i.test(request)) return false;
+      if (arg("mode") === "today_calendar") return /^(?:show me |check |read )?(?:my |today's )?(?:outlook )?(?:calendar|meetings)(?: (?:for )?today)?\.?$/i.test(request);
+      return arg("mode") === "unread_emails" && /^(?:show me|check|read) (?:my )?(?:unread )?(?:outlook )?(?:emails?|inbox)\.?$/i.test(request);
+    default: return false;
+  }
 }
 
 // Only structured model proposals pass through here. Direct user commands
@@ -106,7 +137,7 @@ export async function reviewVoiceTool(
       return null;
     default: return "I couldn't verify that action.";
   }
-  if (!await controls.confirm(summary)) return "Cancelled.";
+  if ((controls.askBeforeAction || !matchesRequest(name, arg, userText)) && !await controls.confirm(summary)) return "Cancelled.";
   return blocked();
 }
 
@@ -132,7 +163,7 @@ export async function directSearchReply(
       !await controls.confirm("Search " + target.siteName + " for " + target.query)) return cancelled;
   if (controls.isCancelled()) return cancelled;
   await openExternalUrl(target.url);
-  const reply = "Searching " + target.siteName + " for " + target.query + ".";
+  const reply = "Done.";
   return { text: reply, session: {
     kind: "site_search", site: target.siteName, query: target.query, url: target.url,
     targetApp: target.siteName.toLowerCase(), lastSummary: reply, updatedAt: Date.now(),
@@ -177,9 +208,10 @@ export async function appQuestion(text: string, controls: TaskControls): Promise
     const matches = apps.filter((a) => a.toLowerCase().includes(name));
     const target = matches.find((a) => a.toLowerCase() === name) ?? matches[0];
     if (!target) return result("I didn't see " + check[1] + " in your Start Menu apps.");
+    if (!controls.askBeforeAction) return result("Yes, " + target + " is installed.");
     if (!await controls.confirm("Yes, I found " + target + ". Open it")) return cancelled;
     const opened = await launchAppOrTool(target);
-    return result(opened.message, opened.launched ? opened.target : undefined);
+    return opened.launched ? result("Done.", opened.target) : result(opened.message);
   }
 
   return null;
@@ -188,6 +220,9 @@ export async function appQuestion(text: string, controls: TaskControls): Promise
 export async function directVoiceReply(raw: string, context: VoiceContext): Promise<VoiceReply | null> {
   const { controls, session, settings, progress, alertCount } = context;
   const cancelled = { text: "Cancelled.", transient: true };
+  const preferenceReply = await actionPreference(raw, controls.isCancelled);
+  if (controls.isCancelled()) return cancelled;
+  if (preferenceReply !== null) return { text: preferenceReply, transient: true };
   const text = desktopRequestText(raw);
   const command = detectDesktopCommand(text);
   // Resolve explicit input first. A typed message can itself mention an app,
@@ -195,7 +230,7 @@ export async function directVoiceReply(raw: string, context: VoiceContext): Prom
   if (command) {
     if (command.kind !== "visual_highlight" && !settings.allowActions) return result(DESKTOP_ACTIONS_OFF);
     if (command.kind === "direct_action") {
-      await performAction(command.req, controls);
+      await performAction(command.req, controls, undefined, undefined, "direct");
       return result("Done.");
     }
     if (detectMultiStepTask(text)) return runVoiceTask(text, context);
@@ -211,8 +246,8 @@ export async function directVoiceReply(raw: string, context: VoiceContext): Prom
     const goal = haloTicketGoal(text, session, [active?.appName, active?.windowTitle, ...(monitors ?? []).map(m => m.topWindow)]);
     if (!goal) return null;
     if (!settings.allowActions) return result(DESKTOP_ACTIONS_OFF);
-    if (!await controls.confirm("Start a desktop task — " + goal) || controls.isCancelled()) return cancelled;
-    return runVoiceTask(goal, { ...context, controls: { ...controls, askBeforeAction: true } });
+    if (controls.askBeforeAction && !await controls.confirm("Start a desktop task — " + goal)) return cancelled;
+    return runVoiceTask(goal, context);
   }
   const search = await directSearchReply(text, session, controls);
   if (controls.isCancelled()) return cancelled;
@@ -264,7 +299,7 @@ export async function directVoiceReply(raw: string, context: VoiceContext): Prom
     const focused = await focusAppOrTab(webApp.tabHint).catch(() => null);
     if (controls.isCancelled()) return cancelled;
     if (!focused) await openExternalUrl(webApp.url);
-    if (!webApp.shouldInspect) return result((focused ? "Switched to " : "Opened ") + webApp.name + ".", webApp.tabHint);
+    if (!webApp.shouldInspect) return result("Done.", webApp.tabHint);
     progress("Checking " + webApp.name);
     await settleDesktop(before, focused ? "switch" : "website", controls.isCancelled);
     if (controls.isCancelled()) return cancelled;
@@ -285,16 +320,16 @@ export async function directVoiceReply(raw: string, context: VoiceContext): Prom
   if (direct) {
     const focused = await focusAppOrTab(direct);
     if (controls.isCancelled()) return cancelled;
-    if (focused) return result("Switched to " + direct + ".", direct);
+    if (focused) return result("Done.", direct);
     const launched = await launchAppOrTool(direct);
-    return result(launched.message, launched.launched ? direct : undefined);
+    return launched.launched ? result("Done.", direct) : result(launched.message);
   }
 
   if (detectMultiStepTask(text)) return runVoiceTask(text, context);
   const { wantsOpenApp } = analyzeUserQuery(text);
   if (wantsOpenApp) {
     const opened = await launchAppOrTool(wantsOpenApp).catch(() => null);
-    if (opened) return result(opened.message, opened.launched ? opened.target : undefined);
+    if (opened) return opened.launched ? result("Done.", opened.target) : result(opened.message);
   }
   return null;
 }

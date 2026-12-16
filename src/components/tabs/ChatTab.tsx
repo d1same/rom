@@ -124,10 +124,10 @@ import { SessionControls } from "../ui/SessionControls";
 import { followRequest } from "../../lib/assistant/foreground";
 import { isGuidedClick, isPointerQuestion } from "../../lib/assistant/guidance";
 import { isApproval, parseInterruption, performAction } from "../../lib/assistant/confirmation";
-import { appQuestion, directSearchReply, haloTicketGoal, pendingSiteSearch, privateWebFallback } from "../../lib/assistant/voiceRoutes";
+import { appQuestion, directSearchReply, haloTicketGoal, pendingSiteSearch, privateWebFallback, requestedTask } from "../../lib/assistant/voiceRoutes";
 import { namedAppAction } from "../../lib/assistant/namedApp";
 import { useAssistantSession } from "../../lib/assistant/useAssistantSession";
-import { learnReplyStyle, parseStylePreference, replyStylePrompt } from "../../lib/assistant/preferences";
+import { actionPreference, learnReplyStyle, parseStylePreference, replyStylePrompt } from "../../lib/assistant/preferences";
 import { monitorHint, parseWatch } from "../../lib/assistant/screens";
 
 export type ChatMode = "ask" | "fix" | "shrink" | "reply";
@@ -803,8 +803,8 @@ export const ChatTab: React.FC<Props> = ({
               });
             }
             try {
-              const res = await performAction(desktopAct, controls);
-              reply(res.message);
+              await performAction(desktopAct, controls, undefined, undefined, "direct");
+              reply("Done.");
             } catch (err) {
               reply(err instanceof Error ? err.message : String(err));
             }
@@ -840,6 +840,12 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         if (!opts?.forceMode && !opts?.followUp && !useForceWeb && !img) {
+          const preferenceReply = await actionPreference(text, controls.isCancelled);
+          if (controls.isCancelled()) return;
+          if (preferenceReply !== null) {
+            pushRom({ text: preferenceReply, localOnly: true });
+            return;
+          }
           const named = await namedAppAction(actionText, controls, settings.allowActions);
           if (controls.isCancelled()) return;
           if (named !== null) {
@@ -855,7 +861,6 @@ export const ChatTab: React.FC<Props> = ({
             pushRom({
               text: search.text,
               localOnly: search.transient,
-              statusNote: search.session?.query ? "Opened " + search.session.site + " search" : undefined,
             });
             return;
           }
@@ -927,7 +932,7 @@ export const ChatTab: React.FC<Props> = ({
               reply(DESKTOP_ACTIONS_OFF);
               return;
             }
-            if (!await controls.confirm("Start a desktop task — " + ticketGoal) || controls.isCancelled()) {
+            if (controls.askBeforeAction && !await controls.confirm("Start a desktop task — " + ticketGoal)) {
               reply("Cancelled.");
               return;
             }
@@ -948,7 +953,7 @@ export const ChatTab: React.FC<Props> = ({
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
                 );
               },
-              controls: ticketGoal ? { ...controls, askBeforeAction: true } : controls,
+              controls,
             });
             if (controls.isCancelled()) return;
             if (result.ok && !result.cancelled && result.answer.trim()) {
@@ -1847,7 +1852,7 @@ export const ChatTab: React.FC<Props> = ({
             }
             if (controls.isCancelled()) return;
             const res = await launchAppOrTool(target);
-            pushRom({ text: res.message });
+            pushRom({ text: res.launched ? "Done." : res.message });
             return;
           }
 
@@ -1857,7 +1862,7 @@ export const ChatTab: React.FC<Props> = ({
             const ok = await focusWindowBeacon(target);
             pushRom({
               text: ok
-                ? `Jumped to "${target}".`
+                ? "Done."
                 : `Couldn't find an open window matching "${target}".`,
             });
             return;
@@ -2217,7 +2222,9 @@ export const ChatTab: React.FC<Props> = ({
           if (delegatedGoal) {
             speechBuf?.cancel();
             const allowed = settings.allowActions && useMode === "ask" && !opts?.forceMode && !img && !wantLiveWeb;
-            if (!allowed || !await controls.confirm("Start a desktop task — " + delegatedGoal)) {
+            const requested = requestedTask(text, delegatedGoal);
+            const review = controls.askBeforeAction || !requested;
+            if (!allowed || (review && !await controls.confirm("Start a desktop task — " + delegatedGoal))) {
               if (!controls.isCancelled()) updateTurn(prev => prev.map(m => m.id === romId
                 ? { ...m, text: allowed ? "Cancelled." : "I can’t run desktop actions in this mode.", statusNote: undefined }
                 : m));
@@ -2230,7 +2237,7 @@ export const ChatTab: React.FC<Props> = ({
               )
             );
             const result = await runDesktopAgentTask({
-              goal: delegatedGoal,
+              goal: requested ? text : delegatedGoal,
               allowActions: settings.allowActions,
               spokenStyle: liveAutoSpeakRef.current,
               activeSession: activeSessionRef.current,
@@ -2240,7 +2247,7 @@ export const ChatTab: React.FC<Props> = ({
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
                 );
               },
-              controls: { ...controls, askBeforeAction: true },
+              controls: requested ? controls : { ...controls, askBeforeAction: true },
             });
             if (controls.isCancelled()) return;
             updateTurn((prev) =>

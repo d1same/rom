@@ -773,7 +773,7 @@ export function recheckControl(
     const changed = windowToken ? current.windowToken !== windowToken : !inspectedLabel || current.inspectedLabel !== inspectedLabel;
     const selected = description ? matchAccessibleControl(description, current.uiElements ?? []) : null;
     const matches = current.uiElements?.filter((el) => el.name === name && el.role === role) ?? [];
-    if (changed || (stillMatches && !stillMatches(current)) || (description && (!selected || "problem" in selected || !matches.includes(selected.mark) ||
+    if (current.privacyBlocked || changed || (stillMatches && !stillMatches(current)) || (description && (!selected || "problem" in selected || !matches.includes(selected.mark) ||
         selected.mark.absX !== absX || selected.mark.absY !== absY)) ||
         !screenPoint(current, absX, absY) || (unique && matches.length !== 1) ||
         !matches.some((el) => el.absX === absX && el.absY === absY && el.width === width && el.height === height)) {
@@ -873,7 +873,7 @@ export async function runDesktopAgentTask(
   if (directSearch) {
     try {
       const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
-      onProgress?.(`Searching ${target.siteName} for ${target.query}...`);
+      onProgress?.("Searching…");
       if (isCancelled()) return stopped();
       if (controls.askBeforeAction && !await controls.confirm("Search " + target.siteName + " for " + target.query)) {
         return { ...stopped(), answer: "Cancelled." };
@@ -889,7 +889,7 @@ export async function runDesktopAgentTask(
           ok: true,
           stepsTaken,
           targetApp: target.siteName.toLowerCase(),
-          answer: `Searching ${target.siteName} for ${target.query}.`,
+          answer: "Done.",
         };
       }
       agentHint = `__agent__:${target.siteName.toLowerCase()}`;
@@ -909,7 +909,7 @@ export async function runDesktopAgentTask(
       const skipWords = new Set(["this", "that", "it", "the", "a", "an", "my", "tab", "window", "page", "link", "first", "second"]);
       if (!skipWords.has(appCandidate.toLowerCase())) {
         try {
-          onProgress?.(`Opening ${appCandidate}...`);
+          onProgress?.("Opening…");
           if (controls.askBeforeAction && !await controls.confirm("Open " + appCandidate)) {
             return { ...stopped(), answer: "Cancelled." };
           }
@@ -947,6 +947,7 @@ Use click_and_type only for an Edit or ComboBox. Limit text to 500 characters. E
 Draft replies without sending. Never submit a form, post, purchase or check out. Avoid browser tabs, address bar, extensions and bookmarks.
 {"action":"done","answer":"The displayed total is $15."}
 Use done only for an observed answer or a completed action in the recorded steps. Never claim unexecuted input. If blocked return {"action":"done","answer":""}.
+For a completed action alone, answer "Done." without repeating the request. Keep any requested facts or explanations.
 ${ticketLookup ? "Stay inside the ticket application. Use its search field for the client and subject if needed, then recheck results. Open only one matching ticket and inspect its details before done. Never send, post, edit tickets or use a public search. Stop if multiple results could match." : ""}
 Keep the answer to ${spokenStyle ? "one spoken sentence" : "one or two sentences"}.`;
   const systemPrompt = `${commonPrompt}
@@ -1143,7 +1144,9 @@ No image is available. Only use listed, uniquely named controls by elementId. Al
         ok: true,
         stepsTaken,
         targetApp: domainKey !== "desktop" ? domainKey : undefined,
-        answer: doneAns,
+        answer: ticketLookup && /^(?:i(?:'ve| have)? )?(?:opened|selected)\b[^.!?]*[.!]?$/i.test(doneAns)
+          && !/\b(?:read|tell|what|which|summari[sz]e|explain|describe|check|report)\b/i.test(taskText)
+          ? "Done." : doneAns,
       };
     }
 
@@ -1244,9 +1247,7 @@ No image is available. Only use listed, uniquely named controls by elementId. Al
           continue;
         }
 
-        const defaultAnswer = isSearchOrNav
-          ? "Searched for " + textToType + "."
-          : "Typed into " + label + " — ready to review.";
+        const defaultAnswer = isSearchOrNav ? "Done." : "Typed — ready to review.";
         if (controls.canLearn()) void recordProceduralSkill(
           domainKey,
           goal.slice(0, 80),
@@ -1286,7 +1287,7 @@ No image is available. Only use listed, uniquely named controls by elementId. Al
             return {
               ok: true,
               stepsTaken,
-              answer: `Opened ${rawUrl.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0]}.`,
+              answer: "Done.",
             };
           }
           await settleDesktop(before, "website", isCancelled);
@@ -1329,15 +1330,20 @@ No image is available. Only use listed, uniquely named controls by elementId. Al
         const nx = typeof decision.x === "number" ? decision.x : 0.5;
         const ny = typeof decision.y === "number" ? decision.y : 0.5;
         const coords = resolveTargetCoords(awareness, decision.elementId, nx, ny);
-        const label = (coords.resolvedLabel || decision.label || decision.note || "Target").trim().slice(0, 64);
-        onProgress?.(`Step ${step}: Clicking ${label}`);
+        const label = (coords.resolvedLabel || decision.label || decision.note || "Target").trim();
+        onProgress?.(`Step ${step}: Clicking…`);
+        // Only bypass a prompt when a local parse of the request independently
+        // identifies this exact control. The planner cannot authorize a click.
+        const explicitClick = taskText.match(/(?:^|\b(?:then|and)\s+)(?:click(?: on)?|select)\s+(.+?)[.?!]*$/i)?.[1];
+        const match = explicitClick && matchAccessibleControl(explicitClick, awareness.uiElements ?? []);
+        const requested = awareness.windowToken && coords.mark && match && "mark" in match && match.mark === coords.mark;
 
         await performAction({
           kind: "click",
           ...desktopInputPoint(coords),
           label,
-        }, coords.mark && !controlsOnly ? controls : { ...controls, askBeforeAction: true },
-        coords.mark && recheckControl(awareness, coords.mark, controlsOnly), awareness.windowToken);
+        }, requested ? controls : { ...controls, askBeforeAction: true },
+        coords.mark && recheckControl(awareness, coords.mark, controlsOnly, requested ? explicitClick : undefined), awareness.windowToken);
         stepsTaken += 1;
         if (ticketLookup) ticketSelection = postFp;
         stepHistory.push(`Clicked "${label}"`);
@@ -1413,7 +1419,6 @@ export interface LocatedTarget {
   normY: number;
   label: string;
   mark?: UiElementMark;
-  requireApproval?: boolean;
   matchedDescription?: string;
 }
 
@@ -1460,7 +1465,6 @@ export async function locateVisualTargetWithAI(
     return {
       ...loc,
       label: match.position ? loc.label + " (" + match.position + ")" : loc.label,
-      requireApproval: match.requireApproval,
       matchedDescription: exactOnly ? undefined : targetDesc,
     };
   }
@@ -1841,6 +1845,7 @@ export function buildJarvisVoiceSystemPrompt(
   // Static prefix first (byte-for-byte stable across turns for Ollama/llama.cpp KV-cache reuse!)
   const staticCore = `You are Rom — a razor-sharp, direct personal AI desktop assistant on Windows.
 - BE DIRECT AND FAST: Answer in 1 to 2 short spoken sentences max.
+- For actions call the tool immediately without narrating the request or asking for a yes/no. The app handles any necessary approvals.
 - NEVER repeat the user's question back, NEVER explain obvious steps they already know, NEVER tell them "go here and click that" when a tool can do it, and NEVER pad with filler intros ("Sure!", "Here's how you can...").
 - TOOL RULES (pick the single sharpest tool immediately):
   * Searching a known website or webmail (Amazon, YouTube, Google, Gmail, Outlook Web, eBay, Walmart, Best Buy, Target, Costco, Newegg, Micro Center, Reddit, GitHub, Wikipedia, Google Maps, Spotify, Netflix, LinkedIn, Stack Overflow, Microsoft Learn, PowerShell Gallery, NVD CVE, Yelp, Zillow, Apple): ALWAYS call search_website(site, query) — opens exact search results directly with 100% accuracy!

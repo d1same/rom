@@ -174,7 +174,7 @@ impl Default for RomSettings {
             second_brain_enabled: true,
             second_brain_path: default_second_brain_path(),
             allow_actions: false,
-            ask_before_action: true,
+            ask_before_action: false,
             user_style_samples: Vec::new(),
             known_clients: Vec::new(),
             rabbit_hole_minutes: 25,
@@ -346,5 +346,21 @@ impl RomSettings {
             copy.lan_server_api_key = security::TOKEN_MASK_SENTINEL.to_string();
         }
         copy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RomSettings;
+
+    #[test]
+    fn direct_mode_keeps_input_permission_separate_and_respects_saved_approval() {
+        let fresh: RomSettings = serde_json::from_str("{}").unwrap();
+        assert!(!fresh.allow_actions && !fresh.ask_before_action);
+        let saved: RomSettings =
+            serde_json::from_str(r#"{"allowActions":true,"askBeforeAction":true}"#).unwrap();
+        assert!(saved.allow_actions && saved.ask_before_action);
+        let stored = serde_json::to_value(saved).unwrap();
+        assert_eq!(stored["askBeforeAction"], true);
     }
 }

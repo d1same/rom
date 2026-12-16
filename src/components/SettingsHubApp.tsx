@@ -1492,7 +1492,7 @@ export const SettingsHubApp: React.FC = () => {
                     <div>
                       <div className="font-medium text-[11px]">Ask before every desktop input</div>
                       <div className="text-[10px] text-[var(--rom-text-muted)]">
-                        Confirm by voice or in chat. Typing and email drafts always need approval.
+                        When off, clear requests run right away. Sensitive actions and AI-generated drafts still need approval.
                       </div>
                     </div>
                     <input

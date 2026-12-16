@@ -98,7 +98,7 @@ export const DEFAULT_SETTINGS: RomSettings = {
   secondBrainEnabled: true,
   secondBrainPath: "",
   allowActions: false,
-  askBeforeAction: true,
+  askBeforeAction: false,
   userStyleSamples: [],
   knownClients: [],
   rabbitHoleMinutes: 25,

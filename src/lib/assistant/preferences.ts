@@ -1,5 +1,25 @@
 import type { RomSettings } from "../../types/rom";
-import { listMemories, upsertSemanticMemory } from "../tauriApi";
+import { getSettings, listMemories, updateSettings, upsertSemanticMemory } from "../tauriApi";
+
+// Only a complete user turn changes this device preference. A draft, quoted
+// instruction, model proposal or remembered preference cannot change it.
+export async function actionPreference(raw: string, isCancelled: () => boolean): Promise<string | null> {
+  const request = raw.trim().toLowerCase().replace(/[’]/g, "'").replace(/\s+/g, " ")
+    .replace(/^(?:(?:hey )?(?:rom|kibo)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:from now on[, ]+)?/, "")
+    .replace(/(?:,? please)?[.?!]*$/, "");
+  const off = /^(?:stop asking|don't ask|do not ask)(?: me)?(?: for (?:confirmation|approval))? before (?:every |each |doing |taking )?(?:desktop )?actions?$/.test(request)
+    || /^(?:(?:turn off|disable) action confirmations|(?:run|do) (?:my )?actions without (?:asking|confirmation)|stop asking (?:me )?for confirmation)$/.test(request);
+  const on = /^(?:(?:turn on|enable) action confirmations|(?:always )?ask(?: me)?(?: for (?:confirmation|approval))? before (?:every |each |doing |taking )?(?:desktop )?actions?)$/.test(request);
+  if (!off && !on) return null;
+  if (isCancelled()) return "Stopped.";
+  const current = await getSettings();
+  if (isCancelled()) return "Stopped.";
+  if (current.askBeforeAction !== on) {
+    await updateSettings({ ...current, askBeforeAction: on });
+  }
+  if (!current.allowActions) return "Saved. Desktop input is still off in Brain & Safety.";
+  return on ? "I’ll ask before desktop input." : "I’ll run routine actions directly.";
+}
 
 const STYLE_KEY = "Rom reply length";
 const styles = {
