@@ -15,6 +15,7 @@ export async function checkPlanner(loadTsModule) {
   let responses = [];
   let snapshot = frame;
   let approve = true;
+  const afterInput = [];
   const api = {
     inspectDesktopAwareness: async () => snapshot,
     desktopReadiness: async () => null,
@@ -29,6 +30,7 @@ export async function checkPlanner(loadTsModule) {
     previewDesktopAction: async () => ({ appName: "Notes.exe", token: "window-1" }),
     executeDesktopAction: async request => {
       inputs.push(request);
+      if (afterInput.length) snapshot = afterInput.shift();
       return { ok: true, message: "Accepted." };
     },
   };
@@ -133,4 +135,39 @@ export async function checkPlanner(loadTsModule) {
   assert.equal(inputs[0].x, 200);
   assert.equal(inputs[0].y, 150);
   assert.equal(inputs[0].pressEnter, false);
+
+  const ticketGoal = "Search Halo for the Orion ticket about a video meeting and open it";
+  const search = { ...frame, inspectedLabel: "Cordon.exe — Tickets", screenImageBase64: "list",
+    uiElements: [{ ...field, name: "Search tickets" }] };
+  const matches = { ...search, screenImageBase64: "matches",
+    uiElements: [{ ...field, role: "Link", id: 14, name: "Orion video meeting" }] };
+  const searchStep = { ...type, text: "Orion video meeting", pressEnter: true, continueAfter: false };
+  const opened = { action: "done", answer: "Opened the video meeting ticket." };
+  const select = { action: "click", elementId: 14 };
+  snapshot = search;
+  afterInput.push(matches, { ...matches, screenImageBase64: "ticket details" });
+  const ticket = await plan(ticketGoal, searchStep, select, opened);
+  assert.equal(ticket.ok, true);
+  assert.equal(ticket.answer, opened.answer);
+  assert.equal(requests.length, 3);
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[0].pressEnter, true);
+  assert.equal(inputs[1].kind, "click");
+  assert.match(confirmations[1], /Orion video meeting/);
+  assert.equal(pages.length, 0);
+
+  snapshot = search;
+  afterInput.push(matches);
+  const premature = await plan(ticketGoal, searchStep, opened);
+  assert.equal(premature.ok, false);
+  assert.equal(premature.stepsTaken, 1);
+  assert.match(premature.answer, /couldn’t verify/);
+  assert.equal((await plan(ticketGoal, select, opened)).ok, false, "unchanged view is not evidence of an open ticket");
+  assert.equal((await plan(ticketGoal, { action: "navigate_url", url: "https://example.com" })).ok, false);
+  assert.equal(pages.length, 0);
+  snapshot = { ...frame, inspectedLabel: "Browser [requested 'halo' — tab missing]" };
+  const wrongWindow = await plan(ticketGoal, searchStep);
+  assert.equal(wrongWindow.ok, false);
+  assert.equal(requests.length + confirmations.length + inputs.length, 0);
+
 }

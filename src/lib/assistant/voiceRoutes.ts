@@ -1,20 +1,22 @@
-import type { RomSettings } from "../../types/rom";
+import type { JarvisToolCall, RomSettings } from "../../types/rom";
 import {
   askOllamaStream, buildSiteSearchUrl, completeAllRadarItems, focusAppOrTab,
-  desktopReadiness, inspectDesktopAwareness, launchAppOrTool, listInstalledApps, listRadarItems,
+  desktopReadiness, getActiveContext, inspectDesktopAwareness, launchAppOrTool, listInstalledApps, listMonitors, listRadarItems,
   openExternalUrl, toggleHud,
 } from "../tauriApi";
 import {
   type ActiveSessionContext, analyzeUserQuery, DESKTOP_ACTIONS_OFF, desktopRequestText, detectDesktopCommand, detectMultiStepTask,
   detectScreenFollowUpHint, formatCurrentLocalDateTime, formatDesktopAwarenessContext,
-  parseDirectSiteSearch, parseDirectSwitchIntent,
-  parseDirectWebAppIntent, readDisplays, runDesktopAgentTask, selectAwarenessImages,
+  isActiveSessionFresh, missingSearchSite, needsTicketContext, parseDirectSiteSearch, parseDirectSwitchIntent, privateWebQuery,
+  parseDirectWebAppIntent, readDisplays, runDesktopAgentTask, selectAwarenessImages, spokenRequest,
 } from "../jarvisBrain";
 import { isPointerQuestion, type ControlGuide } from "./guidance";
 import { settleDesktop } from "./desktopTiming";
 import { performAction, type TaskControls } from "./confirmation";
 import { learnReplyStyle, parseStylePreference } from "./preferences";
 import { monitorHint, parseWatch, type ScreenWatch } from "./screens";
+import { namedAppAction } from "./namedApp";
+import { confirmedShortcut, quickReply } from "./quickReplies";
 
 export interface VoiceContext {
   controls: TaskControls;
@@ -31,6 +33,120 @@ export interface VoiceReply {
   text: string;
   transient?: boolean;
   session?: ActiveSessionContext;
+}
+
+// A failed direct site match is not consent to send an in-app search to a
+// public provider. Keep the original wording available for the app/model.
+export function privateWebFallback(text: string): boolean {
+  if (privateWebQuery(text)) return true;
+  const request = spokenRequest(text);
+  if (!/^(?:search|look up|find|google)\b/i.test(request)) return false;
+  return /\b(?:on|in|within)\s+(?!(?:the )?(?:web|internet)\b)\S/i.test(request) ||
+    /^(?:search|look up|find|google)\s+(?:for\s+)?(?:my|our|this|that|teams|slack|outlook|gmail|drive|onedrive|halo|jira)\b/i.test(request);
+}
+
+// Only structured model proposals pass through here. Direct user commands
+// have their own routing. A null result allows the handler's next check.
+export async function reviewVoiceTool(
+  tool: JarvisToolCall, userText: string, screenHint: string | null,
+  controls: TaskControls, settings: () => RomSettings,
+): Promise<string | null> {
+  const { name, arguments: args } = tool;
+  const blocked = () => {
+    if (controls.isCancelled()) return "Cancelled.";
+    if (name === "act_on_screen" && !settings().allowActions) return DESKTOP_ACTIONS_OFF;
+    if (name === "web_lookup" && !settings().autoWebSearch) return "Auto Live Web Search is off in Settings.";
+    if (name === "remember_fact" && !controls.canRecall()) return "Memory is off in Brain and Safety.";
+    return null;
+  };
+  const reason = blocked();
+  if (reason) return reason;
+  const arg = (key: string) => typeof args[key] === "string" ? args[key].trim() : "";
+  const query = arg("query");
+  if (name === "search_website" || name === "web_lookup") {
+    if (!query) return "What should I search for?";
+    if (privateWebFallback(userText) || privateWebQuery(query)) {
+      return "I kept those private details out of the web search.";
+    }
+  }
+  let summary: string;
+  switch (name) {
+    case "open_app_or_url": summary = "Open " + arg("target"); break;
+    case "switch_to_app_or_tab": summary = "Switch to " + arg("target"); break;
+    case "search_website": summary = "Search " + arg("site") + " for " + query; break;
+    case "web_lookup": summary = "Search the web for " + query; break;
+    case "inspect_screen": summary = "Read the screen for " + (screenHint || "the active window"); break;
+    case "network_check": {
+      const kind = arg("kind").toLowerCase() || "ping";
+      if (!["ip", "dns", "ping", "port"].includes(kind)) return "Unknown diagnostic.";
+      summary = "Run a " + kind + " check" + (arg("target") ? " for " + arg("target") : "");
+      break;
+    }
+    case "act_on_screen":
+      summary = "Start a desktop task — " + (arg("goal") || userText) +
+        (arg("target_app") ? " on " + arg("target_app") : "");
+      break;
+    case "check_outlook": {
+      const mode = arg("mode") || "unread_emails";
+      if (/\bgmail\b/i.test(userText)) {
+        if (mode === "create_draft") return "I couldn't prepare a Gmail draft.";
+        summary = mode === "search_emails" && query ? "Search Gmail for " + query : "Open Gmail";
+      } else if (mode === "create_draft") {
+        return null; // The draft handler confirms the recipient, subject and preview.
+      } else if (mode === "today_calendar") summary = "Read your Outlook calendar";
+      else if (mode === "search_emails" && query) summary = "Search your Outlook emails for " + query;
+      else if (mode === "unread_emails") summary = "Read unread Outlook emails";
+      else return "Please specify what to check in Outlook.";
+      break;
+    }
+    case "remember_fact":
+    case "schedule_reminder":
+      // Both handlers confirm the full details before saving.
+    case "calculate":
+      return null;
+    default: return "I couldn't verify that action.";
+  }
+  if (!await controls.confirm(summary)) return "Cancelled.";
+  return blocked();
+}
+
+export function pendingSiteSearch(session: ActiveSessionContext | null): boolean {
+  return session?.kind === "site_search" && !!session.site && !session.query && !session.targetApp;
+}
+
+export async function directSearchReply(
+  text: string, session: ActiveSessionContext | null, controls: TaskControls,
+): Promise<VoiceReply | null> {
+  const missing = missingSearchSite(text, session);
+  if (missing) return {
+    text: "What should I search for on " + missing + "?",
+    session: { kind: "site_search", site: missing, updatedAt: Date.now() }, transient: true,
+  };
+  const search = parseDirectSiteSearch(text, session);
+  if (!search || search.hasFollowUp) return null;
+  const cancelled = { text: "Cancelled.", transient: true };
+  if (controls.isCancelled()) return cancelled;
+  const target = await buildSiteSearchUrl(search.site, search.query);
+  if (controls.isCancelled()) return cancelled;
+  if (search.inferredSite && controls.askBeforeAction &&
+      !await controls.confirm("Search " + target.siteName + " for " + target.query)) return cancelled;
+  if (controls.isCancelled()) return cancelled;
+  await openExternalUrl(target.url);
+  const reply = "Searching " + target.siteName + " for " + target.query + ".";
+  return { text: reply, session: {
+    kind: "site_search", site: target.siteName, query: target.query, url: target.url,
+    targetApp: target.siteName.toLowerCase(), lastSummary: reply, updatedAt: Date.now(),
+  } };
+}
+
+// A ticket description is never an app to launch or a public web search.
+export function haloTicketGoal(text: string, session: ActiveSessionContext | null, titles: (string | null | undefined)[]): string | null {
+  if (!needsTicketContext(text) || /\b(?:jira|servicenow|zendesk|freshdesk)\b/i.test(text)) return null;
+  const halo = /\b(?:halo(?:\s*psa)?|cordon)\b/i;
+  if (halo.test(text)) return text;
+  const current = isActiveSessionFresh(session) ? session.targetApp : null;
+  return [current, ...titles].some(title => title && halo.test(title))
+    ? text.replace(/[.?!]+$/, "") + " on Halo" : null;
 }
 
 function result(text: string, targetApp?: string, kind: ActiveSessionContext["kind"] = "desktop_task"): VoiceReply {
@@ -86,6 +202,24 @@ export async function directVoiceReply(raw: string, context: VoiceContext): Prom
     progress("Looking…");
     return result(await context.guide.pointOrAct(command, controls, settings.allowActions));
   }
+  const named = await namedAppAction(text, controls, settings.allowActions);
+  if (controls.isCancelled()) return cancelled;
+  if (named !== null) return { text: named, transient: true };
+  if (needsTicketContext(text)) {
+    const [active, monitors] = await Promise.all([getActiveContext().catch(() => null), listMonitors().catch(() => [])]);
+    if (controls.isCancelled()) return cancelled;
+    const goal = haloTicketGoal(text, session, [active?.appName, active?.windowTitle, ...(monitors ?? []).map(m => m.topWindow)]);
+    if (!goal) return null;
+    if (!settings.allowActions) return result(DESKTOP_ACTIONS_OFF);
+    if (!await controls.confirm("Start a desktop task — " + goal) || controls.isCancelled()) return cancelled;
+    return runVoiceTask(goal, { ...context, controls: { ...controls, askBeforeAction: true } });
+  }
+  const search = await directSearchReply(text, session, controls);
+  if (controls.isCancelled()) return cancelled;
+  if (search) return search;
+  const instant = await quickReply(raw) ?? await confirmedShortcut(raw, controls);
+  if (controls.isCancelled()) return cancelled;
+  if (instant !== null) return { text: instant, transient: true };
   const watch = parseWatch(text);
   if (watch) return { text: context.watch.handle(watch), transient: true };
   const preference = parseStylePreference(text);
@@ -154,20 +288,6 @@ export async function directVoiceReply(raw: string, context: VoiceContext): Prom
     if (focused) return result("Switched to " + direct + ".", direct);
     const launched = await launchAppOrTool(direct);
     return result(launched.message, launched.launched ? direct : undefined);
-  }
-
-  const search = parseDirectSiteSearch(text);
-  if (search && !search.hasFollowUp) {
-    const target = await buildSiteSearchUrl(search.site, search.query).catch(() => null);
-    if (target) {
-      if (controls.isCancelled()) return cancelled;
-      await openExternalUrl(target.url);
-      const reply = "Searching " + target.siteName + " for " + target.query + ".";
-      return { text: reply, session: {
-        kind: "site_search", site: target.siteName, query: target.query, url: target.url,
-        targetApp: target.siteName.toLowerCase(), lastSummary: reply, updatedAt: Date.now(),
-      } };
-    }
   }
 
   if (detectMultiStepTask(text)) return runVoiceTask(text, context);

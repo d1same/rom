@@ -194,7 +194,7 @@ fn update_monitor_titles(monitors: &mut [MonitorInfo], windows: &[OpenWindowSumm
 
 #[cfg(target_os = "windows")]
 pub(crate) fn populate_monitor_titles(monitors: &mut [MonitorInfo]) {
-    let (windows, _, _, _) = enumerate_desktop_windows(monitors, 0, 0);
+    let (windows, _, _, _) = enumerate_desktop_windows(monitors, 0, 0, None);
     update_monitor_titles(monitors, &windows);
 }
 
@@ -203,6 +203,7 @@ fn enumerate_desktop_windows(
     monitors: &[MonitorInfo],
     cursor_x: i32,
     cursor_y: i32,
+    requested: Option<binding::ControlTarget<'_>>,
 ) -> (
     Vec<OpenWindowSummary>,
     Option<OpenWindowSummary>,
@@ -243,6 +244,7 @@ fn enumerate_desktop_windows(
 
     struct CollectState<'a> {
         monitors: &'a [MonitorInfo],
+        requested: Option<binding::ControlTarget<'a>>,
         fg_raw: isize,
         cursor_raw: isize,
         items: Vec<OpenWindowSummary>,
@@ -278,7 +280,8 @@ fn enumerate_desktop_windows(
         let state = &mut *(lparam.0 as *mut CollectState);
         let raw_id = hwnd.0 as isize;
         let is_important = raw_id == state.fg_raw || raw_id == state.cursor_raw;
-        if state.items.len() >= 64
+        if state.requested.is_none()
+            && state.items.len() >= 64
             && !is_important
             && state
                 .monitors
@@ -290,7 +293,7 @@ fn enumerate_desktop_windows(
         let Some(mon_idx) = monitor_for_rect(state.monitors, x, y, width, height) else {
             return BOOL(1);
         };
-        state.items.push(OpenWindowSummary {
+        let window = OpenWindowSummary {
             binding: binding::WindowBinding::read(hwnd, &app_name, &title),
             app_name,
             title,
@@ -301,12 +304,21 @@ fn enumerate_desktop_windows(
             y,
             width,
             height,
-        });
+        };
+        // A named app on another display may be below the normal overview cap.
+        // Keep only exact candidates. Two are sufficient to reject ambiguity.
+        if let Some(request) = state.requested {
+            if !request.matches(&window) || state.items.len() >= 2 {
+                return BOOL(1);
+            }
+        }
+        state.items.push(window);
         BOOL(1)
     }
 
     let mut st = CollectState {
         monitors,
+        requested,
         fg_raw: fg_hwnd.0 as isize,
         cursor_raw: cursor_root_hwnd.0 as isize,
         items: Vec::new(),
@@ -352,8 +364,8 @@ pub fn inspect_desktop_awareness(
 
     let raw_hint = target_hint.unwrap_or_default();
     let trimmed_hint = raw_hint.trim();
-    let requested_token = binding::requested_token(trimmed_hint, include_vision)?;
-    let controls_only = trimmed_hint == "__controls__" || requested_token.is_some();
+    let requested = binding::requested_target(trimmed_hint, include_vision)?;
+    let controls_only = trimmed_hint == "__controls__" || requested.is_some();
     let foreground_only = trimmed_hint == "__foreground__";
     if foreground_only && include_vision {
         return Err("Live window context is text only.".into());
@@ -414,7 +426,7 @@ pub fn inspect_desktop_awareness(
         if let Some((_, win)) = &work_window {
             (Vec::new(), None, Some(win.clone()), false)
         } else {
-            enumerate_desktop_windows(&monitors, cursor_x, cursor_y)
+            enumerate_desktop_windows(&monitors, cursor_x, cursor_y, requested)
         };
     #[cfg(not(target_os = "windows"))]
     if foreground_only {
@@ -428,8 +440,8 @@ pub fn inspect_desktop_awareness(
         false,
     );
 
-    if let Some(token) = requested_token {
-        let verified = binding::resolve(&open_windows, token)?;
+    if let Some(request) = requested {
+        let verified = binding::resolve(&open_windows, request)?;
         open_windows.clear();
         window_under_cursor = None;
         active_window = Some(verified);
@@ -577,7 +589,24 @@ pub fn inspect_desktop_awareness(
         return Err("The selected window changed before inspection.".into());
     }
 
-    if let Some((rx, ry, rw, rh)) = target_rect {
+    if let (Some(_), Some((rx, ry, rw, rh))) = (requested, target_rect) {
+        #[cfg(target_os = "windows")]
+        {
+            let binding = selected.as_ref().ok_or("The selected window changed.")?;
+            let area = [rx, ry, rw, rh];
+            match window_probe::inspect_controls(area, binding, target_app_name.as_deref())? {
+                Some(controls) => {
+                    final_inspected_rect = Some(area);
+                    ui_elements = controls;
+                }
+                None => {
+                    privacy_blocked = true;
+                    active_window = None;
+                    inspected_label = "Protected area".into();
+                }
+            }
+        }
+    } else if let Some((rx, ry, rw, rh)) = target_rect {
         match win32::capture_region_rgba(rx, ry, rw, rh) {
             Err(win32::CaptureError::Privacy) | Ok((_, true)) => {
                 privacy_blocked = true;
@@ -599,6 +628,7 @@ pub fn inspect_desktop_awareness(
                             rh,
                             target_app_name.as_deref(),
                             selected.as_ref().map(|window| window.handle),
+                            false,
                         );
                         #[cfg(target_os = "windows")]
                         if selected

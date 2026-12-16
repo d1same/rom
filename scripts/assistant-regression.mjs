@@ -8,6 +8,9 @@ export async function checkAssistant(loadTsModule) {
   const prompts = [];
   const memories = new Map();
   const opened = [];
+  const searches = [];
+  let windowTitle = "Editor";
+  let appVisible = true;
   const overlays = [];
   let inspections = 0;
   const snapshot = {
@@ -21,6 +24,10 @@ export async function checkAssistant(loadTsModule) {
   let toolOk = true;
   let display;
   const api = {
+    getActiveContext: async () => ({ appName: "Editor", windowTitle }),
+    listMonitors: async () => [],
+    buildSiteSearchUrl: async (site, query) => ({ siteName: site, query, url: "https://example.invalid/search" }),
+    openExternalUrl: async (url) => { searches.push(url); },
     showScreenOverlay: async (content) => { overlays.push(content); },
     previewDesktopAction: async () => ({ appName: "Notes.exe", token: "Notes-1" }),
     executeDesktopAction: async (action, token) => {
@@ -32,7 +39,11 @@ export async function checkAssistant(loadTsModule) {
       opened.push(target);
       return { launched: true, target, message: "Opened " + target };
     },
-    inspectDesktopAwareness: async () => { inspections++; return snapshot; },
+    inspectDesktopAwareness: async (hint) => {
+      inspections++;
+      if (!appVisible && hint?.startsWith("__controls__:app:")) throw new Error("No matching app");
+      return snapshot;
+    },
     askOllamaStream: async (request) => {
       prompts.push(request);
       return decision;
@@ -55,8 +66,14 @@ export async function checkAssistant(loadTsModule) {
     ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
   });
   const { ControlGuide } = guidance;
-  const { directVoiceReply } = loadTsModule("src/lib/assistant/voiceRoutes.ts", {
+  const namedApp = loadTsModule("src/lib/assistant/namedApp.ts", {
     ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
+    "./desktopTiming": timing, "./screens": screens,
+  });
+  const { directVoiceReply, reviewVoiceTool } = loadTsModule("src/lib/assistant/voiceRoutes.ts", {
+    ...dependencies, "../jarvisBrain": brain, "./confirmation": actions,
+    "./namedApp": namedApp,
+    "./quickReplies": loadTsModule("src/lib/assistant/quickReplies.ts", dependencies),
     "./desktopTiming": timing, "./preferences": preferences, "./screens": screens, "./guidance": guidance,
   });
 
@@ -93,6 +110,43 @@ export async function checkAssistant(loadTsModule) {
     canLearn: () => false, canRecall: () => false,
   };
   const context = { guide: new ControlGuide(), controls, settings: { allowActions: true }, progress: () => {}, recentHistory: [] };
+  const options = { allowActions: true, autoWebSearch: true };
+  const review = (name, args, request = "Help me", policy = controls) =>
+    reviewVoiceTool({ name, arguments: args }, request, "Editor", policy, () => options);
+  for (const [name, args, match] of [
+    ["inspect_screen", {}, /read.*Editor/i],
+    ["act_on_screen", { goal: "Scroll down", target_app: "Notes" }, /Scroll down.*Notes/],
+    ["check_outlook", { mode: "today_calendar" }, /Outlook calendar/],
+    ["check_outlook", { mode: "search_emails", query: "Invoices" }, /Outlook.*Invoices/],
+    ["web_lookup", { query: "Office hours" }, /web.*Office hours/],
+    ["network_check", { kind: "ip" }, /ip check/i],
+    ["open_app_or_url", { target: "Notes" }, /Open Notes/],
+  ]) {
+    assert.equal(await review(name, args), "Cancelled.");
+    assert.match(summaries.at(-1), match);
+  }
+  assert.equal(await review("check_outlook", { mode: "search_emails", query: "Reports" }, "Use Gmail"), "Cancelled.");
+  assert.match(summaries.at(-1), /Gmail.*Reports/);
+  const before = summaries.length;
+  const ticket = "Hello. Can you open my sample ticket for a meeting?";
+  assert.match(await review("web_lookup", {}), /what should I search/i);
+  assert.match(await review("search_website", { site: "Google", query: "Meeting" }, ticket), /private details/i);
+  assert.match(await review("web_lookup", { query: "[REDACTED]" }), /private details/i);
+  for (const text of ["Search for launch notes in Teams", "Search my Outlook for updates", "Search for timelines on sample.invalid"]) {
+    assert.match(await review("web_lookup", { query: "Updates" }, text), /private details/i);
+  }
+  assert.equal(await review("check_outlook", { mode: "create_draft" }), null);
+  assert.equal(await review("calculate", { expression: "1+1" }), null);
+  assert.match(await review("remember_fact", { fact: "Preference" }), /memory is off/i);
+  options.autoWebSearch = false;
+  assert.match(await review("web_lookup", { query: "Recipe" }), /search is off/i);
+  options.allowActions = false;
+  assert.match(await review("act_on_screen", { goal: "Scroll" }), /actions are off/i);
+  assert.equal(summaries.length, before);
+  options.allowActions = true;
+  assert.match(await review("act_on_screen", { goal: "Scroll" }, "Help", {
+    ...controls, confirm: async () => { options.allowActions = false; return true; },
+  }), /actions are off/i, "turning actions off during approval should prevent execution");
   const ask = () => directVoiceReply("Do I have Notes installed?", context);
   assert.equal((await ask()).text, "Cancelled.");
   assert.equal(opened.length, 0);
@@ -275,6 +329,39 @@ export async function checkAssistant(loadTsModule) {
   assert.equal(inputs.at(-1).action.kind, "type_text");
   assert.equal(inputs.length, 6);
   assert.equal(actions.isApproval("Hey Kibo, yes, but wait"), false);
+
+  approve = false;
+  const missing = await directVoiceReply("Search Google for something.", context);
+  assert.match(missing.text, /what should I search for on Google/i);
+  const search = () => directVoiceReply("Search for calendar templates", { ...context, session: missing.session });
+  assert.equal((await search()).text, "Cancelled.");
+  assert.match(summaries.at(-1), /Google for calendar templates/i);
+  assert.match((await directVoiceReply("Search the web for my private tickets.", context)).text, /what should I search/i);
+  const launches = opened.length;
+  appVisible = false;
+  assert.equal(await directVoiceReply(ticket, context), null, "an unknown ticket context should reach the model");
+  assert.match((await directVoiceReply("Open my Teams chat with Riley", context)).text, /Teams.*window/i);
+  appVisible = true;
+  windowTitle = "HaloPSA";
+  snapshot.windowToken = "Notes-1";
+  snapshot.uiElements = [];
+  assert.equal((await directVoiceReply(ticket, context)).text, "Cancelled.");
+  assert.match(summaries.at(-1), /open my sample ticket for a meeting on Halo$/i);
+  assert.equal(opened.length, launches);
+  assert.equal(inputs.length, 6, "a hidden window or unavailable UIA rows must not generate input");
+  assert.equal(searches.length, 0);
+  approve = true;
+  assert.match((await search()).text, /searching Google for calendar templates/i);
+  assert.equal(searches.length, 1);
+  for (const prompt of [
+    "Hello. Can you search for calendar templates on Google for me?",
+    "On my browser, search for calendar templates.",
+    "Search for calendar templates.",
+  ]) {
+    const response = await directVoiceReply(prompt, { ...context, session: overview.session });
+    assert.match(response.text, /searching Google for calendar templates\.$/i);
+  }
+  assert.equal(searches.length, 4);
 
   const settings = { memoryEnabled: true, memoryAutoLearn: false };
   const short = preferences.parseStylePreference("I prefer short answers.");

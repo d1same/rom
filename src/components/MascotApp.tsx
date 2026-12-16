@@ -31,6 +31,7 @@ import {
   logFrontendDiag,
   onMicrophoneRelease,
   onRomEvent,
+  onAssistantChunk,
   openExternalUrl,
   openMailtoDraft,
   readClassicOutlookCalendar,
@@ -68,11 +69,10 @@ import {
 } from "../lib/jarvisBrain";
 import { resolveActiveSkills } from "../lib/skillPlaybooks";
 import { localSystemPrompt, memoryContext, recentTurns, withTimeout } from "../lib/assistant/localContext";
-import { confirmedShortcut, quickReply } from "../lib/assistant/quickReplies";
 import { scanAndRedactSecrets } from "../lib/secretGuard";
 import { isApproval, parseInterruption } from "../lib/assistant/confirmation";
 import { isGuidedClick } from "../lib/assistant/guidance";
-import { directVoiceReply, runVoiceTask, type VoiceContext, type VoiceReply } from "../lib/assistant/voiceRoutes";
+import { directVoiceReply, pendingSiteSearch, reviewVoiceTool, runVoiceTask, type VoiceContext, type VoiceReply } from "../lib/assistant/voiceRoutes";
 import { replyStylePrompt } from "../lib/assistant/preferences";
 import { followRequest } from "../lib/assistant/foreground";
 import { parseWatch } from "../lib/assistant/screens";
@@ -253,6 +253,7 @@ export const MascotApp: React.FC = () => {
           setMascotState("scanning");
         },
       };
+      if (pendingSiteSearch(context.session)) activeSessionRef.current = null;
       const recordVoicePair = (userText: string, romText: string) => {
         if (isCancelled()) return;
         const answer = scanAndRedactSecrets(romText).redactedText;
@@ -282,19 +283,16 @@ export const MascotApp: React.FC = () => {
           speakFinal(check);
           return;
         }
-        if (followRequest(safeInput, follow.active) === "start") watch.stop();
+        const followIntent = followRequest(safeInput, follow.active);
+        if (followIntent === "start") watch.stop();
         if (parseWatch(safeInput)?.kind === "start") follow.stop();
-        const followed = await follow.respond(safeInput, s.cloudProvider === "local", isCancelled);
-        if (isCancelled()) return;
-        if (followed !== null) {
-          speakFinal(followed);
-          return;
-        }
-        const instant = await quickReply(safeInput) ?? await confirmedShortcut(safeInput, controls);
-        if (isCancelled()) return;
-        if (instant !== null) {
-          speakFinal(instant);
-          return;
+        if (followIntent) {
+          const followed = await follow.respond(safeInput, s.cloudProvider === "local", isCancelled);
+          if (isCancelled()) return;
+          if (followed !== null) {
+            speakFinal(followed);
+            return;
+          }
         }
         const direct = await directVoiceReply(safeInput, context);
         if (isCancelled()) return;
@@ -393,8 +391,8 @@ export const MascotApp: React.FC = () => {
         let holdingDirective = false;
         let flushedHold = false;
 
-        unlistenChunk = await onRomEvent<{ requestId: string; delta: string }>(
-          "rom://ai-chunk",
+        unlistenChunk = await onAssistantChunk(
+          reqId,
           (ev) => {
             if (!isCancelled() && ev.requestId === reqId && ev.delta) {
               rawStream += ev.delta;
@@ -458,12 +456,11 @@ export const MascotApp: React.FC = () => {
         if (primaryTool) {
           speechBuf.cancel();
           const args = primaryTool.arguments ?? {};
-          const suggested = primaryTool.name === "open_app_or_url" ? "Open " + String(args.target || "")
-            : primaryTool.name === "switch_to_app_or_tab" ? "Switch to " + String(args.target || "")
-            : primaryTool.name === "search_website" ? "Search " + String(args.site || "") + " for " + String(args.query || safeInput)
-            : null;
-          if (suggested && !await controls.confirm(suggested)) {
-            speakFinal("Cancelled.");
+          const screenHint = typeof args.target_hint === "string" && args.target_hint.trim()
+            ? args.target_hint.trim() : activeSessionRef.current?.targetApp || null;
+          const blocked = await reviewVoiceTool(primaryTool, safeInput, screenHint, controls, () => settingsRef.current);
+          if (blocked) {
+            speakFinal(blocked);
             return;
           }
           if (isCancelled()) return;
@@ -471,7 +468,7 @@ export const MascotApp: React.FC = () => {
 
           if (primaryTool.name === "search_website") {
             const site = String(args.site || "").trim();
-            const q = String(args.query || safeInput).trim();
+            const q = String(args.query || "").trim();
             try {
               const target = await buildSiteSearchUrl(site, q);
               if (isCancelled()) return;
@@ -839,7 +836,7 @@ export const MascotApp: React.FC = () => {
               speakFinal(spoken);
             }
           } else if (primaryTool.name === "web_lookup") {
-            const q = String(args.query || safeInput).trim();
+            const q = String(args.query || "").trim();
             setVoiceNotice(`Searching web...`);
             const webRes = await withTimeout(webSearch(q, 4), 5000, null);
             if (!isCancelled()) setVoiceNotice(null);
@@ -892,6 +889,7 @@ export const MascotApp: React.FC = () => {
               speakFinal("Cancelled.");
               return;
             }
+            if (isCancelled() || !controls.canRecall()) return;
             await upsertSemanticMemory(cat, scanAndRedactSecrets(title).redactedText, scanAndRedactSecrets(fact).redactedText, 4);
             const spoken = `Got it, remembered ${title}.`;
             recordVoicePair(safeInput, spoken);
@@ -913,10 +911,7 @@ export const MascotApp: React.FC = () => {
             recordVoicePair(safeInput, spoken);
             speakFinal(spoken);
           } else if (primaryTool.name === "inspect_screen") {
-            const hint =
-              typeof args.target_hint === "string" && args.target_hint.trim()
-                ? args.target_hint.trim()
-                : activeSessionRef.current?.targetApp || null;
+            const hint = screenHint;
             setVoicePhase("looking");
             setMascotState("scanning");
             const freshAw = await withTimeout(inspectDesktopAwareness(hint, true), 6500, null);
@@ -979,6 +974,9 @@ export const MascotApp: React.FC = () => {
           } else {
             if (holdingDirective && !flushedHold && trimmedReply) {
               speechBuf.push(trimmedReply);
+            } else if (!holdingDirective && rawStream && turnRes.text.startsWith(rawStream)) {
+              // The streaming filter can hold a final word such as "function".
+              speechBuf.push(turnRes.text.slice(rawStream.length));
             }
             const spokenBeforeFlush = speechBuf.hasSpoken();
             speechBuf.flush();

@@ -6,6 +6,19 @@ use tokio::sync::oneshot;
 
 pub(crate) mod stream;
 
+// A provider may put Qwen tool syntax in assistant content when a template
+// or parser fails. Never turn that text into an authorization or spoken reply.
+pub(crate) fn contains_tool_markup(text: &str) -> bool {
+    static TAGS: OnceLock<regex::Regex> = OnceLock::new();
+    TAGS.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?im)(?:<\s*/?\s*\|?\s*(?:tool_calls?(?:_start|_end)?|function_call|function|parameter)\s*[>|=]",
+            r"|^\s*(?:parameter|function)\s*=\s*[a-z_][a-z0-9_]*\s*>",
+            r#"|^\s*\{\s*"(?:tool_calls|function_call)"\s*:)"#
+        )).expect("valid tool markers")
+    }).is_match(text)
+}
+
 pub(crate) fn local_token_limit(request_id: &str) -> Option<u32> {
     if request_id.starts_with("locate-") {
         Some(192)

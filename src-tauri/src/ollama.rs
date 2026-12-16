@@ -1,3 +1,6 @@
+mod openai;
+
+pub(crate) use openai::lan_tools;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -1181,20 +1184,13 @@ pub async fn stream_lan_chat(
         }
     }
 
-    // If `/api/chat` returned 404, seamlessly route to OpenAI-compatible `/v1/chat/completions` (`llama-server` / LM Studio)!
-    if resp.status().as_u16() == 404 {
-        return stream_lan_openai_compat(
-            app,
-            client,
-            &safe_base,
-            model,
-            api_key,
+    if openai::unsupported_chat_route(resp.status()) {
+        let reply = openai::complete(
+            app, client, &safe_base, model, api_key,
             openai_compat_messages(system_prompt, &[], user_prompt, cleaned_images),
-            max_tokens,
-            request_id,
-            total_started,
-        )
-        .await;
+            max_tokens, None, request_id, total_started,
+        ).await?;
+        return Ok(reply.text);
     }
 
     if !resp.status().is_success() {
@@ -1255,49 +1251,7 @@ fn openai_compat_messages(
     messages
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_lan_openai_compat(
-    app: &AppHandle,
-    client: &reqwest::Client,
-    safe_base: &str,
-    model: &str,
-    api_key: &str,
-    messages: Vec<serde_json::Value>,
-    max_tokens: u32,
-    request_id: &str,
-    total_started: Instant,
-) -> Result<String, String> {
-    let body = serde_json::json!({
-        "model": model,
-        "stream": true,
-        "temperature": 0.4,
-        "max_tokens": max_tokens,
-        "messages": messages
-    });
-
-    let url = format!("{}/v1/chat/completions", safe_base);
-    let resp = tokio::time::timeout(
-        Duration::from_secs(45),
-        with_optional_bearer(client.post(&url).json(&body), api_key).send(),
-    )
-    .await
-    .map_err(|_| format!("GPU server at {} timed out before responding.", safe_base))?
-    .map_err(|e| format!("Could not reach GPU server at {} ({})", safe_base, e))?;
-
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let err = resp.text().await.unwrap_or_default();
-        return Err(format!("GPU server HTTP {}: {}", code, err.chars().take(180).collect::<String>()));
-    }
-
-    Ok(stream::receive(
-        app, resp, Format::OpenAi, false, request_id, total_started,
-        tokio::time::Instant::now() + Duration::from_secs(40),
-    ).await?.text)
-}
-
-/// Streams a JARVIS turn against the LAN/Remote GPU Server with **native structured tool calling**
-/// (`tools: [...]` on Ollama `/api/chat`, automatic fallback if a model doesn't support tools).
+/// Voice sends the permitted functions through both Ollama and OpenAI-compatible servers.
 /// Emits live `rom://ai-chunk` text tokens when answering directly, or returns structured `tool_calls`.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_lan_jarvis_turn(
@@ -1310,8 +1264,7 @@ pub async fn stream_lan_jarvis_turn(
     user_prompt: &str,
     images_base64: Option<Vec<String>>,
     num_ctx: u32,
-    allow_actions: bool,
-    enable_tools: bool,
+    tools: Option<&serde_json::Value>,
     request_id: &str,
 ) -> Result<crate::jarvis_tools::JarvisTurnResponse, String> {
     let safe_base = security::validate_private_lan_url(base_url)?;
@@ -1353,8 +1306,8 @@ pub async fn stream_lan_jarvis_turn(
     if should_disable_thinking_for_lan_model(model) {
         body["think"] = serde_json::json!(false);
     }
-    if enable_tools {
-        body["tools"] = crate::jarvis_tools::ollama_jarvis_tools(allow_actions);
+    if let Some(definitions) = tools {
+        body["tools"] = definitions.clone();
     }
 
     let client = shared_lan_client()?;
@@ -1411,24 +1364,12 @@ pub async fn stream_lan_jarvis_turn(
         }
     }
 
-    if resp.status().as_u16() == 404 {
-        // Fallback to plain OpenAI-compat stream for llama-server / LM Studio
-        let text = stream_lan_openai_compat(
-            app,
-            client,
-            &safe_base,
-            model,
-            api_key,
+    if openai::unsupported_chat_route(resp.status()) {
+        return openai::complete(
+            app, client, &safe_base, model, api_key,
             openai_compat_messages(system_prompt, history, user_prompt, cleaned_images),
-            420,
-            request_id,
-            total_started,
-        )
-        .await?;
-        return Ok(crate::jarvis_tools::JarvisTurnResponse {
-            text,
-            tool_calls: Vec::new(),
-        });
+            420, tools, request_id, total_started,
+        ).await;
     }
 
     if !resp.status().is_success() {
@@ -1450,7 +1391,7 @@ pub async fn stream_lan_jarvis_turn(
             diag::log_line("LAN_AI", "auto-retry without tools after stream error");
             Box::pin(stream_lan_jarvis_turn(
                 app, base_url, model_raw, api_key, system_prompt, history, user_prompt,
-                cleaned_images, num_ctx, allow_actions, false, request_id,
+                cleaned_images, num_ctx, None, request_id,
             )).await
         }
         result => result.map_err(String::from),

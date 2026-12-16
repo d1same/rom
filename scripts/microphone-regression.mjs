@@ -66,6 +66,7 @@ export async function checkMicrophoneHandoff(loadTsModule) {
 
   try {
     const bridge = loadTsModule("src/lib/tauriApi.ts", {
+      "./assistant/modelOutput": loadTsModule("src/lib/assistant/modelOutput.ts"),
       "@tauri-apps/api/core": core,
       "@tauri-apps/api/event": events,
     });

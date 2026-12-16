@@ -12,6 +12,9 @@
 
 use serde::Serialize;
 
+#[cfg(any(target_os = "windows", test))]
+mod rows;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiElementMark {
@@ -210,6 +213,7 @@ pub fn collect_window_ui_elements(
     rh: i32,
     app_hint: Option<&str>,
     selected_window: Option<usize>,
+    bound_controls: bool,
 ) -> Vec<UiElementMark> {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, POINT};
@@ -269,6 +273,7 @@ pub fn collect_window_ui_elements(
                 return Vec::new();
             }
             let is_browser = is_browser_process(&proc_name);
+            let list_app = crate::awareness::binding::list_app(&proc_name, &title).is_some();
 
             let Ok(uia): Result<IUIAutomation, _> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
@@ -340,6 +345,22 @@ pub fn collect_window_ui_elements(
                 if !inside_document && rh > 320 {
                     clip_top = ry + 132;
                 }
+            }
+
+            if bound_controls && list_app {
+                // Without a page document the only accessible names might be
+                // browser tabs or bookmarks. Never treat those as list rows.
+                if is_browser && !inside_document {
+                    return Vec::new();
+                }
+                return rows::collect(
+                    &uia,
+                    &scan_root,
+                    [rx, ry, rw, rh],
+                    [clip_left, clip_top, clip_right, clip_bottom],
+                    |x, y| root_at(POINT { x, y }) == root_hwnd,
+                )
+                .unwrap_or_default();
             }
 
             let clip_h = (clip_bottom - clip_top).max(1) as f64;
@@ -414,8 +435,8 @@ pub fn collect_window_ui_elements(
                 let prio = score_element_priority(role, &name, w, rel_y);
                 let norm_x = ((cx - rx) as f64 / rw as f64).clamp(0.01, 0.99);
                 let norm_y = ((cy - ry) as f64 / rh as f64).clamp(0.01, 0.99);
-                let short_name: String = crate::policy::redact_notification_text(&name)
-                    .chars().take(48).collect();
+                // Compare the same label on a vision hit and its token recheck.
+                let short_name = rows::label(&name, list_app);
                 hits.push((
                     prio,
                     cy,
@@ -551,6 +572,7 @@ pub fn collect_window_ui_elements(
     _rh: i32,
     _app_hint: Option<&str>,
     _selected_window: Option<usize>,
+    _bound_controls: bool,
 ) -> Vec<UiElementMark> {
     Vec::new()
 }

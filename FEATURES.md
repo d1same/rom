@@ -97,3 +97,17 @@ Living map of every user-facing feature in Rom, its key source files, adjacent a
 **Entry points** — `src/components/{MascotApp,tabs/ChatTab}.tsx`, `src/lib/jarvisBrain.ts`, `src/lib/assistant/{controlMatch,guidance,confirmation,voiceRoutes}.ts`, `src-tauri/src/{awareness,awareness/binding,awareness/window_probe,automation/target,uia}.rs`.
 
 **Adjacent checks** — Run `scripts/verify.ps1` including `scripts/{assistant,screen,planner}-regression.mjs` and native binding tests. Exercise action-disabled feedback, literal typing, negative requests, compound launches, duplicates, “click it”, pointer cancellation, reordered controls, other windows with the same title, privacy blackout, text-only fallback, invalid JSON, stale voice responses and Stop all. In the HUD confirm one proposal, cancel another and check for console errors.
+
+## 14. Voice actions on compatible servers and across displays
+
+**Use** — Choose Home GPU Server for an OpenAI-compatible endpoint such as oMLX. The assistant requests native tools for voice turns. A proposed action goes through approval. Kibo holds speech for a tool-capable OpenAI answer until the turn finishes so a preamble or a fragment of a function call cannot be spoken as a reply. Plain chat and the screen planner keep their own response formats. Malformed calls, unsupported tools and partial results cannot act.
+
+**Tickets and chats** — With the list visible, ask “Open my Orion Labs ticket for a Zoom meeting” or “Open my Teams chat with Casey Lee”. The app checks named controls across monitors, asks before selecting a unique row and rechecks it in the original window. When the row is absent it can search a single recognized field, then request a separate approval for a matching result. Teams lookups never press Enter. Ambiguous windows, matching rows and protected areas stop the lookup. A custom Halo screen can use the visual planner, which checks the next screen after searching and selecting. The availability of list controls depends on the app’s Windows accessibility support.
+
+**Search** — “On my browser search for spring meadows” uses a direct search URL and honors the confirmation setting. Vague requests ask for terms. A recent search prompt can supply the site for an explicit follow-up. Keep ticket details, private data, in-app searches and dictated messages out of inferred public searches.
+
+**Voice privacy** — Hands-free sessions keep the microphone available between turns. Use One-shot voice dictation to release it before recognition finishes, or Stop all to end a session. Meeting software can detect microphone use independently.
+
+**Entry points** — `src-tauri/src/{ollama/openai,ai_requests/stream,ai_requests/stream/openai,awareness/binding,awareness/window_probe,uia/rows}.rs`, `src/lib/{jarvisBrain,tauriApi,assistant/modelOutput,assistant/namedApp,assistant/voiceRoutes}.ts`, `src/components/{MascotApp,tabs/ChatTab}.tsx`.
+
+**Adjacent checks** — Run `scripts/verify.ps1` including the loopback completion server, fragmented native tool calls, stream termination, control visibility, blackout and duplicate rows. Exercise `scripts/{model-output,search-request,assistant,planner,screen,voice}-regression.mjs`, controlled microphone release, spoken cancellation and approval, title and number matching, contact names, ambiguous results, a display left of the primary, and local-only actions without an AI round trip.

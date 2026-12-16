@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { ModelOutput, modelError, modelReply, modelTurn } from "./assistant/modelOutput";
 import type {
   ActiveWindowCapture,
   ActiveWindowContext,
@@ -499,10 +500,11 @@ async function invokeAssistant<T>(
   args: Record<string, unknown> & { requestId: string },
 ): Promise<T> {
   const id = args.requestId;
-  if (id.startsWith("call-")) return invoke<T>(command, args);
-  assistantRequests.add(id);
+  if (!id.startsWith("call-")) assistantRequests.add(id);
   try {
     return await invoke<T>(command, args);
+  } catch (err) {
+    throw modelError(err);
   } finally {
     assistantRequests.delete(id);
   }
@@ -527,13 +529,27 @@ export async function askJarvisTurn(params: {
   if (!isTauriRuntime()) {
     return { text: "", toolCalls: [] };
   }
-  return invokeAssistant<JarvisTurnResponse>("ask_jarvis_turn", {
+  const turn = await invokeAssistant<JarvisTurnResponse>("ask_jarvis_turn", {
     requestId: params.requestId,
     systemPrompt: params.systemPrompt,
     history: params.history,
     userPrompt: params.userPrompt,
     imagesBase64: params.imagesBase64 ?? null,
     enableTools: params.enableTools ?? true,
+  });
+  return modelTurn(turn);
+}
+
+interface AssistantChunk { requestId: string; delta: string; done?: boolean }
+
+export function onAssistantChunk(requestId: string, handler: (chunk: AssistantChunk) => void): Promise<UnlistenFn> {
+  const output = new ModelOutput();
+  let finished = false;
+  return onRomEvent<AssistantChunk>("rom://ai-chunk", (event) => {
+    if (finished || event.requestId !== requestId) return;
+    finished = event.done === true;
+    const delta = output.push(event.delta || "", finished);
+    if (delta) handler({ requestId, delta });
   });
 }
 
@@ -683,13 +699,14 @@ export async function askOllamaStream(params: {
   if (!isTauriRuntime()) {
     return "Preview mode: start Rom on Windows 11 with Ollama running locally.";
   }
-  return invokeAssistant<string>("ask_ollama_stream", {
+  const reply = await invokeAssistant<string>("ask_ollama_stream", {
     requestId: params.requestId,
     systemPrompt: params.systemPrompt,
     userPrompt: params.userPrompt,
     imagesBase64: params.imagesBase64 ?? null,
     forceBypassRamGuard: params.forceBypassRamGuard ?? false,
   });
+  return modelReply(reply);
 }
 
 export async function unloadOllamaModel(): Promise<void> {

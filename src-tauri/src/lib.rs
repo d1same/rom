@@ -770,6 +770,8 @@ async fn ask_jarvis_turn(
         lan_key,
         num_ctx,
         allow_actions,
+        memory_enabled,
+        auto_web_search,
     ) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (
@@ -781,6 +783,8 @@ async fn ask_jarvis_turn(
             s.lan_server_api_key.clone(),
             s.ollama_num_ctx,
             s.allow_actions,
+            s.memory_enabled,
+            s.auto_web_search,
         )
     };
 
@@ -793,6 +797,7 @@ async fn ask_jarvis_turn(
     let _ = set_mascot_state(app.clone(), state.clone(), active_anim.to_string(), None);
 
     if cloud_provider == "lan_server" {
+        let tools = use_tools.then(|| ollama::lan_tools(allow_actions, memory_enabled, auto_web_search));
         let res = request.run(ollama::stream_lan_jarvis_turn(
             &app,
             &lan_url,
@@ -803,8 +808,7 @@ async fn ask_jarvis_turn(
             &user_prompt,
             images_base64,
             num_ctx,
-            allow_actions,
-            use_tools,
+            tools.as_ref(),
             &request_id,
         )).await?;
         if !state.is_speaking.load(Ordering::Relaxed) {

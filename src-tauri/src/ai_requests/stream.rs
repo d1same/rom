@@ -1,10 +1,13 @@
 //! Shared framing for the providers. Only a completed response may become a desktop action.
+mod openai;
+
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::time::Instant as Deadline;
 
+use crate::ai_requests::contains_tool_markup;
 use crate::diag;
 use crate::jarvis_tools::{JarvisToolCall, JarvisTurnResponse};
 use crate::ollama::{AiChunkEvent, AiErrorEvent};
@@ -56,6 +59,7 @@ fn tool_call(call: &Value, key: &str) -> Result<JarvisToolCall, Failure> {
 struct Reply {
     format: Format,
     tools: bool,
+    openai: openai::Calls,
     output: JarvisTurnResponse,
 }
 
@@ -84,14 +88,20 @@ impl Reply {
             return Ok(false);
         }
         if self.format == Format::OpenAi && data == "[DONE]" {
+            self.output.tool_calls = self.openai.complete()?;
             return Ok(true);
         }
-        let value: Value = serde_json::from_str(data).map_err(|_| invalid())?;
+        let value: Value = if self.format == Format::OpenAi && self.tools {
+            openai::parse_json(data)?
+        } else {
+            serde_json::from_str(data).map_err(|_| invalid())?
+        };
         if !value["error"].is_null() {
             let message = value["error"]
                 .as_str()
                 .or_else(|| value["error"]["message"].as_str())
                 .unwrap_or("The AI provider returned a streaming error.");
+            check_text(message, 0, true)?;
             let lower = message.to_ascii_lowercase();
             if self.format == Format::Ollama
                 && self.tools
@@ -124,18 +134,7 @@ impl Reply {
                     None
                 }
             }
-            Format::OpenAi => {
-                let choice = &value["choices"][0];
-                if !choice["delta"]["tool_calls"].is_null()
-                    || !choice["delta"]["function_call"].is_null()
-                {
-                    return Err(invalid());
-                }
-                if let Some(text) = choice["delta"]["content"].as_str() {
-                    reply.text.push_str(text);
-                }
-                choice["finish_reason"].as_str()
-            }
+            Format::OpenAi => self.openai.process(&value, self.tools, &mut reply.text)?,
             Format::Gemini => {
                 if !value["promptFeedback"]["blockReason"].is_null() {
                     return Err(Failure::Failed("Gemini declined this request.".into()));
@@ -173,6 +172,29 @@ impl Reply {
     }
 }
 
+// Overlap the previous chunk for fragmented delimiters. Scan the full reply
+// once at completion, including replies buffered while a tool may still arrive.
+fn check_text(text: &str, previous: usize, done: bool) -> Result<(), Failure> {
+    let mut start = if done { 0 } else { previous.saturating_sub(96) };
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    // Preserve line-start semantics if the overlap begins in the middle of prose.
+    let continued;
+    let tail = if start == 0 || text[..start].ends_with('\n') {
+        &text[start..]
+    } else {
+        continued = format!("x{}", &text[start..]);
+        &continued
+    };
+    if contains_tool_markup(tail) {
+        return Err(Failure::Failed(
+            "The model returned tool markup instead of a reply.".into(),
+        ));
+    }
+    Ok(())
+}
+
 // Bound both a missing newline and a provider that sends content indefinitely.
 const MAX_LINE: usize = 2 * 1024 * 1024;
 const MAX_WIRE: usize = 32 * 1024 * 1024;
@@ -193,11 +215,14 @@ where
     let mut reply = Reply {
         format,
         tools,
+        openai: openai::Calls::default(),
         output: JarvisTurnResponse {
             text: String::new(),
             tool_calls: vec![],
         },
     };
+    // A provider can send a spoken preamble before its first tool delta.
+    let buffer_text = format == Format::OpenAi && tools;
     let mut line = Vec::new();
     let mut wire_total = 0usize;
     let mut stream = stream;
@@ -227,19 +252,36 @@ where
             }
             let text_len = reply.output.text.len();
             let tool_count = reply.output.tool_calls.len();
+            let call_bytes = reply.openai.bytes;
             let done = reply.process(&line)?;
             line.clear();
-            if text_len != reply.output.text.len() || tool_count != reply.output.tool_calls.len() {
+            let text_changed = text_len != reply.output.text.len();
+            if done || text_changed {
+                check_text(&reply.output.text, text_len, done)?;
+            }
+            if text_changed
+                || tool_count != reply.output.tool_calls.len()
+                || call_bytes != reply.openai.bytes
+            {
                 deadline = Deadline::now() + idle;
-                on_progress(if reply.output.tool_calls.is_empty() {
-                    &reply.output.text[text_len..]
-                } else {
-                    ""
-                });
+                if !buffer_text {
+                    on_progress(if reply.output.tool_calls.is_empty() {
+                        &reply.output.text[text_len..]
+                    } else {
+                        ""
+                    });
+                }
             }
             if done {
                 if reply.output.tool_calls.is_empty() && reply.output.text.trim().is_empty() {
                     return Err(Failure::Failed("The AI returned no answer.".into()));
+                }
+                if buffer_text {
+                    if reply.output.tool_calls.is_empty() {
+                        on_progress(&reply.output.text);
+                    } else {
+                        reply.output.text.clear();
+                    }
                 }
                 return Ok(reply.output);
             }
@@ -328,6 +370,49 @@ mod tests {
             |_| {},
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn tool_markup_in_content_is_rejected_before_sending_the_offending_delta() {
+        for (format, tools) in [
+            (Format::OpenAi, true),
+            (Format::OpenAi, false),
+            (Format::Ollama, true),
+            (Format::Gemini, true),
+        ] {
+            let mut wire = String::new();
+            for part in ["<tool_ca", "ll>inspect_screen"] {
+                let frame = match format {
+                    Format::OpenAi => serde_json::json!({"choices":[{"delta":{"content":part}}]}),
+                    Format::Ollama => serde_json::json!({"message":{"content":part}}),
+                    Format::Gemini => {
+                        serde_json::json!({"candidates":[{"content":{"parts":[{"text":part}]}}]})
+                    }
+                };
+                if format != Format::Ollama {
+                    wire.push_str("data: ");
+                }
+                wire.push_str(&format!("{frame}\n"));
+            }
+            let mut emitted = String::new();
+            let result = read(
+                stream::iter(wire.as_bytes().chunks(2).map(Ok::<_, &str>)),
+                format,
+                tools,
+                Deadline::now() + Duration::from_secs(1),
+                Duration::from_secs(1),
+                |part| emitted.push_str(part),
+            )
+            .await;
+            assert_eq!(
+                String::from(result.unwrap_err()),
+                "The model returned tool markup instead of a reply."
+            );
+            assert!(!emitted.contains("inspect_screen"));
+            if format == Format::OpenAi && tools {
+                assert!(emitted.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

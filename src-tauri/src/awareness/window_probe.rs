@@ -152,6 +152,29 @@ pub(crate) fn capture_masks(
     Ok(probe.masks)
 }
 
+/// Retain the same private-window and black-frame gates as vision. The tiny
+/// readiness sample stays local and is dropped before collecting any labels.
+pub(super) fn inspect_controls(
+    area: [i32; 4],
+    binding: &super::binding::WindowBinding,
+    app: Option<&str>,
+) -> Result<Option<Vec<uia::UiElementMark>>, String> {
+    match crate::win32::capture_readiness_sample(area) {
+        Err(CaptureError::Privacy) | Ok((_, true)) => return Ok(None),
+        Err(CaptureError::Unavailable(reason)) => return Err(reason),
+        Ok((_, false)) => {}
+    }
+    let [x, y, w, h] = area;
+    let controls = uia::collect_window_ui_elements(x, y, w, h, app, Some(binding.handle), true);
+    if !binding.still_matches() {
+        return Err("The selected window changed during inspection.".into());
+    }
+    if capture_masks(x, y, w, h).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(controls))
+}
+
 pub(crate) fn mask_window(image: &mut image::RgbaImage, area: [i32; 4], window: RECT) {
     // Round outwards so even a one-pixel intersection is masked in a downscaled sample.
     let span = |start: i32, end: i32, origin: i32, source: i32, dest: u32| {

@@ -190,6 +190,67 @@ async function checkPointerGuidance(loadTsModule, screens, guard) {
   const inspected = calls.length;
   assert.match(await guide.pointOrAct(brain.detectDesktopCommand("Click Reply"), controls, false), /Desktop actions are off/);
   assert.equal(calls.length, inspected);
+
+  // Search and select through the same action gate on a display to the left
+  // of the primary. A duplicate appearing during confirmation cancels input.
+  const named = loadTsModule("src/lib/assistant/namedApp.ts", {
+    "../jarvisBrain": brain, "../tauriApi": api, "./screens": screens,
+    "./confirmation": gate, "./desktopTiming": { settleDesktop: async () => {} },
+  });
+  const askNamed = (query, enabled = true) => named.namedAppAction(query, controls, enabled);
+  const zoom = { ...mark, name: "#4731 | Orion Labs | Zoom meeting issue", role: "DataItem" };
+  current = { ...bound, uiElements: [zoom, { ...mark, name: "#4821 Orion Labs printer", absX: -1710 }] };
+  const ticket = "Hello. Can you open my Orion Labs ticket for a Zoom meeting?";
+  const start = inputs.length;
+  const modelCalls = model.length;
+  controls.askBeforeAction = false;
+  onConfirm = () => true;
+  assert.match(await askNamed(ticket, false), /actions are off/);
+  assert.equal(calls.length, inspected);
+  assert.match(await askNamed(ticket), /selected.*ticket/i);
+  assert.equal(calls.at(-2), "__controls__:app:halo");
+  assert.equal(calls.at(-1), "__controls__:mail-1");
+  assert.equal(inputs.at(-1).x, -1910);
+  assert.match(confirmations.at(-1), /4731/);
+  const second = { ...zoom, name: "#6220 Orion Labs Zoom meeting delay", absX: -1600, id: 5 };
+  onConfirm = () => { current.uiElements.push(second); return true; };
+  await assert.rejects(askNamed(ticket), /moved or changed/);
+  assert.match(await askNamed(ticket), /2 matching tickets/);
+  onConfirm = () => true;
+  assert.match(await askNamed("Open Halo ticket #6220"), /selected.*ticket/i);
+  assert.equal(inputs.at(-1).x, -1600);
+
+  const chat = { ...mark, name: "Casey Lee, chat", role: "ListItem" };
+  current = { ...bound, uiElements: [chat, { ...mark, name: "Casey Leeman", absX: -1630 }] };
+  assert.match(await askNamed("Open my Teams message to Casey Lee."), /Teams chat for Casey Lee/);
+  assert.equal(calls.at(-2), "__controls__:app:teams");
+  assert.equal(inputs.at(-1).kind, "click");
+  assert.equal(inputs.at(-1).x, -1910);
+  assert.match(await askNamed("Open my Teams chat with Casey"), /2 matching Teams/);
+  assert.equal(inputs.length, start + 3);
+  current = { ...bound, privacyBlocked: true };
+  assert.match(await askNamed(ticket), /privacy/);
+  assert.equal(await askNamed("Do not open my Teams chat with Casey Lee"), null);
+  assert.equal(await askNamed("What is a Halo ticket?"), null);
+
+  current = { ...bound, uiElements: [search] };
+  api.desktopReadiness = async () => "start";
+  const results = { ...bound, uiElements: [chat] };
+  const execute = api.executeDesktopAction;
+  api.executeDesktopAction = async req => {
+    const res = await execute(req);
+    current = results;
+    return res;
+  };
+  assert.match(await askNamed("Open my Teams chat with Casey Lee."), /Teams chat/);
+  assert.equal(inputs.at(-2).kind, "click_and_type");
+  assert.equal(inputs.at(-2).text, "Casey Lee");
+  assert.equal(inputs.at(-2).pressEnter, false, "Teams lookups never send messages");
+  assert.equal(inputs.at(-1).kind, "click");
+  onConfirm = () => false;
+  await assert.rejects(askNamed("Open my chat with Casey Lee in Teams."), /Cancelled/);
+  assert.equal(inputs.length, start + 5);
+  assert.equal(model.length, modelCalls);
 }
 
 export async function checkScreens(loadTsModule) {

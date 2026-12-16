@@ -7,6 +7,8 @@
  */
 
 import { checkSessions } from "./session-regression.mjs";
+import { checkModelOutput } from "./model-output-regression.mjs";
+import { checkSearchRequests } from "./search-request-regression.mjs";
 import { checkPlanner } from "./planner-regression.mjs";
 import { checkScreens } from "./screen-regression.mjs";
 import { checkMicrophoneHandoff } from "./microphone-regression.mjs";
@@ -309,6 +311,8 @@ for (const [name, test] of [
   ["Live screen follow, stop, offline answers, prompt limits and approvals", checkSessions],
   ["Mic startup and handoff between Kibo and Chat", checkMicrophoneHandoff],
   ["Voice capture and playback lifecycle", checkLiveVoice],
+  ["Model replies, action formatting and voice playback", checkModelOutput],
+  ["Browser searches, intent and privacy", checkSearchRequests],
   ["Local desktop planning, approval and completion", checkPlanner],
   ["Monitor routing, privacy and timed screen watches", checkScreens],
   ["Confirmations, desktop tasks, voice follow-ups and reply preferences", checkAssistant],

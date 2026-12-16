@@ -57,6 +57,7 @@ import {
   moveRomToMonitor,
   onMicrophoneRelease,
   onRomEvent,
+  onAssistantChunk,
   openClassicOutlookById,
   openExternalUrl,
   openSecondBrainFolder,
@@ -72,7 +73,6 @@ import {
   searchClassicOutlookEmails,
   searchFixVault,
   searchScreenRecall,
-  buildSiteSearchUrl,
   setFocusSprintActive,
   setMascotState,
   showScreenOverlay,
@@ -114,7 +114,7 @@ import {
   formatActiveSessionContext,
   formatCurrentLocalDateTime,
   formatDesktopAwarenessContext,
-  parseDirectSiteSearch,
+  needsTicketContext,
   readDisplays,
   runDesktopAgentTask,
   selectAwarenessImages,
@@ -124,7 +124,8 @@ import { SessionControls } from "../ui/SessionControls";
 import { followRequest } from "../../lib/assistant/foreground";
 import { isGuidedClick, isPointerQuestion } from "../../lib/assistant/guidance";
 import { isApproval, parseInterruption, performAction } from "../../lib/assistant/confirmation";
-import { appQuestion } from "../../lib/assistant/voiceRoutes";
+import { appQuestion, directSearchReply, haloTicketGoal, pendingSiteSearch, privateWebFallback } from "../../lib/assistant/voiceRoutes";
+import { namedAppAction } from "../../lib/assistant/namedApp";
 import { useAssistantSession } from "../../lib/assistant/useAssistantSession";
 import { learnReplyStyle, parseStylePreference, replyStylePrompt } from "../../lib/assistant/preferences";
 import { monitorHint, parseWatch } from "../../lib/assistant/screens";
@@ -693,6 +694,12 @@ export const ChatTab: React.FC<Props> = ({
 
       const gen = ++streamGenRef.current;
       const actionText = desktopRequestText(text);
+      const previousSession = activeSessionRef.current;
+      if (pendingSiteSearch(previousSession)) activeSessionRef.current = null;
+      const ticket = needsTicketContext(actionText);
+      const ticketGoal = ticket ? haloTicketGoal(actionText, previousSession, [
+        activeContext?.appName, activeContext?.windowTitle, ...monitors.map(m => m.topWindow),
+      ]) : null;
       if (!isGuidedClick(actionText)) guide.reset();
       const updateTurn = (change: (prev: ChatMessage[]) => ChatMessage[]) => {
         if (streamGenRef.current === gen) setMessages(change);
@@ -833,6 +840,25 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         if (!opts?.forceMode && !opts?.followUp && !useForceWeb && !img) {
+          const named = await namedAppAction(actionText, controls, settings.allowActions);
+          if (controls.isCancelled()) return;
+          if (named !== null) {
+            pushRom({ text: named, localOnly: true });
+            return;
+          }
+        }
+        if (!opts?.forceMode && !opts?.followUp && !useForceWeb && !img && !ticket) {
+          const search = await directSearchReply(text, previousSession, controls);
+          if (controls.isCancelled()) return;
+          if (search) {
+            if (search.session) activeSessionRef.current = search.session;
+            pushRom({
+              text: search.text,
+              localOnly: search.transient,
+              statusNote: search.session?.query ? "Opened " + search.session.site + " search" : undefined,
+            });
+            return;
+          }
           if (followIntent) {
             if (followIntent === "start") watch.stop();
             const answer = await follow.respond(text, settings.cloudProvider === "local", controls.isCancelled);
@@ -894,43 +920,25 @@ export const ChatTab: React.FC<Props> = ({
           }
         }
 
-        // === INSTANT API/URL-FIRST DIRECT WEBSITE SEARCH ("search for mac mini on amazon") ===
-        const directSearch = !opts?.followUp && !opts?.forceMode && !useForceWeb && !img ? parseDirectSiteSearch(text) : null;
-        if (directSearch && !directSearch.hasFollowUp) {
-          try {
-            const target = await buildSiteSearchUrl(directSearch.site, directSearch.query);
-            if (controls.isCancelled()) return;
-            await openExternalUrl(target.url);
-            if (controls.isCancelled()) return;
-            const reply = `Searching **${target.siteName}** for **${target.query}**.`;
-            activeSessionRef.current = {
-              kind: "site_search",
-              site: target.siteName,
-              query: target.query,
-              url: target.url,
-              targetApp: target.siteName.toLowerCase(),
-              lastSummary: `Searching ${target.siteName} for ${target.query}.`,
-              updatedAt: Date.now(),
-            };
-            pushRom({
-              text: reply,
-              statusNote: `Opened ${target.siteName} search`,
-            });
-            return;
-          } catch {
-            if (controls.isCancelled()) return;
-          }
-        }
-
         // === MULTI-STEP AUTONOMOUS VISUAL DESKTOP AGENT (SCROLL & READ TICKETS/PAGES, CLICK & TYPE REPLIES) ===
-        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && !img && detectMultiStepTask(actionText)) {
+        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && !img && (ticketGoal || (!ticket && detectMultiStepTask(actionText)))) {
+          if (ticketGoal) {
+            if (!settings.allowActions) {
+              reply(DESKTOP_ACTIONS_OFF);
+              return;
+            }
+            if (!await controls.confirm("Start a desktop task — " + ticketGoal) || controls.isCancelled()) {
+              reply("Cancelled.");
+              return;
+            }
+          }
           const romId = pushRom({
             text: "",
             statusNote: "Inspecting active window...",
           });
           try {
             const result = await runDesktopAgentTask({
-              goal: actionText,
+              goal: ticketGoal ?? actionText,
               allowActions: settings.allowActions,
               spokenStyle: liveAutoSpeakRef.current,
               activeSession: activeSessionRef.current,
@@ -940,7 +948,7 @@ export const ChatTab: React.FC<Props> = ({
                   prev.map((m) => (m.id === romId ? { ...m, statusNote: stepText } : m))
                 );
               },
-              controls,
+              controls: ticketGoal ? { ...controls, askBeforeAction: true } : controls,
             });
             if (controls.isCancelled()) return;
             if (result.ok && !result.cancelled && result.answer.trim()) {
@@ -984,7 +992,7 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         // === 0. PROACTIVE REAL-WORLD TASK EXECUTION (BRIEFING, CALENDAR, EMAILS, HALO, RECALL, CALC, FILES, REMINDERS) ===
-        if (!opts?.followUp && !opts?.forceMode && !useForceWeb && useMode === "ask") {
+        if (!ticket && !opts?.followUp && !opts?.forceMode && !useForceWeb && useMode === "ask") {
           // 0A. MORNING BRIEFING / DAILY OVERVIEW
           if (/\b(morning briefing|daily briefing|brief me|what'?s my day|my day today|daily overview|catch me up)\b/.test(low)) {
             const romId = pushRom({
@@ -1028,7 +1036,7 @@ export const ChatTab: React.FC<Props> = ({
                   : m
               )
             );
-            const unlisten = await onRomEvent<{ requestId: string; delta: string }>("rom://ai-chunk", (ev) => {
+            const unlisten = await onAssistantChunk(reqId, (ev) => {
               if (ev.requestId === reqId && ev.delta) {
                 updateTurn((prev) =>
                   prev.map((m) => (m.id === romId ? { ...m, text: m.text + ev.delta } : m))
@@ -1394,8 +1402,8 @@ export const ChatTab: React.FC<Props> = ({
                 )
               );
 
-              const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
-                "rom://ai-chunk",
+              const unlisten = await onAssistantChunk(
+                reqId,
                 (ev) => {
                   if (ev.requestId === reqId && ev.delta) {
                     updateTurn((prev) =>
@@ -1522,8 +1530,8 @@ export const ChatTab: React.FC<Props> = ({
               }
 
               const reqId = `halo-review-${Date.now()}`;
-              const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
-                "rom://ai-chunk",
+              const unlisten = await onAssistantChunk(
+                reqId,
                 (ev) => {
                   if (ev.requestId === reqId && ev.delta) {
                     updateTurn((prev) =>
@@ -1630,7 +1638,7 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         // === 1. INSTANT ACTION COMMANDS (zero latency, no LLM wait!) ===
-        if (!opts?.followUp && !opts?.forceMode && useMode === "ask" && !useForceWeb) {
+        if (!ticket && !opts?.followUp && !opts?.forceMode && useMode === "ask" && !useForceWeb) {
           if (/^(?:show\s+)?(?:my\s+)?notifications?$|^inbox$|^alerts?$/i.test(low)) {
             onOpenNotifications();
             return;
@@ -1777,8 +1785,8 @@ export const ChatTab: React.FC<Props> = ({
               imageBase64: cap.imageBase64,
               imageLabel: cap.windowTitle,
             });
-            const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
-              "rom://ai-chunk",
+            const unlisten = await onAssistantChunk(
+              reqId,
               (ev) => {
                 if (ev.requestId === reqId && ev.delta) {
                   updateTurn((prev) =>
@@ -1915,7 +1923,8 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         // === 2. SECRET GUARD + MEMORY RECALL + FIX VAULT + AUTOMATIC LIVE WEB SEARCH ===
-        const explicitSearchMatch = text.match(/^(?:search|web search|web|google|look up|check online)\s+(?:for\s+)?(.+)$/i);
+        const keepSearchLocal = ticket || privateWebFallback(text);
+        const explicitSearchMatch = keepSearchLocal ? null : text.match(/^(?:search|web search|web|google|look up|check online)\s+(?:for\s+)?(.+)$/i);
         const rawQueryForScan = explicitSearchMatch ? explicitSearchMatch[1].trim() : text;
         const scan = scanAndRedactSecrets(rawQueryForScan);
         if (scan.detected) onSecretDetected(scan.kind);
@@ -1951,7 +1960,7 @@ export const ChatTab: React.FC<Props> = ({
         }
 
         const wantLiveWeb =
-          !opts?.followUp && !opts?.forceMode &&
+          !opts?.followUp && !opts?.forceMode && !keepSearchLocal &&
           !img &&
           (Boolean(explicitSearchMatch) ||
             useForceWeb ||
@@ -2156,18 +2165,20 @@ export const ChatTab: React.FC<Props> = ({
         if (controls.isCancelled()) return;
         let pendingSpeech = "";
         let speechReady = false;
+        let streamedReply = "";
         const speechBuf = liveAutoSpeakRef.current ? new StreamingSpeechBuffer() : null;
         if (speechBuf) {
           activeSpeechBufRef.current?.cancel();
           activeSpeechBufRef.current = speechBuf;
         }
 
-        const unlisten = await onRomEvent<{ requestId: string; delta: string }>(
-          "rom://ai-chunk",
+        const unlisten = await onAssistantChunk(
+          reqId,
           (ev) => {
             if (streamGenRef.current !== gen) return;
             if (ev.requestId === reqId && ev.delta) {
               if (speechBuf) {
+                streamedReply += ev.delta;
                 if (speechReady) speechBuf.push(ev.delta);
                 else {
                   pendingSpeech += ev.delta;
@@ -2279,7 +2290,7 @@ export const ChatTab: React.FC<Props> = ({
               emailRef: opts?.draftEmail,
             });
           } else if (useMode === "shrink" || (useMode === "ask" && scan.redactedText.length >= 16)) {
-            if (!wantLiveWeb) {
+            if (!wantLiveWeb && !keepSearchLocal) {
               nextChips.push({
                 label: "Search Web for Fix",
                 kind: "web_prompt",
@@ -2315,6 +2326,9 @@ export const ChatTab: React.FC<Props> = ({
             )
           );
           if (speechBuf) {
+            if (speechReady && streamedReply && full.startsWith(streamedReply)) {
+              speechBuf.push(full.slice(streamedReply.length));
+            }
             speechBuf.flush();
             if (speechBuf.hasSpoken()) liveSessionRef.current?.setAssistantSpeaking(true);
             if (!speechBuf.hasSpoken() && finalText.trim().length > 0) {
@@ -2347,6 +2361,7 @@ export const ChatTab: React.FC<Props> = ({
       attachedImage,
       attachedLabel,
       activeContext,
+      monitors,
       recentActivity,
       forceWeb,
       settings.userStyleSamples,
